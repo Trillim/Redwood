@@ -1,0 +1,428 @@
+#include "common.h"
+#include <math.h>
+#include <string.h>
+
+static inline bool redwood_payload_size(size_t rows, size_t columns, uint32_t dtype, size_t *bytes) {
+    size_t itemsize = redwood_itemsize(dtype);
+    if (columns != 0 && rows > SIZE_MAX / columns) {
+        return false;
+    }
+    size_t count = rows * columns;
+    if (itemsize != 0) {
+        if (count > SIZE_MAX / itemsize) {
+            return false;
+        }
+        *bytes = count * itemsize;
+        return true;
+    }
+    if (dtype == REDWOOD_ROW_INT8) {
+        if (rows > (SIZE_MAX - count) / 2) {
+            return false;
+        }
+        *bytes = count + rows * 2;
+        return true;
+    }
+    size_t group;
+    size_t record;
+    switch (dtype) {
+    case REDWOOD_MAT_TERNARY: group = 128; record = 32; break;
+    case REDWOOD_GRP_INT8: group = 32; record = 34; break;
+    case REDWOOD_GRP_INT4: group = 32; record = 18; break;
+    case REDWOOD_GRP_INT5: group = 32; record = 22; break;
+    case REDWOOD_DUBGRP_INT6: group = 256; record = 210; break;
+    case REDWOOD_GRP_BINARY: group = 128; record = 18; break;
+    case REDWOOD_GRP_TERNARY: group = 128; record = 34; break;
+    case REDWOOD_MXFP4: group = 32; record = 17; break;
+    default: return false;
+    }
+    size_t groups = columns / group + (columns % group != 0);
+    if (rows != 0 && groups > SIZE_MAX / record / rows) {
+        return false;
+    }
+    *bytes = rows * groups * record;
+    if (dtype == REDWOOD_MAT_TERNARY) {
+        if (*bytes > SIZE_MAX - sizeof(float)) {
+            return false;
+        }
+        *bytes += sizeof(float);
+    }
+    return true;
+}
+
+static inline float redwood_read_float(
+    const void *data, size_t index, uint32_t dtype, size_t rows, size_t columns
+) {
+    if (redwood_itemsize(dtype) != 0) {
+        RedwoodValue value = redwood_load(data, index, dtype);
+        if (redwood_float(dtype)) {
+            return value.f;
+        }
+        return redwood_unsigned(dtype) ? (float)value.u : (float)value.i;
+    }
+    const uint8_t *values = (const uint8_t *)data;
+    size_t row = index / columns;
+    size_t column = index % columns;
+    if (dtype == REDWOOD_ROW_INT8) {
+        uint16_t bits;
+        int8_t code;
+        memcpy(&bits, values + rows * columns + row * 2, 2);
+        memcpy(&code, values + index, 1);
+        return (float)code * redwood_bf16(bits);
+    }
+    size_t group = dtype == REDWOOD_DUBGRP_INT6 ? 256 :
+        ((dtype == REDWOOD_MAT_TERNARY || dtype == REDWOOD_GRP_BINARY ||
+          dtype == REDWOOD_GRP_TERNARY) ? 128 : 32);
+    size_t groups = columns / group + (columns % group != 0);
+    size_t total = rows * groups;
+    size_t block = row * groups + column / group;
+    size_t offset = column % group;
+    if (dtype == REDWOOD_MAT_TERNARY || dtype == REDWOOD_GRP_TERNARY) {
+        size_t code = (values[block * 32 + offset % 32] >> (6 - (offset / 32) * 2)) & 3;
+        float scale;
+        if (dtype == REDWOOD_MAT_TERNARY) {
+            memcpy(&scale, values + total * 32, sizeof(scale));
+        } else {
+            uint16_t bits;
+            memcpy(&bits, values + total * 32 + block * 2, 2);
+            scale = redwood_bf16(bits);
+        }
+        return code == 3 ? NAN : (float)((int32_t)code - 1) * scale;
+    }
+    if (dtype == REDWOOD_MXFP4) {
+        static const float magnitudes[] = {0, 0.5f, 1, 1.5f, 2, 3, 4, 6};
+        uint8_t code = (values[block * 16 + offset / 2] >> ((offset % 2) * 4)) & 15;
+        uint8_t exponent = values[total * 16 + block];
+        float value = magnitudes[code & 7];
+        if ((code & 8) != 0) {
+            value = -value;
+        }
+        return exponent == 255 ? NAN : ldexpf(value, (int)exponent - 127);
+    }
+    size_t value_width = dtype == REDWOOD_GRP_INT8 ? 32 :
+        (dtype == REDWOOD_DUBGRP_INT6 ? 128 : 16);
+    size_t scale_start = total * value_width;
+    uint16_t bits;
+    memcpy(&bits, values + scale_start + block * 2, 2);
+    float scale = redwood_bf16(bits);
+    if (dtype == REDWOOD_GRP_INT8) {
+        int8_t code;
+        memcpy(&code, values + block * 32 + offset, 1);
+        return (float)code * scale;
+    }
+    if (dtype == REDWOOD_GRP_BINARY) {
+        int32_t code = ((values[block * 16 + offset / 8] >> (7 - offset % 8)) & 1) ? 1 : -1;
+        return (float)code * scale;
+    }
+    if (dtype == REDWOOD_GRP_INT4 || dtype == REDWOOD_GRP_INT5) {
+        int32_t code = (values[block * 16 + offset % 16] >> ((offset / 16) * 4)) & 15;
+        if (dtype == REDWOOD_GRP_INT5) {
+            code |= ((values[scale_start + total * 2 + block * 4 + offset / 8] >> (offset % 8)) & 1) << 4;
+        }
+        return (float)(code - (dtype == REDWOOD_GRP_INT4 ? 8 : 16)) * scale;
+    }
+    size_t half = offset / 128;
+    size_t lane = (offset % 128) / 32;
+    size_t low = block * 128 + half * 64 + (lane / 2) * 32 + offset % 32;
+    size_t high = scale_start + total * 2 + block * 64 + half * 32 + offset % 32;
+    int32_t code = (values[low] >> ((lane % 2) * 4)) & 15;
+    code |= ((values[high] >> (lane * 2)) & 3) << 4;
+    int8_t subscale;
+    memcpy(&subscale, values + scale_start + total * (2 + 64) + block * 16 + offset / 16, 1);
+    return (float)((code - 32) * subscale) * scale;
+}
+
+static inline RedwoodStatus redwood_convert(RedwoodValue input, uint32_t from, uint32_t to, RedwoodValue *output) {
+    if (redwood_float(to)) {
+        output->f = redwood_float(from) ? input.f :
+            (redwood_unsigned(from) ? (float)input.u : (float)input.i);
+    } else if (to == REDWOOD_BOOL) {
+        output->u = redwood_float(from) ? input.f != 0.0f : input.u != 0;
+    } else if (redwood_float(from)) {
+        if (!isfinite(input.f)) {
+            return REDWOOD_ERROR;
+        }
+        size_t bits = redwood_itemsize(to) * 8;
+        long double modulus = ldexpl(1.0L, (int)bits);
+        long double value = fmodl(truncl((long double)input.f), modulus);
+        if (value < 0.0L) {
+            value += modulus;
+        }
+        output->u = (uint64_t)value;
+    } else {
+        output->u = input.u;
+    }
+    return REDWOOD_OK;
+}
+
+typedef struct {
+    size_t outputs;
+    size_t output_rank;
+    size_t reduce_rank;
+    size_t reduce_count;
+    const size_t *output_shape;
+    const size_t *output_strides;
+    const size_t *reduce_shape;
+    const size_t *reduce_strides;
+    size_t storage_rows;
+    size_t storage_columns;
+    uint32_t input_dtype;
+    uint32_t output_dtype;
+} RedwoodReductionParameters;
+
+typedef struct {
+    void *output;
+    const void *input;
+    const RedwoodReductionParameters *parameters;
+    const RedwoodKernelContext *context;
+    uint32_t operation;
+} RedwoodReductionTask;
+
+enum { REDWOOD_SUM, REDWOOD_MAX, REDWOOD_ARGMAX };
+
+static bool shape_product(size_t rank, const size_t *shape, size_t *product) {
+    if (rank && !shape) {
+        return false;
+    }
+    for (size_t axis = 0; axis < rank; ++axis) {
+        if (!shape[axis]) {
+            *product = 0;
+            return true;
+        }
+    }
+    size_t result = 1;
+    for (size_t axis = 0; axis < rank; ++axis) {
+        if (result > SIZE_MAX / shape[axis]) {
+            return false;
+        }
+        result *= shape[axis];
+    }
+    *product = result;
+    return true;
+}
+
+static inline RedwoodStatus redwood_reduction_requirements(const void *parameters, size_t *inputs, size_t *outputs, size_t *scratch) {
+    const RedwoodReductionParameters *p = parameters;
+    inputs[0] = outputs[0] = *scratch = 0;
+    size_t bytes = redwood_itemsize(p->output_dtype);
+    size_t output_count, reduce_count;
+    if (!bytes || p->input_dtype > REDWOOD_MXFP4 ||
+        (p->output_rank && !p->output_strides) || (p->reduce_rank && !p->reduce_strides) ||
+        !shape_product(p->output_rank, p->output_shape, &output_count) ||
+        !shape_product(p->reduce_rank, p->reduce_shape, &reduce_count) ||
+        output_count != p->outputs || reduce_count != p->reduce_count ||
+        p->outputs > SIZE_MAX / bytes) {
+        return REDWOOD_ERROR;
+    }
+    outputs[0] = p->outputs * bytes;
+    if (p->outputs && p->reduce_count) {
+        size_t outer_span, inner_span;
+        if ((p->storage_columns && p->storage_rows > SIZE_MAX / p->storage_columns) ||
+            !redwood_span(p->output_rank, p->output_shape, p->output_strides, &outer_span) ||
+            !redwood_span(p->reduce_rank, p->reduce_shape, p->reduce_strides, &inner_span)) {
+            return REDWOOD_ERROR;
+        }
+        size_t capacity = p->storage_rows * p->storage_columns;
+        if (!outer_span || !inner_span || outer_span - 1 > SIZE_MAX - inner_span ||
+            outer_span - 1 + inner_span > capacity ||
+            !redwood_payload_size(p->storage_rows, p->storage_columns, p->input_dtype, &inputs[0])) {
+            return REDWOOD_ERROR;
+        }
+    }
+    return REDWOOD_OK;
+}
+
+static inline bool redwood_greater_equal(RedwoodValue a, RedwoodValue b, uint32_t dtype) {
+    if (redwood_float(dtype)) {
+        return a.f >= b.f;
+    }
+    return redwood_unsigned(dtype) ? a.u >= b.u : a.i >= b.i;
+}
+
+static inline RedwoodStatus redwood_reduction_task(void *opaque, size_t output_index, size_t worker) {
+    (void)worker;
+    const RedwoodReductionTask *task = (const RedwoodReductionTask *)opaque;
+    const RedwoodReductionParameters *p = task->parameters;
+    size_t base = redwood_offset(output_index, p->output_rank, p->output_shape, p->output_strides);
+    RedwoodValue accumulator;
+    accumulator.u = 0;
+    if (redwood_float(p->output_dtype)) {
+        accumulator.f = 0.0f;
+    }
+    int64_t selected = INT64_MAX;
+    bool valid = false;
+    uint32_t compare_dtype = redwood_itemsize(p->input_dtype) == 0 ? REDWOOD_FP32 : p->input_dtype;
+    for (size_t start = 0; start < p->reduce_count; start += 1024) {
+        if (task->context->is_cancelled(task->context->cancellation_context)) {
+            return REDWOOD_CANCELLED;
+        }
+        size_t end = p->reduce_count - start < 1024 ? p->reduce_count : start + 1024;
+        for (size_t index = start; index < end; ++index) {
+            size_t source = base + redwood_offset(index, p->reduce_rank, p->reduce_shape, p->reduce_strides);
+            RedwoodValue value;
+            if (redwood_itemsize(p->input_dtype) == 0) {
+                value.f = redwood_read_float(task->input, source, p->input_dtype, p->storage_rows, p->storage_columns);
+            } else {
+                value = redwood_load(task->input, source, p->input_dtype);
+            }
+            if (task->operation == REDWOOD_SUM) {
+                RedwoodValue converted;
+                RedwoodStatus status = redwood_convert(value, compare_dtype, p->output_dtype, &converted);
+                if (status != REDWOOD_OK) {
+                    return status;
+                }
+                if (redwood_float(p->output_dtype)) {
+                    accumulator.f += converted.f;
+                } else {
+                    accumulator.u += converted.u;
+                }
+            } else if (!valid || !redwood_greater_equal(accumulator, value, compare_dtype)) {
+                accumulator = value;
+                selected = (int64_t)index;
+            }
+            valid = true;
+        }
+    }
+    if (task->context->is_cancelled(task->context->cancellation_context)) {
+        return REDWOOD_CANCELLED;
+    }
+    if (task->operation == REDWOOD_ARGMAX) {
+        accumulator.i = selected;
+    } else if (task->operation == REDWOOD_MAX && valid) {
+        RedwoodValue converted;
+        RedwoodStatus status = redwood_convert(accumulator, compare_dtype, p->output_dtype, &converted);
+        if (status != REDWOOD_OK) {
+            return status;
+        }
+        accumulator = converted;
+    }
+    redwood_store(task->output, output_index, p->output_dtype, accumulator);
+    return REDWOOD_OK;
+}
+
+static float native_float(const void *data, size_t index, uint32_t dtype) {
+    if (dtype == REDWOOD_FP32) {
+        float value;
+        memcpy(&value, (const uint8_t *)data + index * sizeof(float), sizeof(value));
+        return value;
+    }
+    uint16_t bits;
+    memcpy(&bits, (const uint8_t *)data + index * sizeof(bits), sizeof(bits));
+    return dtype == REDWOOD_FP16 ? redwood_fp16(bits) : redwood_bf16(bits);
+}
+
+static RedwoodStatus sum_float(void *opaque, size_t index, size_t worker) {
+    (void)worker;
+    const RedwoodReductionTask *task = opaque;
+    const RedwoodReductionParameters *p = task->parameters;
+    size_t base = redwood_offset(index, p->output_rank, p->output_shape, p->output_strides);
+    float sum = 0.0f;
+    for (size_t k = 0; k < p->reduce_count; ++k) {
+        if ((k & 1023) == 0 && task->context->is_cancelled(task->context->cancellation_context)) {
+            return REDWOOD_CANCELLED;
+        }
+        size_t offset = p->reduce_rank == 1 ? k * p->reduce_strides[0] :
+            redwood_offset(k, p->reduce_rank, p->reduce_shape, p->reduce_strides);
+        sum += native_float(task->input, base + offset, p->input_dtype);
+    }
+    if (task->context->is_cancelled(task->context->cancellation_context)) {
+        return REDWOOD_CANCELLED;
+    }
+    RedwoodValue value = {.f = sum};
+    redwood_store(task->output, index, p->output_dtype, value);
+    return REDWOOD_OK;
+}
+
+static RedwoodStatus sum_columns(void *opaque, size_t tile, size_t worker) {
+    (void)worker;
+    const RedwoodReductionTask *task = opaque;
+    const RedwoodReductionParameters *p = task->parameters;
+    size_t columns = p->output_shape[p->output_rank - 1];
+    size_t tiles = columns / 64 + (columns % 64 != 0);
+    size_t first = tile % tiles * 64;
+    size_t count = columns - first < 64 ? columns - first : 64;
+    size_t output = tile / tiles * columns + first;
+    size_t base = redwood_offset(output, p->output_rank, p->output_shape, p->output_strides);
+    float sums[64] = {0};
+    for (size_t k = 0; k < p->reduce_count; ++k) {
+        if ((k & 127) == 0 && task->context->is_cancelled(task->context->cancellation_context)) {
+            return REDWOOD_CANCELLED;
+        }
+        size_t offset = p->reduce_rank == 1 ? k * p->reduce_strides[0] :
+            redwood_offset(k, p->reduce_rank, p->reduce_shape, p->reduce_strides);
+        for (size_t lane = 0; lane < count; ++lane) {
+            sums[lane] += native_float(task->input, base + offset + lane, p->input_dtype);
+        }
+    }
+    if (task->context->is_cancelled(task->context->cancellation_context)) {
+        return REDWOOD_CANCELLED;
+    }
+    for (size_t lane = 0; lane < count; ++lane) {
+        RedwoodValue value = {.f = sums[lane]};
+        redwood_store(task->output, output + lane, p->output_dtype, value);
+    }
+    return REDWOOD_OK;
+}
+
+REDWOOD_KERNEL RedwoodStatus redwood_scalar_sum(
+    void *const *outputs, const void *const *inputs, void *scratch,
+    const void *parameters, const RedwoodKernelContext *context
+) {
+    (void)scratch;
+    if (context->is_cancelled(context->cancellation_context)) {
+        return REDWOOD_CANCELLED;
+    }
+    const RedwoodReductionParameters *p = (const RedwoodReductionParameters *)parameters;
+    RedwoodReductionTask task = {outputs[0], inputs[0], p, context, REDWOOD_SUM};
+    if (!p->outputs) {
+        return REDWOOD_OK;
+    }
+    if (redwood_float(p->input_dtype) && redwood_float(p->output_dtype)) {
+        if (p->output_rank && p->output_strides[p->output_rank - 1] == 1) {
+            size_t columns = p->output_shape[p->output_rank - 1];
+            size_t tiles = columns / 64 + (columns % 64 != 0);
+            size_t tasks = p->outputs / columns * tiles;
+            return tasks == 1 ? sum_columns(&task, 0, 0) :
+                context->thread_pool->run(context->thread_pool->context, tasks, sum_columns, &task);
+        }
+        return p->outputs == 1 ? sum_float(&task, 0, 0) :
+            context->thread_pool->run(context->thread_pool->context, p->outputs, sum_float, &task);
+    }
+    return context->thread_pool->run(context->thread_pool->context, p->outputs, redwood_reduction_task, &task);
+}
+
+REDWOOD_KERNEL const char *redwood_scalar_sum_rdl(void) {
+    return "from redwood.rdl import *\n"
+           "from redwood.compiler.kernels.bindings import _bind_reduction as bind\n"
+           "def pattern(x: Tensor, *, axes: tuple[int, ...], keepdims: bool = False) -> tuple[Tensor, ...]:\n"
+           "    return (Sum(x, axes=axes, keepdims=keepdims),)\n";
+}
+
+REDWOOD_KERNEL const RedwoodParameterSchema *redwood_scalar_sum_parameters(void) {
+    static const RedwoodParameter fields[] = {
+        {"outputs", "size_t", offsetof(RedwoodReductionParameters, outputs), NULL},
+        {"output_rank", "size_t", offsetof(RedwoodReductionParameters, output_rank), NULL},
+        {"reduce_rank", "size_t", offsetof(RedwoodReductionParameters, reduce_rank), NULL},
+        {"reduce_count", "size_t", offsetof(RedwoodReductionParameters, reduce_count), NULL},
+        {"output_shape", "size_t", offsetof(RedwoodReductionParameters, output_shape), "output_rank"},
+        {"output_strides", "size_t", offsetof(RedwoodReductionParameters, output_strides), "output_rank"},
+        {"reduce_shape", "size_t", offsetof(RedwoodReductionParameters, reduce_shape), "reduce_rank"},
+        {"reduce_strides", "size_t", offsetof(RedwoodReductionParameters, reduce_strides), "reduce_rank"},
+        {"storage_rows", "size_t", offsetof(RedwoodReductionParameters, storage_rows), NULL},
+        {"storage_columns", "size_t", offsetof(RedwoodReductionParameters, storage_columns), NULL},
+        {"input_dtype", "uint32_t", offsetof(RedwoodReductionParameters, input_dtype), NULL},
+        {"output_dtype", "uint32_t", offsetof(RedwoodReductionParameters, output_dtype), NULL}
+    };
+    static const size_t inputs[] = {1};
+    static const size_t outputs[] = {1};
+    static const RedwoodParameterSchema schema = {
+        sizeof(RedwoodReductionParameters), REDWOOD_ALIGNOF(RedwoodReductionParameters),
+        sizeof(fields) / sizeof(fields[0]), fields, 1, 1,
+        redwood_reduction_requirements, NULL, inputs, outputs, 1
+    };
+    return &schema;
+}
+
+REDWOOD_KERNEL const RedwoodCapabilities *redwood_scalar_sum_capabilities(void) {
+    static const RedwoodCapabilities capabilities = {REDWOOD_KERNEL_ABI_VERSION, 0};
+    return &capabilities;
+}

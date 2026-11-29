@@ -1,0 +1,411 @@
+#include "common.h"
+#include <fenv.h>
+
+#if defined(__clang__)
+#pragma clang fp contract(off)
+#elif defined(__GNUC__)
+#pragma GCC optimize("fp-contract=off")
+#endif
+
+enum { PACKED_ACTIVATION_TILE = 4, PACKED_ACTIVATION_MAX_BYTES = 32 * 1024 * 1024 };
+
+typedef struct {
+    const void *input;
+    const RedwoodKernelContext *context;
+    float *scales;
+    int8_t *codes;
+    size_t width;
+    size_t groups;
+    uint32_t dtype;
+} PackedActivation;
+
+static inline bool packed_activation_quantize(
+    const void *input, uint32_t dtype, size_t start, size_t group, float *scale, int8_t *codes
+) {
+    float values[32];
+    float peak = 0.0f;
+    for (size_t i = 0; i < group; ++i) {
+        float value = redwood_load(input, start + i, dtype).f;
+        if (!isfinite(value)) {
+            return false;
+        }
+        if (fabsf(value) > fabsf(peak)) {
+            peak = value;
+        }
+        values[i] = value;
+    }
+    if (peak == 0.0f) {
+        *scale = 0.0f;
+        memset(codes, 0, group);
+        return true;
+    }
+    float step = fabsf(peak) / 127.0f;
+    if (step > 65504.0f || (*scale = redwood_fp16(redwood_to_fp16(step))) == 0.0f) {
+        return false;
+    }
+    float inverse = 1.0f / step;
+    for (size_t i = 0; i < group; ++i) {
+        /* Bias the significand to round to nearest, ties to even. */
+        float rounded = values[i] * inverse + 12582912.0f;
+        uint32_t bits;
+        memcpy(&bits, &rounded, sizeof(bits));
+        codes[i] = (int8_t)((int32_t)(bits & UINT32_C(0x007fffff)) - INT32_C(0x00400000));
+    }
+    return true;
+}
+
+static inline RedwoodStatus packed_activation_row(void *opaque, size_t row, size_t worker) {
+    (void)worker;
+    const PackedActivation *a = opaque;
+    size_t group = a->width / a->groups;
+    float *scales = a->scales + row * a->groups;
+    int8_t *codes = a->codes + row * a->width;
+    if (fegetround() != FE_TONEAREST) {
+        scales[0] = NAN;
+        return REDWOOD_OK;
+    }
+    for (size_t g = 0; g < a->groups; ++g) {
+        if (g % 4 == 0 && a->context->is_cancelled(a->context->cancellation_context)) {
+            return REDWOOD_CANCELLED;
+        }
+        size_t start = g * group;
+        if (!packed_activation_quantize(a->input, a->dtype, row * a->width + start,
+                group, scales + g, codes + start)) {
+            scales[0] = NAN;
+            return REDWOOD_OK;
+        }
+    }
+    return REDWOOD_OK;
+}
+
+static size_t packed_activation_space(size_t rows, size_t width, size_t columns) {
+    size_t group = 32;
+    if (width < group || columns < 16) {
+        return 0;
+    }
+    if (rows < 4) {
+        return 0;
+    }
+    /* The compiler reserves scratch at the maximum shape. */
+    size_t bounded_width = width < 65536 ? width : 65536;
+    size_t groups = bounded_width / group;
+    size_t row_bytes = groups * (group + sizeof(float));
+    return rows > PACKED_ACTIVATION_MAX_BYTES / row_bytes
+        ? PACKED_ACTIVATION_MAX_BYTES : rows * row_bytes;
+}
+
+static inline RedwoodStatus packed_activation_prepare(
+    PackedActivation *a, void *workspace, const void *input, uint32_t input_dtype,
+    size_t rows, size_t width, size_t groups, const RedwoodKernelContext *context
+) {
+    float *scales = workspace;
+    int8_t *codes = (int8_t *)(scales + rows * groups);
+    *a = (PackedActivation){input, context, scales, codes, width, groups, input_dtype};
+    const RedwoodThreadPool *pool = context->thread_pool;
+    return rows == 1 ? packed_activation_row(a, 0, 0)
+                     : pool->run(pool->context, rows, packed_activation_row, a);
+}
+
+static inline bool packed_activation_ready(const PackedActivation *a, size_t row) {
+    return a->scales != NULL && !isnan(a->scales[row * a->groups]);
+}
+
+static inline RedwoodStatus packed_activation_dot(
+    const PackedActivation *a, size_t first_row, size_t rows, const uint8_t *weight,
+    uint32_t dtype, size_t outputs, size_t column,
+    float sums[PACKED_ACTIVATION_TILE], bool *used
+) {
+    *used = false;
+    for (size_t row = 0; row < rows; ++row) {
+        if (!packed_activation_ready(a, first_row + row)) {
+            return REDWOOD_OK;
+        }
+    }
+    size_t total = outputs * a->groups;
+    size_t block = column * a->groups;
+    size_t low_size = dtype == REDWOOD_GRP_INT8 ? 32 : 16;
+    const uint8_t *low = weight + block * low_size;
+    const uint8_t *scales = weight + total * low_size + block * 2;
+    const int8_t *codes = a->codes + first_row * a->width;
+    const float *activation_scales = a->scales + first_row * a->groups;
+    float output[PACKED_ACTIVATION_TILE] = {0};
+    for (size_t g = 0; g < a->groups; ++g) {
+        if (g % 8 == 0 && a->context->is_cancelled(a->context->cancellation_context)) {
+            return REDWOOD_CANCELLED;
+        }
+        uint16_t bits;
+        memcpy(&bits, scales + g * 2, sizeof(bits));
+        float scale = redwood_bf16(bits);
+        if (!isfinite(scale) || fabsf(scale) > 0x1p40f) {
+            return REDWOOD_OK;
+        }
+        const uint8_t *l = low + g * low_size;
+        int32_t dots[PACKED_ACTIVATION_TILE] = {0};
+        int8_t decoded[32];
+        const int8_t *w = (const int8_t *)l;
+        if (dtype != REDWOOD_GRP_INT8) {
+            for (size_t i = 0; i < 16; ++i) {
+                decoded[i] = (int8_t)((l[i] & 15) - 8);
+                decoded[i + 16] = (int8_t)((l[i] >> 4) - 8);
+            }
+            w = decoded;
+        }
+        for (size_t row = 0; row < rows; ++row) {
+            const int8_t *x = codes + row * a->width + g * 32;
+            for (size_t i = 0; i < 32; ++i) {
+                dots[row] += w[i] * x[i];
+            }
+        }
+        for (size_t row = 0; row < rows; ++row) {
+            float combined_scale = scale * activation_scales[row * a->groups + g];
+            output[row] += (float)dots[row] * combined_scale;
+        }
+    }
+    memcpy(sums, output, rows * sizeof(*sums));
+    *used = true;
+    return REDWOOD_OK;
+}
+
+typedef struct {
+    size_t tokens, width, outputs;
+    uint32_t weight_dtype;
+} Parameters;
+
+static RedwoodStatus requirements(const void *parameters, size_t *inputs, size_t *outputs, size_t *scratch) {
+    const Parameters *p = parameters;
+    memset(inputs, 0, 3 * sizeof(*inputs));
+    outputs[0] = *scratch = 0;
+    if (p->tokens == 0 || p->outputs == 0) {
+        return REDWOOD_OK;
+    }
+    if (p->width < 256 || p->width % 32 != 0 ||
+        (p->weight_dtype != REDWOOD_GRP_INT4 && p->weight_dtype != REDWOOD_GRP_INT8) ||
+        !redwood_packed_payload_size(p->tokens, p->width, REDWOOD_BF16, inputs) ||
+        !redwood_packed_payload_size(p->outputs, p->width, p->weight_dtype, inputs + 1) ||
+        !redwood_packed_payload_size(1, p->outputs, REDWOOD_BF16, inputs + 2) ||
+        !redwood_packed_payload_size(p->tokens, p->outputs, REDWOOD_BF16, outputs)) {
+        return REDWOOD_ERROR;
+    }
+    *scratch = packed_activation_space(p->tokens, p->width, p->outputs);
+    return REDWOOD_OK;
+}
+
+static inline float read_bf16(const uint8_t *data) {
+    uint16_t bits;
+    memcpy(&bits, data, sizeof(bits));
+    return redwood_bf16(bits);
+}
+
+static void decode_block(
+    const uint8_t *values, size_t total, size_t block, uint32_t dtype, size_t count, float *decoded
+) {
+    size_t value_width = dtype == REDWOOD_GRP_INT8 ? 32 : 16;
+    size_t scale_start = total * value_width;
+    float scale = read_bf16(values + scale_start + block * 2);
+    if (dtype == REDWOOD_GRP_INT8) {
+        const int8_t *codes = (const int8_t *)values + block * 32;
+        for (size_t i = 0; i < count; ++i) {
+            decoded[i] = (float)codes[i] * scale;
+        }
+        return;
+    }
+    for (size_t i = 0; i < count; ++i) {
+        int32_t code = (values[block * 16 + i % 16] >> ((i / 16) * 4)) & 15;
+        decoded[i] = (float)(code - 8) * scale;
+    }
+}
+
+static RedwoodStatus accumulate(
+    const void *input, const uint8_t *weight, size_t width, size_t outputs,
+    size_t row, size_t rows, size_t column, uint32_t dtype,
+    const RedwoodKernelContext *context, const PackedActivation *activation, float sums[4]
+) {
+    if (activation->scales != NULL) {
+        bool used;
+        RedwoodStatus status = packed_activation_dot(activation, row, rows, weight, dtype,
+            outputs, column, sums, &used);
+        if (status != REDWOOD_OK || used) {
+            return status;
+        }
+    }
+    size_t group = 32;
+    size_t groups = width / group + (width % group != 0);
+    size_t total = outputs * groups;
+    for (size_t k = 0; k < width; k += group) {
+        if (context->is_cancelled(context->cancellation_context)) {
+            return REDWOOD_CANCELLED;
+        }
+        size_t count = width - k < group ? width - k : group;
+        float decoded[32];
+        decode_block(weight, total, column * groups + k / group, dtype, count, decoded);
+        for (size_t r = 0; r < rows; ++r) {
+            float sum = sums[r];
+            for (size_t i = 0; i < count; ++i) {
+                float x = read_bf16((const uint8_t *)input + ((row + r) * width + k + i) * sizeof(uint16_t));
+                sum += x * decoded[i];
+            }
+            sums[r] = sum;
+        }
+    }
+    return context->is_cancelled(context->cancellation_context) ? REDWOOD_CANCELLED : REDWOOD_OK;
+}
+
+typedef struct {
+    const void *input;
+    const void *weight;
+    const void *bias;
+    void *output;
+    size_t tokens, width, outputs, columns;
+    uint32_t dtype;
+    const RedwoodKernelContext *context;
+    PackedActivation activation;
+} Task;
+
+static RedwoodStatus project(void *opaque, size_t tile, size_t worker) {
+    (void)worker;
+    const Task *task = opaque;
+    size_t tiles = task->outputs / task->columns + (task->outputs % task->columns != 0);
+    size_t row = tile / tiles * PACKED_ACTIVATION_TILE;
+    size_t rows = task->tokens - row < PACKED_ACTIVATION_TILE ? task->tokens - row : PACKED_ACTIVATION_TILE;
+    size_t first = tile % tiles * task->columns;
+    size_t end = task->outputs - first < task->columns ? task->outputs : first + task->columns;
+    for (size_t column = first; column < end; ++column) {
+        float sums[4] = {0};
+        RedwoodStatus status = accumulate(task->input, task->weight, task->width,
+            task->outputs, row, rows, column, task->dtype, task->context, &task->activation, sums);
+        if (status != REDWOOD_OK) {
+            return status;
+        }
+        float bias = redwood_load(task->bias, column, REDWOOD_BF16).f;
+        for (size_t r = 0; r < rows; ++r) {
+            size_t index = (row + r) * task->outputs + column;
+            redwood_store(task->output, index, REDWOOD_BF16, (RedwoodValue){.f = sums[r] + bias});
+        }
+    }
+    return task->context->is_cancelled(task->context->cancellation_context) ? REDWOOD_CANCELLED : REDWOOD_OK;
+}
+
+static RedwoodStatus run(const Task *task, void *workspace) {
+    const RedwoodThreadPool *pool = task->context->thread_pool;
+    if (pool->worker_count == 0) {
+        return REDWOOD_ERROR;
+    }
+    size_t panel_rows = task->tokens;
+    size_t groups = 0;
+    size_t group = 32;
+    if (workspace != NULL && task->tokens >= PACKED_ACTIVATION_TILE &&
+        task->width >= group && task->width <= 65536 && task->width % group == 0 &&
+        task->outputs >= 16 && fegetround() == FE_TONEAREST) {
+        size_t row_groups = task->width / group;
+        size_t row_bytes = task->width + row_groups * sizeof(float);
+        size_t space = packed_activation_space(task->tokens, task->width, task->outputs);
+        size_t capacity = space / row_bytes;
+        if (capacity < task->tokens) {
+            capacity = capacity / PACKED_ACTIVATION_TILE * PACKED_ACTIVATION_TILE;
+        }
+        if (capacity != 0) {
+            panel_rows = capacity;
+            groups = row_groups;
+        }
+    }
+
+    Task panel = *task;
+    size_t columns = task->outputs / pool->worker_count / 4;
+    columns = columns / 16 * 16;
+    panel.columns = columns < 16 ? 16 : columns;
+    size_t tiles = task->outputs / panel.columns + (task->outputs % panel.columns != 0);
+    uint32_t input_dtype = REDWOOD_BF16;
+    size_t input_stride = task->width * redwood_itemsize(input_dtype);
+    size_t output_stride = task->outputs * redwood_itemsize(REDWOOD_BF16);
+    for (size_t first = 0; first < task->tokens; first += panel.tokens) {
+        size_t remaining = task->tokens - first;
+        panel.tokens = remaining < panel_rows ? remaining : panel_rows;
+        panel.input = (const uint8_t *)task->input + first * input_stride;
+        panel.output = (uint8_t *)task->output + first * output_stride;
+        if (groups != 0) {
+            RedwoodStatus status = packed_activation_prepare(&panel.activation, workspace, panel.input,
+                input_dtype, panel.tokens, panel.width, groups, panel.context);
+            if (status != REDWOOD_OK) {
+                return status;
+            }
+        }
+        size_t rows = panel.tokens / PACKED_ACTIVATION_TILE + (panel.tokens % PACKED_ACTIVATION_TILE != 0);
+        size_t jobs = rows * tiles;
+        RedwoodStatus status = jobs == 1 ? project(&panel, 0, 0) : pool->run(pool->context, jobs, project, &panel);
+        if (status != REDWOOD_OK) {
+            return status;
+        }
+    }
+    return REDWOOD_OK;
+}
+
+REDWOOD_KERNEL RedwoodStatus redwood_scalar_packed_grouped_linear_bias_bf16(
+    void *const *outputs, const void *const *inputs, void *scratch,
+    const void *parameters, const RedwoodKernelContext *context
+) {
+    if (context->is_cancelled(context->cancellation_context)) {
+        return REDWOOD_CANCELLED;
+    }
+    size_t input_sizes[3], output_size, scratch_size;
+    RedwoodStatus status = requirements(parameters, input_sizes, &output_size, &scratch_size);
+    if (status != REDWOOD_OK || output_size == 0) {
+        return status;
+    }
+    const Parameters *p = parameters;
+    Task task = {
+        .input = inputs[0], .weight = inputs[1], .output = outputs[0], .bias = inputs[2],
+        .tokens = p->tokens, .width = p->width, .outputs = p->outputs,
+        .dtype = p->weight_dtype,
+        .context = context
+    };
+    return run(&task, scratch);
+}
+
+REDWOOD_KERNEL const char *redwood_scalar_packed_grouped_linear_bias_bf16_rdl(void) {
+    return "from redwood.rdl import *\n"
+           "from redwood.compiler.kernels.bindings import _contiguous_strides, _DTYPE_IDS, _product, _storage_shape\n"
+           "physical_inputs = ('x', 'weight', 'bias')\n"
+           "def bind(c):\n"
+           "    x, weight = (c.inputs[name] for name in ('x', 'weight'))\n"
+           "    output = c.outputs[0]\n"
+           "    if len(x.shape) != 2 or x.dtype != 'bf16' or output.dtype != 'bf16':\n"
+           "        raise ValueError('requires BF16 input and output')\n"
+           "    if any((v.strides or _contiguous_strides(v.shape)) != _contiguous_strides(v.shape) for v in (*c.inputs.values(), output)):\n"
+           "        raise ValueError('requires contiguous operands')\n"
+           "    if len(weight.shape) != 2 or weight.dtype not in {'grp_int4', 'grp_int8'} or _storage_shape(weight) != weight.shape:\n"
+           "        raise ValueError('requires a complete Q4 or Q8 matrix')\n"
+           "    bias = c.inputs['bias']\n"
+           "    if bias.dtype != 'bf16' or bias.shape != weight.shape[:1]:\n"
+           "        raise ValueError('requires a matching BF16 bias')\n"
+           "    outputs, width = weight.shape\n"
+           "    if x.shape[-1] != width or output.shape != (*x.shape[:-1], outputs):\n"
+           "        raise ValueError('incompatible dimensions')\n"
+           "    if width.value is None or width.value < 256 or width.value % 32:\n"
+           "        raise ValueError('unaligned grouped matrix')\n"
+           "    return dict(tokens=_product(x.shape[:-1]), width=width, outputs=outputs, weight_dtype=_DTYPE_IDS[weight.dtype])\n"
+           "\n"
+           "def pattern(x: Tensor, weight: Tensor, *, bias, dtype: DType = 'bf16') -> tuple[Tensor, ...]:\n"
+           "    if bias is None or dtype != 'bf16':\n"
+           "        raise ValueError('requires a BF16 projection cast')\n"
+           "    return (Cast(Linear(x, weight, bias=bias), 'bf16'),)\n";
+}
+
+REDWOOD_KERNEL const RedwoodParameterSchema *redwood_scalar_packed_grouped_linear_bias_bf16_parameters(void) {
+    static const RedwoodParameter fields[] = {
+        {"tokens", "size_t", offsetof(Parameters, tokens), NULL},
+        {"width", "size_t", offsetof(Parameters, width), NULL},
+        {"outputs", "size_t", offsetof(Parameters, outputs), NULL},
+        {"weight_dtype", "uint32_t", offsetof(Parameters, weight_dtype), NULL},
+    };
+    static const size_t inputs[] = {1, 1, 1}, outputs[] = {1};
+    static const RedwoodParameterSchema schema = {
+        sizeof(Parameters), REDWOOD_ALIGNOF(Parameters), 4, fields, 3, 1,
+        requirements, NULL, inputs, outputs, 4
+    };
+    return &schema;
+}
+
+REDWOOD_KERNEL const RedwoodCapabilities *redwood_scalar_packed_grouped_linear_bias_bf16_capabilities(void) {
+    static const RedwoodCapabilities caps = {REDWOOD_KERNEL_ABI_VERSION, REDWOOD_CAP_LIBM};
+    return &caps;
+}

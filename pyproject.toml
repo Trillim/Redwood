@@ -1,0 +1,66 @@
+[project]
+name = "redwood"
+version = "0.0.1"
+description = "The Fastest Local AI Inference Engine"
+readme = "README.md"
+license = "LicenseRef-Redwood-Attribution"
+license-files = ["LICENSE", "THIRD_PARTY_LICENSES"]
+authors = [
+    { name = "Vineet-V", email = "vineetv314@gmail.com" }
+]
+keywords = ["inference", "llm", "ai"]
+classifiers = [
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Operating System :: POSIX :: Linux",
+    "Operating System :: MacOS",
+    "Operating System :: Microsoft :: Windows",
+    "Topic :: Scientific/Engineering :: Artificial Intelligence",
+]
+requires-python = ">=3.12"
+dependencies = [
+    "jinja2==3.1.6",
+    "numpy==2.5.3",
+    "pillow==13.0.0",
+    "pydantic==2.13.5",
+    "scipy==1.18.1",
+    "sentencepiece==0.2.3",
+    "soundfile==0.14.0",
+    "transformers==5.23.0",
+]
+
+[project.scripts]
+redwood = "redwood:_main"
+
+[project.urls]
+Repository = "https://github.com/Trillim/Redwood"
+Issues = "https://github.com/Trillim/Redwood/issues"
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[dependency-groups]
+dev = [
+    "hypothesis==6.168.1",
+    "mypy==2.3.1",
+    "pytest==9.1.1",
+    "ruff==0.16.9",
+    "taskipy==1.14.1",
+]
+
+[tool.taskipy.tasks]
+lint = "ruff check ."
+fmt = "ruff format ."
+test = "pytest ."
+check = "task lint && mypy --strict redwood tests && task test"
+clean = "rm -rf build dist *.egg-info .pytest_cache .ruff_cache .mypy_cache"
+licenses = "uvx --from pip-licenses pip-licenses --python=.venv/bin/python --from=mixed --ignore-packages redwood --format=plain-vertical --with-license-file --with-notice-file --no-license-path --output-file THIRD_PARTY_LICENSES"
+build = "uv build"
+build-cpu = "python scripts/build_cpu.py"
+kernels = "python scripts/build_kernels.py"
+rebuild = "task clean && task build"
+
+[tool.ruff.lint]
+extend-select = ["I"]
