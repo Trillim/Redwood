@@ -1,6 +1,6 @@
 [project]
 name = "redwood-trillim"
-version = "0.0.1"
+version = "0.0.2"
 description = "The Fastest Local AI Inference Engine"
 readme = "README.md"
 license = "LicenseRef-Redwood-Attribution"
