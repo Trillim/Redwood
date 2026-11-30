@@ -147,6 +147,7 @@ def main() -> None:
                 _run(
                     [
                         *compiler,
+                        "-s",
                         "-dynamiclib" if macos else "-shared",
                         f"@{response}",
                         "-lm",
@@ -168,6 +169,7 @@ def main() -> None:
                     "c++",
                     *compiler[2:],
                     "-O3",
+                    "-s",
                     "-std=c++20",
                     "-Wall",
                     "-Wextra",
@@ -195,6 +197,7 @@ def main() -> None:
                     "c++",
                     *compiler[2:],
                     *(flag for flag in _FLAGS if flag != "-std=c11"),
+                    "-s",
                     "-std=c++20",
                     *([] if windows else ["-pthread"]),
                     "-dynamiclib" if macos else "-shared",
