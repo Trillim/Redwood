@@ -7,8 +7,9 @@ Provide an RDL program and the model's checkpoint files. RDL describes the archi
 RDL files are text programs you can share and reuse with compatible model checkpoints.
 
 ```sh
-redwood compile model.rdl checkpoint=/path/to/model --output /path/to/compiled-model
-redwood run /path/to/compiled-model
+uv add redwood-trillim
+uv run redwood compile model.rdl checkpoint=/path/to/model --output /path/to/compiled-model
+uv run redwood run /path/to/compiled-model
 ```
 
 Start with the [documentation overview](docs/overview.md), [installation](docs/installation.md) or [quick start](docs/quick-start.md).

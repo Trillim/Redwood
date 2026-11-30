@@ -5,7 +5,7 @@ import sys as _sys
 from importlib.metadata import version as _version
 from pathlib import Path as _Path
 
-_VERSION = _version("redwood")
+_VERSION = _version("redwood-trillim")
 _VERSION_ROOT = (
     _Path(_os.environ.get("REDWOOD_HOME", "~/.redwood")).expanduser().resolve()
     / _VERSION

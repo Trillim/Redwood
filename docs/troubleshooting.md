@@ -43,7 +43,9 @@ Standard processing loads assets from the compiled directory.
 
 ## CPU worker is missing
 
-Build it with `uv run task build-cpu`. Check that `REDWOOD_HOME` was the same during building and execution.
+For a wheel install, run `redwood version` to initialize the bundled components. If they were already moved and then removed, [force-reinstall the package](#shipped-native-files-were-removed).
+
+From a source checkout, build it with `uv run task build-cpu`. Check that `REDWOOD_HOME` was the same during building and execution.
 
 Execution requires the native worker as well as the Python package.
 
@@ -63,4 +65,4 @@ Close the instance and create a new session. Native failure and cancellation can
 
 ## Shipped native files were removed
 
-If you installed a wheel and remove its shipped worker or kernels from `REDWOOD_HOME`, restore them with `uv pip install --reinstall redwood` or `pip install --force-reinstall --no-deps redwood`.
+If you installed a wheel and remove its shipped worker or kernels from `REDWOOD_HOME`, restore them with `uv pip install --reinstall redwood-trillim` or `pip install --force-reinstall --no-deps redwood-trillim`.

@@ -5,7 +5,7 @@ section: "Start Here"
 order: 2
 ---
 
-Start with an [installed source checkout](installation.md), a model's `.rdl` file and its local checkpoint directory.
+Start with [Redwood installed](installation.md), a model's `.rdl` file and its local checkpoint directory.
 
 ## Compile the model
 

@@ -1,6 +1,6 @@
 [project]
-name = "redwood"
-version = "0.0.1"
+name = "redwood-trillim"
+version = "0.0.0"
 description = "The Fastest Local AI Inference Engine"
 readme = "README.md"
 license = "LicenseRef-Redwood-Attribution"
@@ -56,14 +56,15 @@ fmt = "ruff format ."
 test = "pytest ."
 check = "task lint && mypy --strict redwood tests && task test"
 clean = "rm -rf build dist *.egg-info .pytest_cache .ruff_cache .mypy_cache"
-licenses = "uvx --from pip-licenses pip-licenses --python=.venv/bin/python --from=mixed --ignore-packages redwood --format=plain-vertical --with-license-file --with-notice-file --no-license-path --output-file THIRD_PARTY_LICENSES"
+licenses = "uvx --from pip-licenses pip-licenses --python=.venv/bin/python --from=mixed --ignore-packages redwood-trillim --format=plain-vertical --with-license-file --with-notice-file --no-license-path --output-file THIRD_PARTY_LICENSES"
 build = "uv build"
-ship = "uv run --with hatchling python scripts/ship.py"
+ship = "uv run --env-file .env --with hatchling python scripts/ship.py"
 build-cpu = "python scripts/build_cpu.py"
 kernels = "python scripts/build_kernels.py"
 rebuild = "task clean && task build"
 
 [tool.hatch.build.targets.wheel]
+packages = ["redwood"]
 exclude = ["redwood/backends/**", "redwood/kernels/**"]
 
 [tool.hatch.build.targets.wheel.force-include]

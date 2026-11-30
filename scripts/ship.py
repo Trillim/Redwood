@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import os
+import platform
 import shutil
 import subprocess
 import sys
@@ -64,6 +65,15 @@ def compile_kernel(
 
 
 def main() -> None:
+    os.chdir(ROOT)
+    if subprocess.check_output(["git", "status", "--porcelain"], text=True).strip():
+        raise RuntimeError("Worktree must be clean before shipping")
+    head = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
+    bump = os.environ.get("BUMP", "patch")
+    if bump not in {"major", "minor", "patch"}:
+        raise ValueError("BUMP must be major, minor or patch")
+    if not os.environ.get("UV_PUBLISH_TOKEN"):
+        raise RuntimeError("UV_PUBLISH_TOKEN is required in .env or the environment")
     zig = shutil.which("zig")
     if zig is None:
         raise RuntimeError("Zig is required for shipping")
@@ -73,8 +83,20 @@ def main() -> None:
         ).strip()
     )
     jobs = min(os.cpu_count() or 1, 8)
+    version = subprocess.check_output(
+        ["uv", "version", "--bump", bump, "--dry-run", "--short"], text=True
+    ).strip()
+    release_tag = f"v{version}"
+    if subprocess.check_output(
+        ["git", "tag", "--list", release_tag], text=True
+    ).strip():
+        raise RuntimeError(f"Release tag already exists: {release_tag}")
+    subprocess.run(["uv", "version", "--bump", bump], check=True)
     dist = ROOT / "dist"
-    dist.mkdir(exist_ok=True)
+    if dist.exists():
+        shutil.rmtree(dist)
+    dist.mkdir()
+    wheels: list[str] = []
     for name, (target, tag, backend) in TARGETS.items():
         macos, windows = "macos" in target, "windows" in target
         print(f"Shipping {name}", flush=True)
@@ -198,7 +220,34 @@ def main() -> None:
             if destination.exists():
                 shutil.rmtree(destination)
             native.replace(destination)
+            wheels.append(wheel)
             print(f"Built {wheel}", flush=True)
+
+    host = (
+        "macos-arm64"
+        if platform.machine().lower() in {"arm64", "aarch64"}
+        else "macos-x86_64"
+    )
+    subprocess.run(
+        ["uv", "run", "task", "check"],
+        check=True,
+        env={
+            **os.environ,
+            "REDWOOD_CPU_WORKER": str(dist / host / "backends/cpu/worker"),
+        },
+    )
+    changes = subprocess.check_output(["git", "status", "--porcelain"], text=True)
+    current = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
+    if current != head or any(
+        line[3:] not in {"pyproject.toml", "uv.lock"} for line in changes.splitlines()
+    ):
+        raise RuntimeError("Worktree changed while shipping; refusing to publish")
+    subprocess.run(["uv", "publish", *wheels], check=True)
+    subprocess.run(["git", "add", "pyproject.toml", "uv.lock"], check=True)
+    subprocess.run(["git", "commit", "-m", f"chore: release {release_tag}"], check=True)
+    subprocess.run(
+        ["git", "tag", "-a", release_tag, "-m", f"Release {release_tag}"], check=True
+    )
 
 
 if __name__ == "__main__":

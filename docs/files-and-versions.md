@@ -14,6 +14,8 @@ $REDWOOD_HOME/
       <backend>/
     backends/
       cpu/
+    bench/
+      native.so
     compiled/
       <model-name>/
 ```
@@ -30,7 +32,9 @@ A compiled model carries its selected kernel libraries. Recompile it to use kern
 
 ## CPU worker
 
-The CPU worker lives under `<version>/backends/cpu/`, named `worker` or `worker.exe`. Build it with `uv run task build-cpu` from a source checkout.
+The CPU worker lives under `<version>/backends/cpu/`, named `worker` or `worker.exe`. Wheels supply it on the first CLI command. From a source checkout, build it with `uv run task build-cpu`.
+
+The compiler uses `<version>/bench/native.so` for kernel benchmarking. Wheels supply this helper too.
 
 ## Compiled models
 

@@ -28,7 +28,7 @@ def _setup() -> None:
     (_VERSION_ROOT / "compiled").mkdir(parents=True, exist_ok=True)
     moves = [(native / relative, _VERSION_ROOT / relative) for relative in paths]
     # RECORD retains skill names after their directories have moved.
-    record = distribution("redwood").read_text("RECORD") or ""
+    record = distribution("redwood-trillim").read_text("RECORD") or ""
     skills = set()
     for name, _, _ in csv.reader(record.splitlines()):
         path = Path(name)
