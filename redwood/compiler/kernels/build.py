@@ -20,6 +20,11 @@ from .kernel_pydantic_models import _KernelIndex, _KernelRequest
 from .native import _load_library, _read_capabilities, _read_schema
 
 _KERNEL_ROOT = Path(__file__).resolve().parents[2] / "kernels"
+_HEADER_ROOT = (
+    _KERNEL_ROOT
+    if (_KERNEL_ROOT / "common.h").is_file()
+    else _KERNEL_ROOT.parent / "include"
+)
 _FLAGS = (
     "-O3",
     "-std=c11",
@@ -105,6 +110,29 @@ def _host_backend() -> _Backend:
     if machine in {"aarch64", "arm64", "armv7l", "armv8l"}:
         return "neon"
     return "scalar"
+
+
+def _kernel_symbol(source: Path, assembly: bytes, *, leading_underscore: bool) -> str:
+    defined: set[bytes] = set(re.findall(rb"^([A-Za-z_]\w*):", assembly, re.MULTILINE))
+    exported: set[str] = {
+        name.decode("ascii")
+        for name in re.findall(
+            rb"^\s*\.(?:globl|global)\s+([A-Za-z_]\w*)", assembly, re.MULTILINE
+        )
+        if name in defined
+    }
+    if leading_underscore:
+        exported = {name.removeprefix("_") for name in exported}
+    suffixes = ("", "_rdl", "_parameters", "_capabilities")
+    roots = [
+        name[:-4]
+        for name in exported
+        if name.endswith("_rdl")
+        and {name[:-4] + suffix for suffix in suffixes} == exported
+    ]
+    if len(roots) != 1:
+        raise ValueError(f"{source}: expected one kernel with four exported functions")
+    return roots[0]
 
 
 def _build(request: _KernelRequest, *, progress: Callable[[str], None]) -> None:
@@ -218,7 +246,7 @@ def _build_backend(
                             *compiler,
                             *emit_flags,
                             "-I",
-                            str(_KERNEL_ROOT),
+                            str(_HEADER_ROOT),
                             "-S",
                             str(compiled_source),
                             "-o",
@@ -226,35 +254,12 @@ def _build_backend(
                         ],
                         workspace=temporary,
                     )
-                    assembly_source = assembly.read_bytes()
-                    defined = set(
-                        re.findall(rb"^([A-Za-z_]\w*):", assembly_source, re.MULTILINE)
+                    name = _kernel_symbol(
+                        source,
+                        assembly.read_bytes(),
+                        leading_underscore=sys.platform == "darwin"
+                        or (sys.platform == "win32" and c.sizeof(c.c_void_p) == 4),
                     )
-                    exported = {
-                        name.decode("ascii")
-                        for name in re.findall(
-                            rb"^\s*\.(?:globl|global)\s+([A-Za-z_]\w*)",
-                            assembly_source,
-                            re.MULTILINE,
-                        )
-                        if name in defined
-                    }
-                    if sys.platform == "darwin" or (
-                        sys.platform == "win32" and c.sizeof(c.c_void_p) == 4
-                    ):
-                        exported = {name.removeprefix("_") for name in exported}
-                    suffixes = ("", "_rdl", "_parameters", "_capabilities")
-                    roots = [
-                        name[:-4]
-                        for name in exported
-                        if name.endswith("_rdl")
-                        and {name[:-4] + suffix for suffix in suffixes} == exported
-                    ]
-                    if len(roots) != 1:
-                        raise ValueError(
-                            f"{source}: expected one kernel with four exported functions"
-                        )
-                    name = roots[0]
                     if name in reserved:
                         other = "custom" if builtin else "built-in"
                         raise RuntimeError(
@@ -369,7 +374,17 @@ def _build_backend(
 
 @contextmanager
 def _build_cpu() -> Iterator[Path]:
+    installed = _VERSION_ROOT / "bench/native.so"
+    if installed.is_file():
+        yield installed
+        return
     source = Path(__file__).resolve().parents[2] / "backends/cpu/native.cpp"
+    if not source.is_file():
+        raise FileNotFoundError(
+            f"CPU benchmark library not found: {installed}. "
+            "Run 'redwood version' to initialize the installed wheel or"
+            "force reinstall the package if the executables are deleted."
+        )
     flags = (
         *(flag for flag in _FLAGS if flag != "-std=c11"),
         "-std=c++20",
@@ -387,7 +402,7 @@ def _build_cpu() -> Iterator[Path]:
                         *compiler,
                         *flags,
                         "-I",
-                        str(_KERNEL_ROOT),
+                        str(_HEADER_ROOT),
                         str(source),
                         "-o",
                         str(output),

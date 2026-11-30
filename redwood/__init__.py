@@ -22,12 +22,19 @@ def _main() -> None:
         parser.add_argument("command", choices=commands)
         parser.parse_args(arguments)
         return
-    if arguments[0] == "version":
-        parser = ArgumentParser(prog="redwood version")
-        parser.parse_args(arguments[1:])
-        print(_VERSION)
-        return
     try:
+        from ._setup import _setup
+
+        try:
+            _setup()
+        except (OSError, RuntimeError) as error:
+            print(f"Setup failed: {error}", file=_sys.stderr)
+            raise SystemExit(1) from None
+        if arguments[0] == "version":
+            parser = ArgumentParser(prog="redwood version")
+            parser.parse_args(arguments[1:])
+            print(_VERSION)
+            return
         if arguments[0] == "compile":
             from .compiler.cli import _parse_args
             from .compiler.compile import _compile_model

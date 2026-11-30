@@ -2985,6 +2985,7 @@ typedef struct {
     const RedwoodKernelContext *context;
 } SigmoidTask;
 
+#if defined(__APPLE__) || defined(__linux__)
 static float32x4_t sigmoid_exp4(float32x4_t x) {
     if (vminvq_u32(vandq_u32(vcgeq_f32(x, vdupq_n_f32(-87.0f)),
                               vcleq_f32(x, vdupq_n_f32(0.0f)))) != UINT32_MAX) {
@@ -3020,7 +3021,6 @@ static float32x4_t sigmoid_sigmoid4(float32x4_t value) {
     return vbslq_f32(vcgeq_f32(value, vdupq_n_f32(0.0f)), positive, negative);
 }
 
-#if defined(__APPLE__) || defined(__linux__)
 static float32x4_t silu4_prefill(float32x4_t value) {
     return vmulq_f32(value, sigmoid_sigmoid4(value));
 }

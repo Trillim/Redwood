@@ -50,8 +50,9 @@ def _worker_path() -> Path:
     )
     if not path.is_file():
         raise FileNotFoundError(
-            f"CPU worker executable not found: {path}. Run 'uv run task build-cpu' "
-            "or set REDWOOD_CPU_WORKER to a prebuilt executable."
+            f"CPU worker executable not found: {path}. "
+            "Run 'redwood version' to initialize the installed wheel or"
+            "force reinstall the package if the executables are deleted."
         )
     return path
 

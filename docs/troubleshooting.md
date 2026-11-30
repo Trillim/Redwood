@@ -60,3 +60,7 @@ The standard text and audio postprocessors reject a true `truncated` output. Sho
 ## A run was cancelled or failed
 
 Close the instance and create a new session. Native failure and cancellation can leave partially updated state, so retry on a fresh instance. See [sessions and cancellation](sessions.md).
+
+## Shipped native files were removed
+
+If you installed a wheel and remove its shipped worker or kernels from `REDWOOD_HOME`, restore them with `uv pip install --reinstall redwood` or `pip install --force-reinstall --no-deps redwood`.
