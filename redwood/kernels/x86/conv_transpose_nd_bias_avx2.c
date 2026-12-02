@@ -557,6 +557,80 @@ static RedwoodStatus convolve(void *opaque, size_t tile, size_t worker) {
 }
 
 
+enum { TRANSPOSE_POSITIONS = 32 };
+
+__attribute__((target("avx2"), always_inline)) static inline RedwoodStatus transpose_vectors(
+    const Task *task, size_t output, size_t position, size_t phase, size_t vectors, float bias
+) {
+    const Parameters *p = task->p;
+    size_t stride = p->stride[0];
+    __m256 current[2], previous[2];
+    for (size_t v = 0; v < vectors; ++v) {
+        current[v] = previous[v] = _mm256_setzero_ps();
+    }
+    for (size_t channel = 0; channel < p->channels; ++channel) {
+        if ((channel & 63) == 0 && task->context->is_cancelled(task->context->cancellation_context)) {
+            return REDWOOD_CANCELLED;
+        }
+        size_t weight = (channel * p->outputs + output) * task->kernel_volume + phase;
+        __m256 now = _mm256_set1_ps(weight_value(task, weight));
+        __m256 before = _mm256_set1_ps(weight_value(task, weight + stride));
+        const float *source = (const float *)task->input + channel * p->channel_stride + position;
+        for (size_t v = 0; v < vectors; ++v) {
+            __m256 x = _mm256_loadu_ps(source + 8 * v);
+            __m256 x_previous = _mm256_loadu_ps(source + 8 * v - 1);
+            current[v] = _mm256_add_ps(current[v], _mm256_mul_ps(x, now));
+            previous[v] = _mm256_add_ps(previous[v], _mm256_mul_ps(x_previous, before));
+        }
+    }
+    __m256 bias_vector = _mm256_set1_ps(bias);
+    float *destination = (float *)task->output + output * task->output_volume + position * stride + phase;
+    for (size_t v = 0; v < vectors; ++v) {
+        float values[8];
+        _mm256_storeu_ps(values, _mm256_add_ps(_mm256_add_ps(current[v], previous[v]), bias_vector));
+        for (size_t lane = 0; lane < 8; ++lane) {
+            destination[(8 * v + lane) * stride] = values[lane];
+        }
+    }
+    return REDWOOD_OK;
+}
+
+__attribute__((target("avx2"))) static RedwoodStatus transpose_two_tap(void *opaque, size_t tile, size_t worker) {
+    (void)worker;
+    const Task *task = opaque;
+    const Parameters *p = task->p;
+    size_t stride = p->stride[0], positions = task->output_volume / stride;
+    size_t tiles = positions / TRANSPOSE_POSITIONS + (positions % TRANSPOSE_POSITIONS != 0);
+    size_t output = tile / tiles, begin = tile % tiles * TRANSPOSE_POSITIONS;
+    size_t end = positions - begin < TRANSPOSE_POSITIONS ? positions : begin + TRANSPOSE_POSITIONS;
+    size_t interior_end = end < task->input_volume ? end : task->input_volume;
+    float bias = redwood_load(task->bias, output, p->bias_dtype).f;
+    for (size_t phase = 0; phase < stride; ++phase) {
+        for (size_t position = begin; position < end;) {
+            if (task->context->is_cancelled(task->context->cancellation_context)) {
+                return REDWOOD_CANCELLED;
+            }
+            size_t interior = position != 0 && position < interior_end ? interior_end - position : 0;
+            RedwoodStatus status;
+            if (interior >= 16) {
+                status = transpose_vectors(task, output, position, phase, 2, bias);
+                position += 16;
+            } else if (interior >= 8) {
+                status = transpose_vectors(task, output, position, phase, 1, bias);
+                position += 8;
+            } else {
+                size_t out[] = {position * stride + phase};
+                status = convolve1(task, output, out[0], out);
+                ++position;
+            }
+            if (status != REDWOOD_OK) {
+                return status;
+            }
+        }
+    }
+    return REDWOOD_OK;
+}
+
 REDWOOD_KERNEL RedwoodStatus redwood_x86_conv_transpose_nd_bias(void *const *outputs, const void *const *inputs, void *scratch,
                                                   const void *parameters, const RedwoodKernelContext *context) {
     (void)scratch;
@@ -581,6 +655,16 @@ REDWOOD_KERNEL RedwoodStatus redwood_x86_conv_transpose_nd_bias(void *const *out
         output_stride *= p->output_shape[axis];
     }
     task.output_contiguous = task.output_contiguous && p->output_channel_stride == output_stride;
+    if (p->dimensions == 1 && p->groups == 1 && p->channels >= 16 && task.output_contiguous &&
+        p->input_dtype == REDWOOD_FP32 && p->output_dtype == REDWOOD_FP32 &&
+        (p->weight_dtype == REDWOOD_FP32 || p->weight_dtype == REDWOOD_BF16) &&
+        p->input_strides[0] == 1 && p->padding[0] == 0 && p->output_padding[0] == 0 &&
+        p->dilation[0] == 1 && p->stride[0] == task.kernel_volume / 2 && task.kernel_volume % 2 == 0 &&
+        (uintptr_t)task.output % sizeof(float) == 0) {
+        size_t positions = task.output_volume / p->stride[0];
+        size_t tiles = positions / TRANSPOSE_POSITIONS + (positions % TRANSPOSE_POSITIONS != 0);
+        return context->thread_pool->run(context->thread_pool->context, p->outputs * tiles, transpose_two_tap, &task);
+    }
     size_t tiles = task.output_volume / 64 + (task.output_volume % 64 != 0);
     return context->thread_pool->run(context->thread_pool->context, p->outputs * tiles, convolve, &task);
 }

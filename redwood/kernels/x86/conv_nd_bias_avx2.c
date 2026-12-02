@@ -45,6 +45,26 @@ static bool volume(size_t dimensions, const size_t *shape, size_t *result) {
     return true;
 }
 
+enum { DENSE_POSITIONS = 16, DENSE_OUTPUTS = 4, DENSE_LANES = 16 };
+
+typedef struct {
+    const Task *task;
+    float *columns;
+    size_t width, tiles, lanes;
+} DenseConvTask;
+
+static size_t dense_conv_width(const Parameters *p) {
+    if (p->dimensions != 1 || p->groups != 1 || p->channels < 16 || p->outputs < 16 ||
+        p->input_dtype != REDWOOD_FP32 || p->output_dtype != REDWOOD_FP32 ||
+        (p->weight_dtype != REDWOOD_FP32 && p->weight_dtype != REDWOOD_BF16) ||
+        p->stride[0] != 1 || p->padding[0] != 0 || p->dilation[0] != 1 ||
+        p->output_strides[0] != 1 || p->output_channel_stride != p->output_shape[0]) {
+        return 0;
+    }
+    size_t width;
+    return product(p->channels, p->kernel[0], &width) && width <= 8192 ? width : 0;
+}
+
 /* F(4,3): transform 6x6 input patches, multiply in blocks of six channels,
    and reconstruct 4x4 output tiles. The sixteen tile lanes share each weight. */
 typedef struct {
@@ -210,6 +230,12 @@ static RedwoodStatus requirements(const void *parameters, size_t *inputs, size_t
         return REDWOOD_ERROR;
     }
 #endif
+    size_t width = dense_conv_width(p);
+    if (width) {
+        size_t tiles = output_volume / DENSE_POSITIONS + (output_volume % DENSE_POSITIONS != 0);
+        size_t lanes = tiles < DENSE_LANES ? tiles : DENSE_LANES;
+        *scratch = width * DENSE_POSITIONS * lanes * sizeof(float);
+    }
     WinogradLayout layout;
     if (winograd_layout(p, &layout)) {
         *scratch = layout.count * sizeof(float);
@@ -1041,6 +1067,84 @@ __attribute__((target("avx2"))) static RedwoodStatus depthwise_time_major(void *
     return REDWOOD_OK;
 }
 
+__attribute__((target("avx2,fma"))) static RedwoodStatus dense_conv(void *opaque, size_t lane, size_t worker) {
+    (void)worker;
+    const DenseConvTask *dense = opaque;
+    const Task *task = dense->task;
+    const Parameters *p = task->p;
+    float *columns = dense->columns + lane * dense->width * DENSE_POSITIONS;
+    size_t time_stride = p->input_strides[0], kernel = task->kernel_volume;
+    for (size_t tile = lane; tile < dense->tiles; tile += dense->lanes) {
+        size_t position = tile * DENSE_POSITIONS;
+        size_t count = task->output_volume - position;
+        if (count > DENSE_POSITIONS) {
+            count = DENSE_POSITIONS;
+        }
+        for (size_t c = 0; c < p->channels; ++c) {
+            if ((c & 63) == 0 && task->context->is_cancelled(task->context->cancellation_context)) {
+                return REDWOOD_CANCELLED;
+            }
+            const float *source = (const float *)task->input + c * p->channel_stride + position * time_stride;
+            for (size_t k = 0; k < kernel; ++k) {
+                float *column = columns + (c * kernel + k) * DENSE_POSITIONS;
+                if (time_stride == 1) {
+                    memcpy(column, source + k, count * sizeof(float));
+                } else {
+                    for (size_t t = 0; t < count; ++t) {
+                        column[t] = source[(k + t) * time_stride];
+                    }
+                }
+                memset(column + count, 0, (DENSE_POSITIONS - count) * sizeof(float));
+            }
+        }
+
+        for (size_t output = 0; output < p->outputs; output += DENSE_OUTPUTS) {
+            if (task->context->is_cancelled(task->context->cancellation_context)) {
+                return REDWOOD_CANCELLED;
+            }
+            size_t rows = p->outputs - output;
+            if (rows > DENSE_OUTPUTS) {
+                rows = DENSE_OUTPUTS;
+            }
+            __m256 sums[DENSE_OUTPUTS][2];
+            size_t weights[DENSE_OUTPUTS];
+            for (size_t row = 0; row < DENSE_OUTPUTS; ++row) {
+                weights[row] = (output + (row < rows ? row : 0)) * dense->width;
+                sums[row][0] = sums[row][1] = _mm256_setzero_ps();
+            }
+            for (size_t k = 0; k < dense->width; ++k) {
+                __m256 x0 = _mm256_loadu_ps(columns + k * DENSE_POSITIONS);
+                __m256 x1 = _mm256_loadu_ps(columns + k * DENSE_POSITIONS + 8);
+                for (size_t row = 0; row < DENSE_OUTPUTS; ++row) {
+                    size_t index = weights[row] + k;
+                    float weight = p->weight_dtype == REDWOOD_FP32
+                        ? ((const float *)task->weight)[index]
+                        : redwood_bf16(((const uint16_t *)task->weight)[index]);
+                    __m256 broadcast = _mm256_set1_ps(weight);
+                    sums[row][0] = _mm256_fmadd_ps(x0, broadcast, sums[row][0]);
+                    sums[row][1] = _mm256_fmadd_ps(x1, broadcast, sums[row][1]);
+                }
+            }
+            for (size_t row = 0; row < rows; ++row) {
+                __m256 bias = _mm256_set1_ps(redwood_load(task->bias, output + row, p->bias_dtype).f);
+                __m256 first = _mm256_add_ps(sums[row][0], bias);
+                __m256 second = _mm256_add_ps(sums[row][1], bias);
+                float *destination = (float *)task->output + (output + row) * task->output_volume + position;
+                if (count == DENSE_POSITIONS) {
+                    _mm256_storeu_ps(destination, first);
+                    _mm256_storeu_ps(destination + 8, second);
+                } else {
+                    float values[DENSE_POSITIONS];
+                    _mm256_storeu_ps(values, first);
+                    _mm256_storeu_ps(values + 8, second);
+                    memcpy(destination, values, count * sizeof(float));
+                }
+            }
+        }
+    }
+    return REDWOOD_OK;
+}
+
 static RedwoodStatus convolve_batch(void *opaque, size_t batch, size_t worker) {
     const Task *task = opaque;
     size_t tiles = task->output_volume / 64 + (task->output_volume % 64 != 0);
@@ -1057,7 +1161,6 @@ static RedwoodStatus convolve_batch(void *opaque, size_t batch, size_t worker) {
 
 REDWOOD_KERNEL RedwoodStatus redwood_x86_conv_nd_bias(void *const *outputs, const void *const *inputs, void *scratch,
                                                   const void *parameters, const RedwoodKernelContext *context) {
-    (void)scratch;
     const Parameters *p = parameters;
     if (context->is_cancelled(context->cancellation_context)) {
         return REDWOOD_CANCELLED;
@@ -1079,9 +1182,25 @@ REDWOOD_KERNEL RedwoodStatus redwood_x86_conv_nd_bias(void *const *outputs, cons
         output_stride *= p->output_shape[axis];
     }
     task.output_contiguous = task.output_contiguous && p->output_channel_stride == output_stride;
+    bool fma = fma_available();
     WinogradLayout layout;
-    if (fma_available() && winograd_layout(p, &layout)) {
+    if (fma && winograd_layout(p, &layout)) {
         return winograd(&task, scratch, &layout);
+    }
+    size_t width = dense_conv_width(p);
+    if (fma && width && (uintptr_t)task.input % sizeof(float) == 0 &&
+        (uintptr_t)task.weight % redwood_itemsize(p->weight_dtype) == 0 &&
+        (uintptr_t)task.output % sizeof(float) == 0) {
+        size_t tiles = task.output_volume / DENSE_POSITIONS + (task.output_volume % DENSE_POSITIONS != 0);
+        size_t lanes = context->thread_pool->worker_count;
+        if (lanes > DENSE_LANES) {
+            lanes = DENSE_LANES;
+        }
+        if (lanes > tiles) {
+            lanes = tiles;
+        }
+        DenseConvTask dense = {&task, scratch, width, tiles, lanes};
+        return context->thread_pool->run(context->thread_pool->context, lanes, dense_conv, &dense);
     }
     if (p->dimensions == 1 && p->groups == p->channels && p->outputs == p->channels &&
         p->input_dtype == REDWOOD_FP32 && p->output_dtype == REDWOOD_FP32 && redwood_float(p->weight_dtype) &&

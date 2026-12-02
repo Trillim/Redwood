@@ -1,6 +1,7 @@
 #include "common.h"
 #include <immintrin.h>
 #define SIMD __attribute__((target("avx2,fma")))
+#define TILE 128
 typedef struct {
     size_t channels, length, outputs, stride, output_length;
     uint32_t input_dtype, weight_dtype, bias_dtype, output_dtype;
@@ -10,6 +11,8 @@ typedef struct {
     const void *input, *weight, *bias;
     const Parameters *p;
     const RedwoodKernelContext *context;
+    size_t tiles;
+    bool round_dot;
 } Task;
 static RedwoodStatus requirements(const void *parameters, size_t *inputs, size_t *outputs, size_t *scratch) {
     const Parameters *p = parameters;
@@ -27,84 +30,183 @@ static RedwoodStatus requirements(const void *parameters, size_t *inputs, size_t
     outputs[0] = p->outputs * p->output_length * redwood_itemsize(p->output_dtype);
     return REDWOOD_OK;
 }
-SIMD static __m256 load8(const Task *t, size_t index) {
-    const Parameters *p = t->p;
-    if (p->input_dtype == REDWOOD_FP32) {
+SIMD static inline __m256 load8(const Task *t, size_t index) {
+    if (t->p->input_dtype == REDWOOD_FP32) {
         const float *data = (const float *)t->input + index;
-        if (p->stride == 1) return _mm256_loadu_ps(data);
-        return _mm256_i32gather_ps(data, _mm256_setr_epi32(0, 2, 4, 6, 8, 10, 12, 14), 4);
+        __m256 first = _mm256_loadu_ps(data);
+        if (t->p->stride == 1) {
+            return first;
+        }
+        /* The second load ends at the last even lane. */
+        __m256 second = _mm256_loadu_ps(data + 7);
+        __m256 alternate = _mm256_shuffle_ps(first, second, _MM_SHUFFLE(3, 1, 2, 0));
+        return _mm256_castpd_ps(_mm256_permute4x64_pd(_mm256_castps_pd(alternate), _MM_SHUFFLE(3, 1, 2, 0)));
     }
     const uint16_t *data = (const uint16_t *)t->input + index;
-    __m256i bits = p->stride == 1 ? _mm256_cvtepu16_epi32(_mm_loadu_si128((const __m128i *)data))
-                                  : _mm256_loadu_si256((const __m256i *)data);
+    __m256i bits = t->p->stride == 1
+        ? _mm256_cvtepu16_epi32(_mm_loadu_si128((const __m128i *)data))
+        : _mm256_loadu_si256((const __m256i *)data);
     return _mm256_castsi256_ps(_mm256_slli_epi32(bits, 16));
 }
-static void store(const Task *t, size_t index, float value) {
-    if (t->p->output_dtype == REDWOOD_FP32)
-        memcpy((float *)t->output + index, &value, 4);
-    else {
-        uint16_t bits = redwood_to_bf16(value);
-        memcpy((uint16_t *)t->output + index, &bits, 2);
+
+static inline float load_weight(const Task *t, size_t index) {
+    if (t->p->weight_dtype == REDWOOD_FP32) {
+        float value;
+        memcpy(&value, (const float *)t->weight + index, sizeof(value));
+        return value;
     }
+    uint16_t bits;
+    memcpy(&bits, (const uint16_t *)t->weight + index, sizeof(bits));
+    return redwood_bf16(bits);
 }
+
+SIMD static inline __m256i to_bf16(__m256 values) {
+    __m256i bits = _mm256_castps_si256(values);
+    __m256i upper = _mm256_srli_epi32(bits, 16);
+    __m256i absolute = _mm256_and_si256(bits, _mm256_set1_epi32(0x7fffffff));
+    __m256i nan = _mm256_cmpgt_epi32(absolute, _mm256_set1_epi32(0x7f800000));
+    __m256i rounding = _mm256_add_epi32(_mm256_set1_epi32(0x7fff), _mm256_and_si256(upper, _mm256_set1_epi32(1)));
+    __m256i rounded = _mm256_srli_epi32(_mm256_add_epi32(bits, rounding), 16);
+    return _mm256_blendv_epi8(rounded, _mm256_or_si256(upper, _mm256_set1_epi32(0x40)), nan);
+}
+
+SIMD static inline void store8(const Task *t, size_t index, __m256 values, __m256 bias) {
+    if (t->round_dot) {
+        values = _mm256_castsi256_ps(_mm256_slli_epi32(to_bf16(values), 16));
+    }
+    values = _mm256_add_ps(values, bias);
+    bool round_bias = t->round_dot && t->p->bias_dtype == REDWOOD_BF16;
+    if (t->p->output_dtype == REDWOOD_FP32) {
+        if (round_bias) {
+            values = _mm256_castsi256_ps(_mm256_slli_epi32(to_bf16(values), 16));
+        }
+        _mm256_storeu_ps((float *)t->output + index, values);
+        return;
+    }
+    __m256i bits = to_bf16(values);
+    __m128i packed = _mm_packus_epi32(_mm256_castsi256_si128(bits), _mm256_extracti128_si256(bits, 1));
+    _mm_storeu_si128((__m128i *)((uint16_t *)t->output + index), packed);
+}
+
+static RedwoodStatus convolve_edge(const Task *t, size_t column, size_t position, float bias) {
+    const Parameters *p = t->p;
+    float sum = 0.0f;
+    for (size_t channel = 0; channel < p->channels; ++channel) {
+        if ((channel & 63) == 0 && t->context->is_cancelled(t->context->cancellation_context)) {
+            return REDWOOD_CANCELLED;
+        }
+        for (size_t k = 0; k < 3; ++k) {
+            size_t offset = position * p->stride + k;
+            if (offset != 0 && offset <= p->length) {
+                float value = redwood_load(t->input, channel * p->length + offset - 1, p->input_dtype).f;
+                float weight = load_weight(t, (column * p->channels + channel) * 3 + k);
+                sum += value * weight;
+            }
+        }
+    }
+    if (t->round_dot) {
+        sum = redwood_bf16(redwood_to_bf16(sum));
+    }
+    sum += bias;
+    if (t->round_dot && p->bias_dtype == REDWOOD_BF16) {
+        sum = redwood_bf16(redwood_to_bf16(sum));
+    }
+    redwood_store(t->output, column * p->output_length + position, p->output_dtype, (RedwoodValue){.f = sum});
+    return REDWOOD_OK;
+}
+
+SIMD __attribute__((always_inline)) static inline RedwoodStatus convolve_vectors(
+    const Task *t, size_t column, size_t position, size_t vectors, float bias0, float bias1
+) {
+    const Parameters *p = t->p;
+    bool pair = column + 1 < p->outputs;
+    __m256 sums0[4], sums1[4];
+    for (size_t i = 0; i < vectors; ++i) {
+        sums0[i] = _mm256_setzero_ps();
+        sums1[i] = _mm256_setzero_ps();
+    }
+    for (size_t channel = 0; channel < p->channels; ++channel) {
+        if ((channel & 63) == 0 && t->context->is_cancelled(t->context->cancellation_context)) {
+            return REDWOOD_CANCELLED;
+        }
+        size_t weight0 = (column * p->channels + channel) * 3;
+        size_t weight1 = weight0 + (pair ? p->channels * 3 : 0);
+        size_t input = channel * p->length + position * p->stride - 1;
+        for (size_t k = 0; k < 3; ++k) {
+            __m256 w0 = _mm256_set1_ps(load_weight(t, weight0 + k));
+            __m256 w1 = _mm256_set1_ps(load_weight(t, weight1 + k));
+            for (size_t i = 0; i < vectors; ++i) {
+                __m256 x = load8(t, input + k + i * 8 * p->stride);
+                sums0[i] = _mm256_fmadd_ps(x, w0, sums0[i]);
+                sums1[i] = _mm256_fmadd_ps(x, w1, sums1[i]);
+            }
+        }
+    }
+    __m256 add0 = _mm256_set1_ps(bias0);
+    __m256 add1 = _mm256_set1_ps(bias1);
+    size_t out = column * p->output_length + position;
+    for (size_t i = 0; i < vectors; ++i) {
+        store8(t, out + i * 8, sums0[i], add0);
+        if (pair) {
+            store8(t, out + p->output_length + i * 8, sums1[i], add1);
+        }
+    }
+    return REDWOOD_OK;
+}
+
 SIMD static RedwoodStatus convolve(void *opaque, size_t tile, size_t worker) {
     (void)worker;
     const Task *t = opaque;
     const Parameters *p = t->p;
-    size_t tiles = p->output_length / 128 + (p->output_length % 128 != 0), column = tile / tiles;
-    size_t first = tile % tiles * 128, end = p->output_length - first < 128 ? p->output_length : first + 128;
-    float bias = redwood_load(t->bias, column, p->bias_dtype).f;
-    size_t position = first;
-    for (; position < end;) {
-        if (t->context->is_cancelled(t->context->cancellation_context)) return REDWOOD_CANCELLED;
-        if (position == 0 || end - position < 32 || (position + 31) * p->stride + p->stride >= p->length) {
-            float sum = bias;
-            for (size_t c = 0; c < p->channels; ++c) {
-                if ((c & 63) == 0 && t->context->is_cancelled(t->context->cancellation_context))
-                    return REDWOOD_CANCELLED;
-                for (size_t k = 0; k < 3; ++k) {
-                    size_t ix = position * p->stride + k;
-                    if (ix == 0 || ix > p->length) continue;
-                    sum += redwood_load(t->input, c * p->length + ix - 1, p->input_dtype).f *
-                           redwood_load(t->weight, (column * p->channels + c) * 3 + k, p->weight_dtype).f;
-                }
+    size_t column = 2 * (tile / t->tiles);
+    size_t position = tile % t->tiles * TILE;
+    size_t end = p->output_length - position < TILE ? p->output_length : position + TILE;
+    size_t last_input = 2 + (p->stride == 2 && p->input_dtype == REDWOOD_BF16);
+    size_t interior_end = p->length < last_input ? 0 : (p->length - last_input) / p->stride + 1;
+    if (interior_end > end) {
+        interior_end = end;
+    }
+    float bias0 = redwood_load(t->bias, column, p->bias_dtype).f;
+    bool pair = column + 1 < p->outputs;
+    float bias1 = pair ? redwood_load(t->bias, column + 1, p->bias_dtype).f : 0.0f;
+    while (position < end) {
+        if (t->context->is_cancelled(t->context->cancellation_context)) {
+            return REDWOOD_CANCELLED;
+        }
+        RedwoodStatus status;
+        size_t remaining = position && position < interior_end ? interior_end - position : 0;
+        if (remaining >= 32) {
+            status = convolve_vectors(t, column, position, 4, bias0, bias1);
+            position += 32;
+        } else if (remaining >= 8) {
+            status = convolve_vectors(t, column, position, 1, bias0, bias1);
+            position += 8;
+        } else {
+            status = convolve_edge(t, column, position, bias0);
+            if (status == REDWOOD_OK && pair) {
+                status = convolve_edge(t, column + 1, position, bias1);
             }
-            store(t, column * p->output_length + position, sum);
             ++position;
-            continue;
         }
-        __m256 a = _mm256_set1_ps(bias), b = a, c = a, d = a;
-        for (size_t channel = 0; channel < p->channels; ++channel) {
-            if ((channel & 63) == 0 && t->context->is_cancelled(t->context->cancellation_context))
-                return REDWOOD_CANCELLED;
-            for (size_t k = 0; k < 3; ++k) {
-                __m256 weight = _mm256_set1_ps(
-                    redwood_load(t->weight, (column * p->channels + channel) * 3 + k, p->weight_dtype).f);
-                size_t ix = channel * p->length + position * p->stride + k - 1;
-                a = _mm256_fmadd_ps(load8(t, ix), weight, a);
-                b = _mm256_fmadd_ps(load8(t, ix + 8 * p->stride), weight, b);
-                c = _mm256_fmadd_ps(load8(t, ix + 16 * p->stride), weight, c);
-                d = _mm256_fmadd_ps(load8(t, ix + 24 * p->stride), weight, d);
-            }
+        if (status != REDWOOD_OK) {
+            return status;
         }
-        float values[32];
-        _mm256_storeu_ps(values, a);
-        _mm256_storeu_ps(values + 8, b);
-        _mm256_storeu_ps(values + 16, c);
-        _mm256_storeu_ps(values + 24, d);
-        for (size_t i = 0; i < 32; ++i)
-            store(t, column * p->output_length + position + i, values[i]);
-        position += 32;
     }
     return REDWOOD_OK;
 }
+
 REDWOOD_KERNEL RedwoodStatus redwood_x86_conv1d_avx2(void *const *outputs, const void *const *inputs, void *scratch,
                                                      const void *parameters, const RedwoodKernelContext *context) {
     (void)scratch;
+    if (context->is_cancelled(context->cancellation_context)) {
+        return REDWOOD_CANCELLED;
+    }
     const Parameters *p = parameters;
-    Task task = {outputs[0], inputs[0], inputs[1], inputs[2], p, context};
-    size_t tiles = p->output_length / 128 + (p->output_length % 128 != 0);
-    return context->thread_pool->run(context->thread_pool->context, p->outputs * tiles, convolve, &task);
+    size_t tiles = p->output_length / TILE + (p->output_length % TILE != 0);
+    size_t pairs = p->outputs / 2 + (p->outputs % 2 != 0);
+    bool round_dot = p->input_dtype == REDWOOD_BF16 && p->weight_dtype == REDWOOD_BF16;
+    Task task = {outputs[0], inputs[0], inputs[1], inputs[2], p, context, tiles, round_dot};
+    return context->thread_pool->run(context->thread_pool->context, pairs * tiles, convolve, &task);
 }
 REDWOOD_KERNEL const char *redwood_x86_conv1d_avx2_rdl(void) {
     return "from redwood.rdl import *\n"

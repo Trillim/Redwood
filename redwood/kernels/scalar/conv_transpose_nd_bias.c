@@ -470,6 +470,86 @@ static RedwoodStatus convolve(void *opaque, size_t tile, size_t worker) {
     return REDWOOD_OK;
 }
 
+#define TRANSPOSE_POSITIONS 16
+
+static RedwoodStatus convolve_phased(void *opaque, size_t job, size_t worker) {
+    (void)worker;
+    const Task *task = opaque;
+    const Parameters *p = task->p;
+    /* Each phase uses one tap at the current sample and one at the previous sample. */
+    size_t stride = p->stride[0];
+    size_t positions = task->input_volume + 1;
+    size_t tiles = positions / TRANSPOSE_POSITIONS + (positions % TRANSPOSE_POSITIONS != 0);
+    size_t output = job / tiles / stride, phase = job / tiles % stride;
+    size_t first = job % tiles * TRANSPOSE_POSITIONS, count = positions - first;
+    if (count > TRANSPOSE_POSITIONS) {
+        count = TRANSPOSE_POSITIONS;
+    }
+    size_t input_group = p->channels / p->groups, output_group = p->outputs / p->groups;
+    size_t channel_begin = output / output_group * input_group;
+    size_t weight_stride = output_group * task->kernel_volume;
+    size_t weight_offset = output % output_group * task->kernel_volume + phase;
+#if USE_NEON
+    float32x4_t current[TRANSPOSE_POSITIONS / 4] = {0}, previous[TRANSPOSE_POSITIONS / 4] = {0};
+#else
+    float current[TRANSPOSE_POSITIONS] = {0}, previous[TRANSPOSE_POSITIONS] = {0};
+#endif
+    for (size_t channel = channel_begin; channel < channel_begin + input_group; ++channel) {
+        if ((channel & 63) == 0 && task->context->is_cancelled(task->context->cancellation_context)) {
+            return REDWOOD_CANCELLED;
+        }
+        size_t index = channel * weight_stride + weight_offset;
+        float a = weight_value(task, index), b = weight_value(task, index + stride);
+        const float *input = (const float *)task->input + channel * p->channel_stride;
+        const float *x = input + first, *y;
+        float edge_x[TRANSPOSE_POSITIONS] = {0}, edge_y[TRANSPOSE_POSITIONS] = {0};
+        if (first + TRANSPOSE_POSITIONS > task->input_volume) {
+            memcpy(edge_x, x, (task->input_volume - first) * sizeof(float));
+            x = edge_x;
+        }
+        if (first == 0 || count < TRANSPOSE_POSITIONS) {
+            size_t start = first == 0;
+            memcpy(edge_y + start, input + first + start - 1, (count - start) * sizeof(float));
+            y = edge_y;
+        } else {
+            y = input + first - 1;
+        }
+#if USE_NEON
+        for (size_t i = 0; i < TRANSPOSE_POSITIONS / 4; ++i) {
+            current[i] = vfmaq_n_f32(current[i], vld1q_f32(x + 4 * i), a);
+            previous[i] = vfmaq_n_f32(previous[i], vld1q_f32(y + 4 * i), b);
+        }
+#else
+        for (size_t i = 0; i < TRANSPOSE_POSITIONS; ++i) {
+            current[i] += x[i] * a;
+            previous[i] += y[i] * b;
+        }
+#endif
+    }
+    float bias = redwood_load(task->bias, output, p->bias_dtype).f;
+#if USE_NEON
+    float current_values[TRANSPOSE_POSITIONS], previous_values[TRANSPOSE_POSITIONS];
+    for (size_t i = 0; i < TRANSPOSE_POSITIONS / 4; ++i) {
+        vst1q_f32(current_values + 4 * i, current[i]);
+        vst1q_f32(previous_values + 4 * i, previous[i]);
+    }
+#else
+    const float *current_values = current, *previous_values = previous;
+#endif
+    float *dst = (float *)task->output + output * task->output_volume + first * stride + phase;
+    for (size_t i = 0; i < count; ++i) {
+        float sum = 0;
+        if (first + i < task->input_volume) {
+            sum += current_values[i];
+        }
+        if (first + i > 0) {
+            sum += previous_values[i];
+        }
+        dst[i * stride] = sum + bias;
+    }
+    return REDWOOD_OK;
+}
+
 REDWOOD_KERNEL RedwoodStatus redwood_scalar_conv_transpose_nd_bias(void *const *outputs, const void *const *inputs, void *scratch,
                                                   const void *parameters, const RedwoodKernelContext *context) {
     (void)scratch;
@@ -485,6 +565,18 @@ REDWOOD_KERNEL RedwoodStatus redwood_scalar_conv_transpose_nd_bias(void *const *
         !volume(p->dimensions, p->output_shape, &task.output_volume) ||
         !volume(p->dimensions, p->kernel, &task.kernel_volume)) {
         return REDWOOD_ERROR;
+    }
+    if (p->dimensions == 1 && task.input_volume && p->input_dtype == REDWOOD_FP32 &&
+        p->output_dtype == REDWOOD_FP32 && redwood_float(p->weight_dtype) &&
+        p->channels / p->groups >= 16 && p->input_strides[0] == 1 &&
+        p->kernel[0] == 2 * p->stride[0] && p->padding[0] == 0 &&
+        p->dilation[0] == 1 && p->output_padding[0] == 0 &&
+        (uintptr_t)task.input % sizeof(float) == 0 &&
+        (uintptr_t)task.output % sizeof(float) == 0) {
+        size_t positions = task.input_volume + 1;
+        size_t tiles = positions / TRANSPOSE_POSITIONS + (positions % TRANSPOSE_POSITIONS != 0);
+        return context->thread_pool->run(context->thread_pool->context,
+            p->outputs * tiles * p->stride[0], convolve_phased, &task);
     }
     size_t tiles = task.output_volume / 64 + (task.output_volume % 64 != 0);
     return context->thread_pool->run(context->thread_pool->context, p->outputs * tiles, convolve, &task);

@@ -44,6 +44,23 @@ static bool volume(size_t dimensions, const size_t *shape, size_t *result) {
     return true;
 }
 
+#define CONV_POSITIONS 16
+#define CONV_OUTPUTS 4
+#define CONV_LANES 16
+
+static size_t tiled_lanes(const Parameters *p) {
+    if (p->dimensions != 1 || !p->outputs || p->input_dtype != REDWOOD_FP32 ||
+        p->output_dtype != REDWOOD_FP32 || !redwood_float(p->weight_dtype) ||
+        p->stride[0] != 1 || p->padding[0] != 0 || p->dilation[0] != 1 ||
+        !p->groups || p->channels / p->groups < 16 ||
+        p->kernel[0] == 0 || p->channels / p->groups > 8192 / p->kernel[0]) {
+        return 0;
+    }
+    size_t positions = p->output_shape[0];
+    size_t tiles = positions / CONV_POSITIONS + (positions % CONV_POSITIONS != 0);
+    return tiles > CONV_LANES / p->groups ? CONV_LANES : tiles * p->groups;
+}
+
 static RedwoodStatus requirements(const void *parameters, size_t *inputs, size_t *outputs, size_t *scratch) {
     const Parameters *p = parameters;
     inputs[0] = inputs[1] = outputs[0] = *scratch = 0;
@@ -121,6 +138,10 @@ static RedwoodStatus requirements(const void *parameters, size_t *inputs, size_t
         return REDWOOD_ERROR;
     }
 #endif
+    size_t lanes = tiled_lanes(p);
+    if (lanes) {
+        *scratch = lanes * (p->channels / p->groups) * p->kernel[0] * CONV_POSITIONS * sizeof(float);
+    }
     return REDWOOD_OK;
 }
 
@@ -484,9 +505,111 @@ static RedwoodStatus convolve_batch(void *opaque, size_t batch, size_t worker) {
     return REDWOOD_OK;
 }
 
+typedef struct {
+    const Task *task;
+    float *scratch;
+    size_t tiles, lanes, width;
+} TiledConvolution;
+
+static void multiply_tile(const Task *task, const float *input, size_t width,
+                          size_t output, size_t rows, size_t position, size_t columns,
+                          uint32_t weight_dtype) {
+#if USE_NEON
+    float32x4_t sums[CONV_OUTPUTS][CONV_POSITIONS / 4] = {0};
+#else
+    float sums[CONV_OUTPUTS][CONV_POSITIONS] = {0};
+#endif
+    for (size_t k = 0; k < width; ++k) {
+#if USE_NEON
+        float32x4_t samples[CONV_POSITIONS / 4];
+        for (size_t i = 0; i < CONV_POSITIONS / 4; ++i) {
+            samples[i] = vld1q_f32(input + k * CONV_POSITIONS + i * 4);
+        }
+#endif
+        for (size_t row = 0; row < rows; ++row) {
+            size_t index = (output + row) * width + k;
+            float weight = weight_dtype == REDWOOD_FP32 ?
+                ((const float *)task->weight)[index] :
+                weight_dtype == REDWOOD_BF16 ?
+                    redwood_bf16(((const uint16_t *)task->weight)[index]) :
+                    redwood_fp16(((const uint16_t *)task->weight)[index]);
+#if USE_NEON
+            for (size_t i = 0; i < CONV_POSITIONS / 4; ++i) {
+                sums[row][i] = vfmaq_n_f32(sums[row][i], samples[i], weight);
+            }
+#else
+            for (size_t i = 0; i < CONV_POSITIONS; ++i) {
+                sums[row][i] += input[k * CONV_POSITIONS + i] * weight;
+            }
+#endif
+        }
+    }
+    for (size_t row = 0; row < rows; ++row) {
+        float bias = redwood_load(task->bias, output + row, task->p->bias_dtype).f;
+        float *destination = (float *)task->output + (output + row) * task->output_volume + position;
+#if USE_NEON
+        float values[CONV_POSITIONS];
+        for (size_t i = 0; i < CONV_POSITIONS / 4; ++i) {
+            vst1q_f32(values + i * 4, vaddq_f32(sums[row][i], vdupq_n_f32(bias)));
+        }
+#else
+        float *values = sums[row];
+        for (size_t i = 0; i < columns; ++i) {
+            values[i] += bias;
+        }
+#endif
+        memcpy(destination, values, columns * sizeof(float));
+    }
+}
+
+static RedwoodStatus convolve_tiled(void *opaque, size_t lane, size_t worker) {
+    (void)worker;
+    const TiledConvolution *tile = opaque;
+    const Task *task = tile->task;
+    const Parameters *p = task->p;
+    const float *input = task->input;
+    const size_t input_group = p->channels / p->groups, output_group = p->outputs / p->groups;
+    float *packed = tile->scratch + lane * tile->width * CONV_POSITIONS;
+    size_t jobs = p->groups * tile->tiles;
+    for (size_t job = lane; job < jobs; job += tile->lanes) {
+        size_t group = job / tile->tiles, first = (job % tile->tiles) * CONV_POSITIONS;
+        size_t count = task->output_volume - first;
+        if (count > CONV_POSITIONS) {
+            count = CONV_POSITIONS;
+        }
+        /* Reuse the packed input tile across all outputs in the group. */
+        for (size_t channel = 0; channel < input_group; ++channel) {
+            if ((channel & 63) == 0 && task->context->is_cancelled(task->context->cancellation_context)) {
+                return REDWOOD_CANCELLED;
+            }
+            const float *source = input + (group * input_group + channel) * p->channel_stride;
+            for (size_t tap = 0; tap < task->kernel_volume; ++tap) {
+                float *row = packed + (channel * task->kernel_volume + tap) * CONV_POSITIONS;
+                const float *values = source + (first + tap) * p->input_strides[0];
+                if (p->input_strides[0] == 1) {
+                    memcpy(row, values, count * sizeof(float));
+                } else {
+                    for (size_t i = 0; i < count; ++i) {
+                        row[i] = values[i * p->input_strides[0]];
+                    }
+                }
+                memset(row + count, 0, (CONV_POSITIONS - count) * sizeof(float));
+            }
+        }
+        for (size_t output = 0; output < output_group; output += CONV_OUTPUTS) {
+            if (task->context->is_cancelled(task->context->cancellation_context)) {
+                return REDWOOD_CANCELLED;
+            }
+            size_t rows = output_group - output < CONV_OUTPUTS ? output_group - output : CONV_OUTPUTS;
+            multiply_tile(task, packed, tile->width, group * output_group + output, rows,
+                          first, count, p->weight_dtype);
+        }
+    }
+    return REDWOOD_OK;
+}
+
 REDWOOD_KERNEL RedwoodStatus redwood_scalar_conv_nd_bias(void *const *outputs, const void *const *inputs, void *scratch,
                                                   const void *parameters, const RedwoodKernelContext *context) {
-    (void)scratch;
     const Parameters *p = parameters;
     if (context->is_cancelled(context->cancellation_context)) {
         return REDWOOD_CANCELLED;
@@ -507,6 +630,15 @@ REDWOOD_KERNEL RedwoodStatus redwood_scalar_conv_nd_bias(void *const *outputs, c
             task.spatial_contiguous = false;
         }
         spacing *= p->input_shape[axis];
+    }
+    size_t lanes = tiled_lanes(p);
+    if (lanes &&
+        (uintptr_t)task.input % sizeof(float) == 0 &&
+        (uintptr_t)task.weight % redwood_itemsize(p->weight_dtype) == 0 &&
+        (uintptr_t)task.output % sizeof(float) == 0) {
+        size_t tiles = task.output_volume / CONV_POSITIONS + (task.output_volume % CONV_POSITIONS != 0);
+        TiledConvolution tiled = {&task, scratch, tiles, lanes, p->channels / p->groups * task.kernel_volume};
+        return context->thread_pool->run(context->thread_pool->context, lanes, convolve_tiled, &tiled);
     }
     size_t tiles = task.output_volume / 64 + (task.output_volume % 64 != 0);
     size_t count = p->outputs * tiles;
