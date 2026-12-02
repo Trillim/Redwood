@@ -20,6 +20,8 @@ from ...rdl.core.core_pydantic_models import (
 )
 from ...rdl.core.graph import Graph
 from ...rdl.core.operator import _Operator
+from ..compiler_dataclasses import _ShapeExpression
+from ..kernels.bindings import _DTYPE_IDS
 from .passes_dataclasses import _KernelMatch, _MatchSet, _Selection
 from .walk import _ordered_operators
 
@@ -40,7 +42,55 @@ _INTRINSICS = (
 )
 
 
-def _specialization(candidate: _KernelMatch) -> tuple[int, int, int]:
+def _wide_linear_blas(candidate: _KernelMatch) -> bool:
+    name = candidate.kernel.name
+    biased = name.endswith("_blas_linear_bias")
+    if not biased and not name.endswith("_blas_linear"):
+        return False
+    params = candidate.parameters
+    fp32 = _DTYPE_IDS["fp32"]
+    if (
+        params.get("rank") != 0
+        or params.get("b_dtype") != fp32
+        or params.get("out_dtype") != fp32
+        or (
+            biased
+            and (params.get("bias_dtype") != fp32 or params.get("linear_dtype") != fp32)
+        )
+    ):
+        return False
+    m, n, k, a_row, a_col, b_row, b_col = (
+        value.value
+        if isinstance(value, _ShapeExpression) and value.op == "const"
+        else value
+        for field in (
+            "m",
+            "n",
+            "k",
+            "a_row_stride",
+            "a_col_stride",
+            "b_row_stride",
+            "b_col_stride",
+        )
+        for value in (params.get(field),)
+    )
+    if (
+        not isinstance(m, int)
+        or not isinstance(n, int)
+        or not isinstance(k, int)
+        or m < 128
+        or not 128 <= n <= 4096
+        or not 256 <= k <= 4096
+        or (a_row, a_col, b_row, b_col) != (k, 1, 1, k)
+    ):
+        return False
+    bf16_input = params.get("a_dtype") == _DTYPE_IDS["bf16"]
+    if not biased:
+        return bf16_input and k <= 1024
+    return params.get("a_dtype") == fp32 or (bf16_input and m * k <= 8 * 1024 * 1024)
+
+
+def _specialization(candidate: _KernelMatch) -> tuple[int, int, int, int]:
     kernel = candidate.kernel
     native = kernel.backend != "scalar" and not kernel.name.startswith(
         f"redwood_{kernel.backend}_scalar_"
@@ -48,7 +98,24 @@ def _specialization(candidate: _KernelMatch) -> tuple[int, int, int]:
     varying_dtypes = sum(
         field.name.endswith("dtype") for field in kernel.parameter_schema.fields
     )
+    parameters = candidate.parameters
+    # The convolution binders gate BLAS on channel counts and workspace.
+    convolution_blas = (
+        kernel.name.endswith(
+            (
+                "_conv_blas",
+                "_conv_bias_blas",
+                "_conv_transpose_blas",
+                "_conv_transpose_bias_blas",
+            )
+        )
+        and parameters.get("dimensions") == 1
+        and parameters.get("output_dtype") == _DTYPE_IDS["fp32"]
+    )
     return (
+        2
+        if kernel.name.endswith("_conv1d_blas")
+        else int(convolution_blas or _wide_linear_blas(candidate)),
         int(native),
         (kernel.capabilities & 0xFFFFFFFF).bit_count(),
         -varying_dtypes,
