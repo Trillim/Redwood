@@ -82,7 +82,8 @@ WIDE static RedwoodStatus decode_bf16(void *opaque, size_t tile, size_t worker) 
     const RedwoodMatmulParameters *p = task->p;
     size_t first = tile * 64;
     size_t end = p->n - first < 64 ? p->n : first + 64;
-    const uint16_t *input = task->input, *weights = task->weight;
+    bool fp32_input = p->a_dtype == REDWOOD_FP32;
+    const uint16_t *weights = task->weight;
     for (size_t column = first; column < end;) {
         size_t count = end - column >= 8 ? 8 : 1;
         __m256 sums[8] = {0};
@@ -91,7 +92,8 @@ WIDE static RedwoodStatus decode_bf16(void *opaque, size_t tile, size_t worker) 
             if ((k & 1023) == 0 && task->context->is_cancelled(task->context->cancellation_context)) {
                 return REDWOOD_CANCELLED;
             }
-            __m256 x = load_bf16(input + k);
+            __m256 x = fp32_input ? _mm256_loadu_ps((const float *)task->input + k) :
+                load_bf16((const uint16_t *)task->input + k);
             const uint16_t *weight = weights + column * p->b_col_stride + k;
             if (count == 8) {
                 for (size_t lane = 0; lane < 8; ++lane) {
@@ -105,7 +107,7 @@ WIDE static RedwoodStatus decode_bf16(void *opaque, size_t tile, size_t worker) 
             size_t weight = (column + lane) * p->b_col_stride;
             float value = sum8(sums[lane]);
             for (size_t depth = k; depth < p->k; ++depth) {
-                float x = redwood_load(input, depth, REDWOOD_BF16).f;
+                float x = redwood_load(task->input, depth, p->a_dtype).f;
                 float w = redwood_load(weights, weight + depth, REDWOOD_BF16).f;
                 value += x * w;
             }
@@ -192,8 +194,9 @@ REDWOOD_KERNEL RedwoodStatus redwood_x86_dense_avx2(void *const *outputs, const 
     // sufficient.
     unsigned eax, ebx, ecx, edx;
     bool features = __get_cpuid(1, &eax, &ebx, &ecx, &edx);
-    if (features && p->m == 1 && p->n >= 8 && p->k >= 64 &&
-        p->a_dtype == REDWOOD_BF16 && p->b_dtype == REDWOOD_BF16 && p->b_col_stride == p->k) {
+    bool bf16_weight_vector = p->b_dtype == REDWOOD_BF16 && p->b_col_stride == p->k &&
+        (p->a_dtype == REDWOOD_BF16 || (p->a_dtype == REDWOOD_FP32 && p->out_dtype == REDWOOD_FP32));
+    if (features && p->m == 1 && p->n >= 8 && p->k >= 64 && bf16_weight_vector) {
         size_t tiles = p->n / 64 + (p->n % 64 != 0);
         return context->thread_pool->run(context->thread_pool->context, tiles, decode_bf16, &task);
     }

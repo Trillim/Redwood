@@ -15,6 +15,7 @@ __extension__ typedef _Float16 RedwoodFloat16;
 #define BLOCK_K 1024
 #define LANES 32
 #define WORKSPACE (BLOCK_M * BLOCK_K + BLOCK_K * BLOCK_N + BLOCK_M * BLOCK_N)
+#define WIDE_LIMIT (8 * 1024 * 1024)
 
 static bool initialize_blas(void);
 
@@ -109,6 +110,16 @@ static bool small(const Parameters *p) {
         (p->n != 0 && p->m <= 4096 / p->n && p->m * p->n <= 4096 / p->k);
 }
 
+static bool wide_projection(const Parameters *p) {
+    return p->rank == 0 && p->batches == 1 && p->m >= 128 && p->n >= 128 &&
+        p->n <= 4096 && p->k >= 256 && p->k <= 4096 &&
+        p->a_col_stride == 1 && p->a_row_stride == p->k &&
+        p->b_row_stride == 1 && p->b_col_stride == p->k &&
+        (p->a_dtype == REDWOOD_FP32 || (p->a_dtype == REDWOOD_BF16 && p->m <= WIDE_LIMIT / p->k)) &&
+        p->b_dtype == REDWOOD_FP32 && p->bias_dtype == REDWOOD_FP32 &&
+        p->linear_dtype == REDWOOD_FP32 && p->out_dtype == REDWOOD_FP32;
+}
+
 static RedwoodStatus requirements(const void *parameters, size_t *inputs,
                                   size_t *outputs, size_t *scratch) {
     const Parameters *p = parameters;
@@ -167,6 +178,16 @@ static RedwoodStatus requirements(const void *parameters, size_t *inputs,
     size_t columns = p->n / 64 + (p->n % 64 != 0);
     size_t count = p->batches * rows * columns;
     *scratch = (count < LANES ? count : LANES) * WORKSPACE * sizeof(float);
+    if (p->a_dtype == REDWOOD_BF16 && p->b_dtype == REDWOOD_FP32 &&
+        p->bias_dtype == REDWOOD_FP32 && p->out_dtype == REDWOOD_FP32 &&
+        p->rank == 0 && p->m >= 128 && p->n >= 128 && p->k >= 256) {
+        /* Maximum dimensions can exceed the wide path's runtime limits. */
+        size_t depth = p->k < 4096 ? p->k : 4096;
+        size_t elements = p->m <= WIDE_LIMIT / depth ? p->m * depth : WIDE_LIMIT;
+        if (elements * sizeof(float) > *scratch) {
+            *scratch = elements * sizeof(float);
+        }
+    }
     return REDWOOD_OK;
 }
 
@@ -560,6 +581,61 @@ static RedwoodStatus project(void *opaque, size_t index, size_t worker) {
     return project_impl(opaque, index, worker);
 }
 
+typedef struct {
+    const Task *task;
+    float *activation;
+    size_t rows;
+} WideProjection;
+
+static RedwoodStatus project_wide(void *opaque, size_t index, size_t worker) {
+    (void)worker;
+    const WideProjection *job = opaque;
+    const Task *task = job->task;
+    const Parameters *p = task->p;
+    if (task->context->is_cancelled(task->context->cancellation_context)) {
+        return REDWOOD_CANCELLED;
+    }
+    size_t row = index * job->rows;
+    size_t rows = p->m - row < job->rows ? p->m - row : job->rows;
+    size_t start = row * p->k;
+    const float *input;
+    if (p->a_dtype == REDWOOD_BF16) {
+        const uint16_t *source = (const uint16_t *)task->a + start;
+        float *packed = job->activation + start;
+        for (size_t i = 0; i < rows * p->k; ++i) {
+            packed[i] = redwood_bf16(source[i]);
+        }
+        input = packed;
+    } else {
+        input = (const float *)task->a + start;
+    }
+    if (task->context->is_cancelled(task->context->cancellation_context)) {
+        return REDWOOD_CANCELLED;
+    }
+    float *output = (float *)task->output + row * p->n;
+#ifdef __APPLE__
+    unsigned previous = get_threading && set_threading ? get_threading() : 1;
+    bool restore = previous != 1 && set_threading(1) == 0;
+#endif
+    sgemm(101, 111, 112, (int)rows, (int)p->n, (int)p->k, 1.0f,
+          input, (int)p->k, task->b, (int)p->k, 0.0f, output, (int)p->n);
+#ifdef __APPLE__
+    if (restore) {
+        (void)set_threading(previous);
+    }
+#endif
+    const float *bias = task->bias;
+    for (size_t r = 0; r < rows; ++r) {
+        if ((r & 15) == 0 && task->context->is_cancelled(task->context->cancellation_context)) {
+            return REDWOOD_CANCELLED;
+        }
+        for (size_t c = 0; c < p->n; ++c) {
+            output[r * p->n + c] += bias[c];
+        }
+    }
+    return REDWOOD_OK;
+}
+
 REDWOOD_KERNEL RedwoodStatus redwood_scalar_blas_linear_bias(void *const *outputs, const void *const *inputs,
                                   void *scratch, const void *parameters,
                                   const RedwoodKernelContext *context) {
@@ -579,6 +655,15 @@ REDWOOD_KERNEL RedwoodStatus redwood_scalar_blas_linear_bias(void *const *output
     }
     if (!initialize_blas()) {
         return REDWOOD_ERROR;
+    }
+    if (wide_projection(p)) {
+        const RedwoodThreadPool *pool = context->thread_pool;
+        size_t target = pool->worker_count <= 1 ? 1 : (pool->worker_count < 16 ? pool->worker_count * 2 : 32);
+        size_t rows = p->m / target + (p->m % target != 0);
+        rows = rows >= 256 ? 256 : (rows + 15) / 16 * 16;
+        const Task task = {outputs[0], inputs[0], inputs[1], inputs[2], p, context};
+        WideProjection job = {&task, scratch, rows};
+        return pool->run(pool->context, p->m / rows + (p->m % rows != 0), project_wide, &job);
     }
     size_t rows = p->m / block_m(p) + (p->m % block_m(p) != 0);
     size_t columns = p->n / block_n(p) + (p->n % block_n(p) != 0);

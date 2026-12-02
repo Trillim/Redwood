@@ -105,6 +105,14 @@ static bool small(const Parameters *p) {
         (p->n != 0 && p->m <= 4096 / p->n && p->m * p->n <= 4096 / p->k);
 }
 
+static bool wide_projection(const Parameters *p) {
+    return p->rank == 0 && p->batches == 1 && p->m >= 128 && p->n >= 128 &&
+        p->n <= 4096 && p->k >= 256 && p->k <= BLOCK_K &&
+        p->a_col_stride == 1 && p->a_row_stride == p->k &&
+        p->b_row_stride == 1 && p->b_col_stride == p->k &&
+        p->a_dtype == REDWOOD_BF16 && p->b_dtype == REDWOOD_FP32 && p->out_dtype == REDWOOD_FP32;
+}
+
 static RedwoodStatus requirements(const void *parameters, size_t *inputs,
                                   size_t *outputs, size_t *scratch) {
     const Parameters *p = parameters;
@@ -327,6 +335,52 @@ static RedwoodStatus small_project(void *opaque, size_t index, size_t worker) {
     return REDWOOD_OK;
 }
 
+enum { GEMV_COLUMNS = 64, GEMV_ACCUMULATORS = 16, GEMV_DEPTH = 1024 };
+
+static RedwoodStatus project_bf16_vector(void *opaque, size_t tile, size_t worker) {
+    (void)worker;
+    const Task *task = opaque;
+    const Parameters *p = task->p;
+    const uint8_t *activation = task->a, *weights = task->b;
+    uint8_t *output = task->output;
+    size_t first = tile * GEMV_COLUMNS;
+    size_t end = p->n - first < GEMV_COLUMNS ? p->n : first + GEMV_COLUMNS;
+    for (size_t column = first; column < end; ++column) {
+        const uint8_t *row = weights + column * p->b_col_stride * sizeof(uint16_t);
+        float sums[GEMV_ACCUMULATORS] = {0};
+        size_t k = 0;
+        while (p->k - k >= GEMV_ACCUMULATORS) {
+            if (task->context->is_cancelled(task->context->cancellation_context)) {
+                return REDWOOD_CANCELLED;
+            }
+            size_t width = p->k - k < GEMV_DEPTH ? p->k - k : GEMV_DEPTH;
+            size_t last = k + width - width % GEMV_ACCUMULATORS;
+            for (; k < last; k += GEMV_ACCUMULATORS) {
+                float x[GEMV_ACCUMULATORS];
+                uint16_t w[GEMV_ACCUMULATORS];
+                memcpy(x, activation + k * sizeof(float), sizeof(x));
+                memcpy(w, row + k * sizeof(uint16_t), sizeof(w));
+                for (size_t i = 0; i < GEMV_ACCUMULATORS; ++i) {
+                    sums[i] += x[i] * redwood_bf16(w[i]);
+                }
+            }
+        }
+        float value = 0;
+        for (size_t i = 0; i < GEMV_ACCUMULATORS; ++i) {
+            value += sums[i];
+        }
+        for (; k < p->k; ++k) {
+            float x;
+            uint16_t w;
+            memcpy(&x, activation + k * sizeof(x), sizeof(x));
+            memcpy(&w, row + k * sizeof(w), sizeof(w));
+            value += x * redwood_bf16(w);
+        }
+        memcpy(output + column * sizeof(value), &value, sizeof(value));
+    }
+    return task->context->is_cancelled(task->context->cancellation_context) ? REDWOOD_CANCELLED : REDWOOD_OK;
+}
+
 static size_t row_reuse(const Parameters *p, const RedwoodKernelContext *context) {
     size_t workers = context->thread_pool->worker_count;
     size_t minimum_rows = workers <= 8 || p->n >= 2048 ? 128 : 512;
@@ -516,8 +570,31 @@ static RedwoodStatus grouped_project_impl(void *opaque, size_t index, size_t wor
     return t->context->is_cancelled(t->context->cancellation_context) ? REDWOOD_CANCELLED : REDWOOD_OK;
 }
 
+static RedwoodStatus project_wide(const BlasTask *job, size_t lane) {
+    const Task *task = &job->task;
+    const Parameters *p = task->p;
+    size_t height = BLOCK_M * BLOCK_K / p->k;
+    float *input = job->scratch + lane * WORKSPACE;
+    for (size_t tile = lane; tile < job->count; tile += job->lanes) {
+        size_t row = tile * height;
+        size_t rows = p->m - row < height ? p->m - row : height;
+        RedwoodStatus status = pack(task->a, p->a_dtype, row * p->k,
+                                    rows, p->k, p->k, 1, input, task->context);
+        if (status != REDWOOD_OK || task->context->is_cancelled(task->context->cancellation_context)) {
+            return status == REDWOOD_OK ? REDWOOD_CANCELLED : status;
+        }
+        float *output = (float *)task->output + row * p->n;
+        sgemm(101, 111, 112, (int)rows, (int)p->n, (int)p->k, 1.0f,
+              input, (int)p->k, task->b, (int)p->k, 0.0f, output, (int)p->n);
+    }
+    return task->context->is_cancelled(task->context->cancellation_context) ? REDWOOD_CANCELLED : REDWOOD_OK;
+}
+
 static RedwoodStatus project_impl(void *opaque, size_t index, size_t worker) {
     const BlasTask *job = opaque;
+    if (wide_projection(job->task.p)) {
+        return project_wide(job, index);
+    }
     return job->row_reuse > 1 ? grouped_project_impl(opaque, index, worker) :
         ungrouped_project_impl(opaque, index, worker);
 }
@@ -546,6 +623,14 @@ REDWOOD_KERNEL RedwoodStatus redwood_scalar_blas_linear(void *const *outputs, co
     if (p->batches == 0 || p->m == 0 || p->n == 0) {
         return REDWOOD_OK;
     }
+    if (p->rank == 0 && p->batches == 1 && p->m == 1 && p->k >= GEMV_ACCUMULATORS &&
+        p->a_dtype == REDWOOD_FP32 && p->b_dtype == REDWOOD_BF16 && p->out_dtype == REDWOOD_FP32 &&
+        p->a_col_stride == 1 && p->b_row_stride == 1 && p->b_col_stride >= p->k) {
+        Task task = {outputs[0], inputs[0], inputs[1], p, context};
+        size_t tiles = p->n / GEMV_COLUMNS + (p->n % GEMV_COLUMNS != 0);
+        return tiles == 1 ? project_bf16_vector(&task, 0, 0) :
+            context->thread_pool->run(context->thread_pool->context, tiles, project_bf16_vector, &task);
+    }
     if (small(p)) {
         Task task = {outputs[0], inputs[0], inputs[1], p, context};
         size_t columns = p->n / 32 + (p->n % 32 != 0);
@@ -555,6 +640,13 @@ REDWOOD_KERNEL RedwoodStatus redwood_scalar_blas_linear(void *const *outputs, co
     }
     if (!initialize_blas()) {
         return REDWOOD_ERROR;
+    }
+    if (wide_projection(p)) {
+        size_t height = BLOCK_M * BLOCK_K / p->k;
+        size_t count = p->m / height + (p->m % height != 0);
+        size_t lanes = count < LANES ? count : LANES;
+        BlasTask task = {{outputs[0], inputs[0], inputs[1], p, context}, scratch, count, lanes, 1};
+        return context->thread_pool->run(context->thread_pool->context, lanes, project, &task);
     }
     size_t rows = p->m / block_m(p) + (p->m % block_m(p) != 0);
     size_t columns = p->n / block_n(p) + (p->n % block_n(p) != 0);

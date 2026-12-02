@@ -424,7 +424,8 @@ static inline __attribute__((always_inline)) RedwoodStatus decode_typed_tile(con
             }
         }
         for (size_t c = 0; c < columns; ++c) {
-            store(t, output + column + c, sums[c]);
+            RedwoodValue value = {.f = add_bias(t, column + c, sums[c])};
+            redwood_store(t->output, output + column + c, p->out_dtype, value);
         }
     }
     return REDWOOD_OK;
@@ -433,6 +434,9 @@ static inline __attribute__((always_inline)) RedwoodStatus decode_typed_tile(con
 static RedwoodStatus decode_tile(const Task *t, size_t a_base, size_t b_base,
                                  size_t output, size_t first, size_t last) {
     const Parameters *p = t->p;
+    if (p->a_dtype == REDWOOD_BF16 && p->b_dtype == REDWOOD_FP32) {
+        return decode_typed_tile(t, a_base, b_base, output, first, last, REDWOOD_BF16, REDWOOD_FP32);
+    }
     if (p->a_dtype == REDWOOD_FP32 && p->b_dtype == REDWOOD_BF16) {
         return decode_typed_tile(t, a_base, b_base, output, first, last, REDWOOD_FP32, REDWOOD_BF16);
     }
