@@ -120,7 +120,7 @@ typedef struct {
 } Parameters;
 
 typedef struct {
-    float *output;
+    void *output;
     const float *query;
     const float *keys;
     const float *values;
@@ -131,23 +131,24 @@ typedef struct {
 } Task;
 
 static bool payload(size_t rows, size_t columns, const size_t *shape,
-                     const size_t *strides, size_t *bytes) {
-    if (columns && rows > SIZE_MAX / sizeof(float) / columns) {
+                     const size_t *strides, size_t itemsize, size_t *bytes) {
+    if (columns && rows > SIZE_MAX / itemsize / columns) {
         return false;
     }
     size_t count = rows * columns, span;
     if (!redwood_span(3, shape, strides, &span) || span > count) {
         return false;
     }
-    *bytes = count * sizeof(float);
+    *bytes = count * itemsize;
     return true;
 }
 
 static RedwoodStatus requirements(const void *parameters, size_t *inputs, size_t *outputs, size_t *scratch) {
     const Parameters *p = parameters;
     inputs[0] = inputs[1] = inputs[2] = outputs[0] = *scratch = 0;
-    if (p->output_dtype != REDWOOD_FP32 || p->q_dtype != REDWOOD_FP32 ||
-        p->k_dtype != REDWOOD_FP32 || p->v_dtype != REDWOOD_FP32 || p->rank != 3 ||
+    uint32_t dtype = p->output_dtype;
+    if ((dtype != REDWOOD_FP32 && dtype != REDWOOD_BF16) || p->q_dtype != dtype ||
+        p->k_dtype != dtype || p->v_dtype != dtype || p->rank != 3 ||
         !p->kv_heads || p->heads % p->kv_heads || p->causal > 1 || p->windowed > 1 || p->default_scale > 1) {
         return REDWOOD_ERROR;
     }
@@ -168,15 +169,17 @@ static RedwoodStatus requirements(const void *parameters, size_t *inputs, size_t
     size_t qs[] = {p->heads, p->queries, p->key_dim};
     size_t ks[] = {p->kv_heads, p->length, p->key_dim};
     size_t vs[] = {p->kv_heads, p->length, p->value_dim};
-    if (!payload(p->q_rows, p->q_columns, qs, p->q_strides, &inputs[0]) ||
-        !payload(p->k_rows, p->k_columns, ks, p->k_strides, &inputs[1]) ||
-        !payload(p->v_rows, p->v_columns, vs, p->v_strides, &inputs[2])) {
+    size_t itemsize = redwood_itemsize(dtype);
+    if (!payload(p->q_rows, p->q_columns, qs, p->q_strides, itemsize, &inputs[0]) ||
+        !payload(p->k_rows, p->k_columns, ks, p->k_strides, itemsize, &inputs[1]) ||
+        !payload(p->v_rows, p->v_columns, vs, p->v_strides, itemsize, &inputs[2]) ||
+        (dtype == REDWOOD_BF16 && (!p->length || !initialize_blas()))) {
         return REDWOOD_ERROR;
     }
     size_t groups = p->queries / QUERIES + (p->queries % QUERIES != 0);
     size_t jobs = p->heads * groups;
     size_t slots = jobs < 128 ? jobs : 128;
-    outputs[0] = p->heads * p->queries * p->value_dim * sizeof(float);
+    outputs[0] = p->heads * p->queries * p->value_dim * itemsize;
     *scratch = slots * WORKSPACE * sizeof(float);
     size_t rows = p->heads * p->queries + 2 * p->kv_heads * p->length;
     size_t width = p->key_dim > p->value_dim ? p->key_dim : p->value_dim;
@@ -295,9 +298,10 @@ static RedwoodStatus scalar_tile(const Task *task, size_t index, size_t slot) {
                 }
             }
         }
-        float *output = task->output + (query * p->heads + head) * p->value_dim;
+        size_t output = (query * p->heads + head) * p->value_dim;
         for (size_t channel = 0; channel < p->value_dim; ++channel) {
-            output[channel] = accumulator[channel] / (denominator > 0 ? denominator : 1);
+            RedwoodValue value = {.f = accumulator[channel] / (denominator > 0 ? denominator : 1)};
+            redwood_store(task->output, output + channel, p->output_dtype, value);
         }
     }
     return REDWOOD_OK;
@@ -393,9 +397,18 @@ static RedwoodStatus blas_tile(const Task *task, size_t index, size_t slot) {
             return REDWOOD_CANCELLED;
         }
         float reciprocal = 1.0f / (denominator[row] > 0 ? denominator[row] : 1);
-        float *output = task->output + ((first + row) * p->heads + head) * p->value_dim;
-        for (size_t channel = 0; channel < p->value_dim; ++channel) {
-            output[channel] = accumulator[row * p->value_dim + channel] * reciprocal;
+        size_t output = ((first + row) * p->heads + head) * p->value_dim;
+        const float *result = accumulator + row * p->value_dim;
+        if (p->output_dtype == REDWOOD_BF16) {
+            uint16_t *destination = (uint16_t *)task->output + output;
+            for (size_t channel = 0; channel < p->value_dim; ++channel) {
+                destination[channel] = redwood_to_bf16(result[channel] * reciprocal);
+            }
+        } else {
+            float *destination = (float *)task->output + output;
+            for (size_t channel = 0; channel < p->value_dim; ++channel) {
+                destination[channel] = result[channel] * reciprocal;
+            }
         }
     }
     return REDWOOD_OK;
@@ -433,27 +446,48 @@ static RedwoodStatus execute_tiles(void *opaque, size_t slot, size_t worker) {
 
 typedef struct {
     const Parameters *p;
-    const float *inputs[3];
+    const void *inputs[3];
     float *packed[3];
     const RedwoodKernelContext *context;
+    atomic_bool *ordinary;
 } Packing;
 
-static RedwoodStatus pack_row(void *opaque, size_t row, size_t worker) {
+static RedwoodStatus pack_rows(void *opaque, size_t tile, size_t worker) {
     (void)worker;
     const Packing *job = opaque;
     const Parameters *p = job->p;
-    if (job->context->is_cancelled(job->context->cancellation_context)) {
-        return REDWOOD_CANCELLED;
-    }
     size_t queries = p->heads * p->queries, keys = p->kv_heads * p->length;
-    size_t input = row < queries ? 0 : (row - queries < keys ? 1 : 2);
-    row -= input ? queries + (input == 2 ? keys : 0) : 0;
-    size_t length = input ? p->length : p->queries;
-    size_t width = input == 2 ? p->value_dim : p->key_dim;
-    const size_t *strides = input == 0 ? p->q_strides : (input == 1 ? p->k_strides : p->v_strides);
-    size_t offset = row / length * strides[0] + row % length * strides[1];
-    for (size_t c = 0; c < width; ++c) {
-        job->packed[input][row * width + c] = job->inputs[input][offset + c * strides[2]];
+    size_t total = queries + 2 * keys, first = tile * 128;
+    size_t end = total - first < 128 ? total : first + 128;
+    for (size_t index = first; index < end; ++index) {
+        if (job->context->is_cancelled(job->context->cancellation_context)) {
+            return REDWOOD_CANCELLED;
+        }
+        size_t input = index < queries ? 0 : (index - queries < keys ? 1 : 2);
+        size_t row = index - (input ? queries + (input == 2 ? keys : 0) : 0);
+        size_t length = input ? p->length : p->queries;
+        size_t width = input == 2 ? p->value_dim : p->key_dim;
+        const size_t *strides = input == 0 ? p->q_strides : (input == 1 ? p->k_strides : p->v_strides);
+        size_t offset = row / length * strides[0] + row % length * strides[1];
+        float *destination = job->packed[input] + row * width;
+        if (p->q_dtype == REDWOOD_BF16) {
+            const uint16_t *source = (const uint16_t *)job->inputs[input] + offset;
+            bool exceptional = false;
+            for (size_t c = 0; c < width; ++c) {
+                uint16_t bits = source[c * strides[2]];
+                uint16_t magnitude = bits & 0x7fff;
+                exceptional |= magnitude >= 0x4f80 || (magnitude != 0 && magnitude < 0x2f80);
+                destination[c] = redwood_bf16(bits);
+            }
+            if (exceptional) {
+                atomic_store_explicit(job->ordinary, false, memory_order_relaxed);
+            }
+        } else {
+            const float *source = (const float *)job->inputs[input] + offset;
+            for (size_t c = 0; c < width; ++c) {
+                destination[c] = source[c * strides[2]];
+            }
+        }
     }
     return REDWOOD_OK;
 }
@@ -472,15 +506,21 @@ REDWOOD_KERNEL RedwoodStatus redwood_scalar_accelerated_attention(
     Parameters packed;
     size_t strides[3][3];
     const void *query = inputs[0], *key = inputs[1], *value = inputs[2];
-    if (p->length && (p->q_strides[2] != 1 || p->k_strides[2] != 1 || p->v_strides[2] != 1 ||
+    bool narrow = p->q_dtype == REDWOOD_BF16;
+    size_t visible = p->windowed && p->window < p->length ? p->window : p->length;
+    bool available = visible >= 64 && (p->queries == 1 || p->queries >= 32) && initialize_blas();
+    atomic_bool ordinary = ATOMIC_VAR_INIT(available);
+    if (p->length && (narrow ||
+        p->q_strides[2] != 1 || p->k_strides[2] != 1 || p->v_strides[2] != 1 ||
         p->q_strides[1] < p->key_dim || p->k_strides[1] < p->key_dim || p->v_strides[1] < p->value_dim ||
         p->q_strides[1] > INT32_MAX || p->k_strides[1] > INT32_MAX || p->v_strides[1] > INT32_MAX)) {
         size_t q_count = p->heads * p->queries * p->key_dim;
         size_t k_count = p->kv_heads * p->length * p->key_dim;
         float *q = scratch, *k = q + q_count, *v = k + k_count;
-        Packing job = {p, {query, key, value}, {q, k, v}, context};
+        Packing job = {p, {query, key, value}, {q, k, v}, context, &ordinary};
         size_t rows = p->heads * p->queries + 2 * p->kv_heads * p->length;
-        RedwoodStatus status = context->thread_pool->run(context->thread_pool->context, rows, pack_row, &job);
+        size_t packs = rows / 128 + (rows % 128 != 0);
+        RedwoodStatus status = context->thread_pool->run(context->thread_pool->context, packs, pack_rows, &job);
         if (status != REDWOOD_OK) {
             return status;
         }
@@ -500,13 +540,10 @@ REDWOOD_KERNEL RedwoodStatus redwood_scalar_accelerated_attention(
         scratch = v + p->kv_heads * p->length * p->value_dim;
         p = &packed;
     }
-    size_t visible = p->windowed && p->window < p->length ? p->window : p->length;
-    bool available = visible >= 64 && (p->queries == 1 || p->queries >= 32) && initialize_blas();
-    atomic_bool ordinary = ATOMIC_VAR_INIT(available);
     Task task = {outputs[0], query, key, value, scratch, p, context, &ordinary};
     size_t rows = p->heads * p->queries + 2 * p->kv_heads * (p->length - first_key(p));
     size_t scans = rows / 128 + (rows % 128 != 0);
-    if (available) {
+    if (available && !narrow) {
         RedwoodStatus status = context->thread_pool->run(context->thread_pool->context, scans, ordinary_inputs, &task);
         if (status != REDWOOD_OK) {
             return status;
@@ -523,9 +560,12 @@ REDWOOD_KERNEL const char *redwood_scalar_accelerated_attention_rdl(void) {
            "def pattern(q: Tensor, k: Tensor, v: Tensor, *, causal: bool = True, scale = None, window = None, dtype: DType = 'fp32') -> tuple[Tensor, ...]:\n"
            "    return (Attention(q, k, v, causal=causal, scale=scale, window=window, dtype=dtype),)\n"
            "def bind(context):\n"
-           "    tensors = (context.inputs[name] for name in ('q', 'k', 'v'))\n"
-           "    if context.outputs[0].dtype != 'fp32' or any(t.dtype != 'fp32' or (len(t.shape) != 3 or any(t.shape[axis].op != 'const' for axis in (1, 2))) for t in tensors):\n"
-           "        raise ValueError('accelerated attention requires FP32 and fixed head/channel dimensions')\n"
+           "    tensors = tuple(context.inputs[name] for name in ('q', 'k', 'v'))\n"
+           "    dtype = context.outputs[0].dtype\n"
+           "    if dtype not in ('fp32', 'bf16') or any(t.dtype != dtype or (len(t.shape) != 3 or any(t.shape[axis].op != 'const' for axis in (1, 2))) for t in tensors):\n"
+           "        raise ValueError('accelerated attention requires matching FP32 or BF16 tensors and fixed head/channel dimensions')\n"
+           "    if dtype == 'bf16' and any(t.shape[0].value is None or t.shape[0].value < 32 for t in tensors[:2]):\n"
+           "        raise ValueError('accelerated BF16 attention requires at least 32 fixed query and key rows')\n"
            "    return _attention(context)\n";
 }
 

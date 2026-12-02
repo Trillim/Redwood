@@ -115,6 +115,25 @@ static inline RedwoodStatus redwood_attention_score(
     return REDWOOD_OK;
 }
 
+static float bf16_score64(const float *query, const uint16_t *key) {
+    float sum = 0.0f;
+    for (size_t channel = 0; channel < 64; ++channel) {
+        sum += query[channel] * redwood_bf16(key[channel]);
+    }
+    return sum;
+}
+
+static void bf16_values64(float *restrict accumulator, const uint16_t *values,
+                          size_t stride, const float *scores, size_t count) {
+    for (size_t j = 0; j < count; ++j) {
+        const uint16_t *row = values + j * stride;
+        float score = scores[j];
+        for (size_t channel = 0; channel < 64; ++channel) {
+            accumulator[channel] += score * redwood_bf16(row[channel]);
+        }
+    }
+}
+
 static inline RedwoodStatus redwood_attention_task(void *opaque, size_t index, size_t worker) {
     (void)worker;
     const RedwoodAttentionTask *task = (const RedwoodAttentionTask *)opaque;
@@ -127,6 +146,10 @@ static inline RedwoodStatus redwood_attention_task(void *opaque, size_t index, s
     float *scores = task->scratch + index * (p->value_dim + 64);
     float *accumulator = scores + 64;
     float scale = p->default_scale ? 1.0f / sqrtf((float)p->key_dim) : p->scale;
+    bool bf16_decode = p->queries <= 4 && p->key_dim == 64 && p->value_dim == 64 &&
+        p->q_dtype == REDWOOD_BF16 && p->k_dtype == REDWOOD_BF16 && p->v_dtype == REDWOOD_BF16 &&
+        p->q_strides[2] == 1 && p->k_strides[2] == 1 && p->v_strides[2] == 1 &&
+        (((uintptr_t)task->query | (uintptr_t)task->keys | (uintptr_t)task->values) & 1) == 0;
     for (size_t qi = first; qi < last; ++qi) {
         if (task->context->is_cancelled(task->context->cancellation_context)) {
             return REDWOOD_CANCELLED;
@@ -144,6 +167,13 @@ static inline RedwoodStatus redwood_attention_task(void *opaque, size_t index, s
             begin = (size_t)position + 1 - p->window;
         }
         size_t query = head * p->q_strides[0] + qi * p->q_strides[1];
+        float query64[64];
+        if (bf16_decode) {
+            const uint16_t *row = (const uint16_t *)task->query + query;
+            for (size_t channel = 0; channel < 64; ++channel) {
+                query64[channel] = redwood_bf16(row[channel]);
+            }
+        }
         float maximum = -INFINITY;
         float denominator = 0.0f;
         for (size_t block = begin; block < end; block += 64) {
@@ -154,9 +184,13 @@ static inline RedwoodStatus redwood_attention_task(void *opaque, size_t index, s
             float block_maximum = -INFINITY;
             for (size_t j = 0; j < count; ++j) {
                 size_t key = kv_head * p->k_strides[0] + (block + j) * p->k_strides[1];
-                RedwoodStatus status = redwood_attention_score(task, query, key, &scores[j]);
-                if (status != REDWOOD_OK) {
-                    return status;
+                if (bf16_decode) {
+                    scores[j] = bf16_score64(query64, (const uint16_t *)task->keys + key);
+                } else {
+                    RedwoodStatus status = redwood_attention_score(task, query, key, &scores[j]);
+                    if (status != REDWOOD_OK) {
+                        return status;
+                    }
                 }
                 scores[j] *= scale;
                 block_maximum = fmaxf(block_maximum, scores[j]);
@@ -176,6 +210,11 @@ static inline RedwoodStatus redwood_attention_task(void *opaque, size_t index, s
             }
             denominator = denominator * previous + block_sum;
             maximum = next_maximum;
+            if (bf16_decode) {
+                size_t value = kv_head * p->v_strides[0] + block * p->v_strides[1];
+                bf16_values64(accumulator, (const uint16_t *)task->values + value, p->v_strides[1], scores, count);
+                continue;
+            }
             for (size_t j = 0; j < count; ++j) {
                 size_t value = kv_head * p->v_strides[0] + (block + j) * p->v_strides[1];
                 size_t channel = 0;

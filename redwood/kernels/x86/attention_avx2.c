@@ -87,6 +87,11 @@ __attribute__((target("avx2"))) static inline __m256 redwood_packed_decode8(cons
 
 #define REDWOOD_AVX2 __attribute__((target("avx2")))
 
+REDWOOD_AVX2 static inline __m256 redwood_avx2_load_bf16(const uint8_t *data) {
+    __m128i bits = _mm_loadu_si128((const __m128i *)data);
+    return _mm256_castsi256_ps(_mm256_slli_epi32(_mm256_cvtepu16_epi32(bits), 16));
+}
+
 REDWOOD_AVX2 static inline __m256 redwood_avx2_load8(
     const void *data, size_t index, uint32_t dtype, size_t rows, size_t columns
 ) {
@@ -94,8 +99,7 @@ REDWOOD_AVX2 static inline __m256 redwood_avx2_load8(
         return _mm256_loadu_ps((const float *)data + index);
     }
     if (dtype == REDWOOD_BF16) {
-        __m128i values = _mm_loadu_si128((const __m128i *)((const uint8_t *)data + index * 2));
-        return _mm256_castsi256_ps(_mm256_slli_epi32(_mm256_cvtepu16_epi32(values), 16));
+        return redwood_avx2_load_bf16((const uint8_t *)data + index * sizeof(uint16_t));
     }
     if (dtype >= REDWOOD_ROW_INT8 && dtype <= REDWOOD_MXFP4 &&
         columns && columns - index % columns >= 8) {
@@ -477,6 +481,28 @@ REDWOOD_AVX2 static inline RedwoodStatus redwood_attention_score(
     return REDWOOD_OK;
 }
 
+REDWOOD_AVX2 static void accumulate_bf16_values64(
+    float *accumulator, const uint8_t *values, size_t stride,
+    const float *scores, size_t count, float previous
+) {
+    __m256 scale = _mm256_set1_ps(previous);
+    __m256 sums[8];
+    for (size_t vector = 0; vector < 8; ++vector) {
+        sums[vector] = _mm256_mul_ps(_mm256_loadu_ps(accumulator + 8 * vector), scale);
+    }
+    for (size_t key = 0; key < count; ++key) {
+        __m256 probability = _mm256_set1_ps(scores[key]);
+        const uint8_t *row = values + key * stride * sizeof(uint16_t);
+        for (size_t vector = 0; vector < 8; ++vector) {
+            __m256 value = redwood_avx2_load_bf16(row + 8 * vector * sizeof(uint16_t));
+            sums[vector] = _mm256_add_ps(sums[vector], _mm256_mul_ps(probability, value));
+        }
+    }
+    for (size_t vector = 0; vector < 8; ++vector) {
+        _mm256_storeu_ps(accumulator + 8 * vector, sums[vector]);
+    }
+}
+
 REDWOOD_AVX2 static inline RedwoodStatus redwood_attention_task(void *opaque, size_t index, size_t worker) {
     (void)worker;
     const RedwoodAttentionTask *task = (const RedwoodAttentionTask *)opaque;
@@ -489,6 +515,7 @@ REDWOOD_AVX2 static inline RedwoodStatus redwood_attention_task(void *opaque, si
     float *scores = task->scratch + index * (p->value_dim + 64);
     float *accumulator = scores + 64;
     float scale = p->default_scale ? 1.0f / sqrtf((float)p->key_dim) : p->scale;
+    bool values64 = p->v_dtype == REDWOOD_BF16 && p->value_dim == 64 && p->v_strides[2] == 1;
     for (size_t qi = first; qi < last; ++qi) {
         if (task->context->is_cancelled(task->context->cancellation_context)) {
             return REDWOOD_CANCELLED;
@@ -530,14 +557,20 @@ REDWOOD_AVX2 static inline RedwoodStatus redwood_attention_task(void *opaque, si
                 scores[j] = expf(scores[j] - next_maximum);
                 block_sum += scores[j];
             }
+            denominator = denominator * previous + block_sum;
+            maximum = next_maximum;
+            if (values64) {
+                size_t base = kv_head * p->v_strides[0] + block * p->v_strides[1];
+                accumulate_bf16_values64(accumulator, (const uint8_t *)task->values + base * sizeof(uint16_t),
+                    p->v_strides[1], scores, count, previous);
+                continue;
+            }
             for (size_t channel = 0; channel < p->value_dim; ++channel) {
                 if ((channel & 1023) == 0 && task->context->is_cancelled(task->context->cancellation_context)) {
                     return REDWOOD_CANCELLED;
                 }
                 accumulator[channel] *= previous;
             }
-            denominator = denominator * previous + block_sum;
-            maximum = next_maximum;
             size_t first_channel = 0;
             for (; p->v_strides[2] == 1 && p->value_dim - first_channel >= 32; first_channel += 32) {
                 if (task->context->is_cancelled(task->context->cancellation_context)) {
