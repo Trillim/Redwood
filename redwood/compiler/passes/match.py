@@ -874,13 +874,24 @@ def _bound_arguments(
     return {name: bound(value, name) for name, value in arguments.items()}
 
 
-def _key(value: object, inference: _Inference | None = None) -> object:
+def _key(
+    value: object,
+    inference: _Inference | None = None,
+    symbols: dict[_ShapeExpression, int] | None = None,
+) -> object:
+    if symbols is None:
+        symbols = {}
     if isinstance(value, Tensor):
         if inference is None:
             return ("tensor",)
         info = inference.tensors[value]
         shape = (
-            tuple(item.value if item.op == "const" else None for item in info.shape)
+            tuple(
+                item.value
+                if item.op == "const"
+                else ("dimension", symbols.setdefault(item, len(symbols)))
+                for item in info.shape
+            )
             if info.shape is not None
             else None
         )
@@ -888,9 +899,11 @@ def _key(value: object, inference: _Inference | None = None) -> object:
     if isinstance(value, np.ndarray):
         return (value.dtype.str, value.shape, value.tobytes())
     if isinstance(value, (tuple, list)):
-        return tuple(_key(item, inference) for item in value)
+        return tuple(_key(item, inference, symbols) for item in value)
     if isinstance(value, dict):
-        return tuple((key, _key(item, inference)) for key, item in value.items())
+        return tuple(
+            (key, _key(item, inference, symbols)) for key, item in value.items()
+        )
     return (type(value).__name__, repr(value))
 
 
@@ -898,6 +911,8 @@ def _pattern(
     kernel: _Kernel, arguments: dict[str, object], inference: _Inference
 ) -> _KernelPattern | None:
     leaves: dict[Tensor, str] = {}
+    input_shapes: dict[Tensor, tuple[_ShapeExpression, ...]] = {}
+    symbols: dict[_ShapeExpression, _ShapeExpression] = {}
     graph = Graph()
 
     def placeholder(value: object, name: str) -> object:
@@ -918,6 +933,22 @@ def _pattern(
                 else None,
             )
             leaves[tensor] = name
+            # Keep equal dynamic dimensions equal when optimizing the typed pattern.
+            input_shapes[tensor] = tuple(
+                item
+                if item.op == "const"
+                else symbols.setdefault(
+                    item,
+                    _ShapeExpression(
+                        "dimension",
+                        tensor=tensor,
+                        axis=axis,
+                        minimum=0,
+                        maximum=item.maximum,
+                    ),
+                )
+                for axis, item in enumerate(info.shape)
+            )
             return tensor
         if isinstance(value, tuple):
             return tuple(
@@ -940,9 +971,9 @@ def _pattern(
             )
             for index, output in enumerate(outputs):
                 Output(output, name=f"output{index}")
-        facts = _infer(graph)
+        facts = _infer(graph, input_shapes=input_shapes)
         if _optimize(graph, facts):
-            facts = _infer(graph)
+            facts = _infer(graph, input_shapes=input_shapes)
         return _KernelPattern(leaves, tuple(graph._outputs.values()), facts)
     except (TypeError, ValueError, IndexError, NotImplementedError):
         return None

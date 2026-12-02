@@ -161,6 +161,9 @@ class _Inference:
 class _InferenceState:
     graph: Graph
     max_input_size: int | None
+    input_shapes: dict[Tensor, tuple[_ShapeExpression, ...]] = field(
+        default_factory=dict
+    )
     result: _Inference = field(default_factory=_Inference)
     constraint_keys: set[_ShapeConstraint] = field(default_factory=set)
     operators: list[_Operator] = field(default_factory=list)

@@ -716,20 +716,22 @@ def _join_range(
 
 def _input(state: _InferenceState, operator: _Operator, args: _InputArgs) -> None:
     tensor = operator.outputs[0]
-    shape = tuple(
-        _constant_expression(dimension)
-        if dimension is not None
-        else _ShapeExpression(
-            "dimension",
-            tensor=tensor,
-            axis=axis,
-            minimum=0,
-            maximum=args.maximum_shape[axis]
-            if args.maximum_shape is not None
-            else state.max_input_size,
+    shape = state.input_shapes.get(tensor)
+    if shape is None:
+        shape = tuple(
+            _constant_expression(dimension)
+            if dimension is not None
+            else _ShapeExpression(
+                "dimension",
+                tensor=tensor,
+                axis=axis,
+                minimum=0,
+                maximum=args.maximum_shape[axis]
+                if args.maximum_shape is not None
+                else state.max_input_size,
+            )
+            for axis, dimension in enumerate(args.shape.dimensions)
         )
-        for axis, dimension in enumerate(args.shape.dimensions)
-    )
     limits = _type_range(args.dtype)
     interval = (
         None
@@ -1884,13 +1886,14 @@ def _infer(
     graph: Graph,
     *,
     max_input_size: int | None = None,
+    input_shapes: dict[Tensor, tuple[_ShapeExpression, ...]] | None = None,
 ) -> _Inference:
     """Infer logical tensor facts and insert promotions on the existing graph."""
     if graph._region is None:
         raise ValueError("graph must be completed before inference")
     if max_input_size is not None and max_input_size <= 0:
         raise ValueError("maximum input size must be positive")
-    state = _InferenceState(graph, max_input_size)
+    state = _InferenceState(graph, max_input_size, input_shapes=input_shapes or {})
     _region(state, graph._region, True)
     _rebuild(graph)
     return state.result
