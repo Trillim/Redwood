@@ -1,4 +1,5 @@
 #include "common.h"
+#define TRANSPOSE_COLUMNS 256
 #include <math.h>
 #include <immintrin.h>
 #define REDWOOD_AVX2 __attribute__((target("avx2")))
@@ -113,6 +114,43 @@ REDWOOD_AVX2 static __m256 activate8(__m256 x, float alpha) {
     return _mm256_blendv_ps(x, result, _mm256_cmp_ps(x, x, _CMP_ORD_Q));
 }
 
+REDWOOD_AVX2 static RedwoodStatus apply_transposed(void *opaque, size_t tile, size_t worker) {
+    (void)worker;
+    const Task *task = opaque;
+    const Parameters *p = task->p;
+    if (task->context->is_cancelled(task->context->cancellation_context)) {
+        return REDWOOD_CANCELLED;
+    }
+    size_t rows = p->shape[0], columns = p->shape[1];
+    size_t tiles = columns / TRANSPOSE_COLUMNS + (columns % TRANSPOSE_COLUMNS != 0);
+    size_t row = tile / tiles * 4, first = tile % tiles * TRANSPOSE_COLUMNS;
+    size_t row_count = rows - row < 4 ? rows - row : 4;
+    size_t end = columns - first < TRANSPOSE_COLUMNS ? columns : first + TRANSPOSE_COLUMNS;
+    size_t col = first;
+    if (row_count == 4) {
+        for (; end - col >= 8; col += 8) {
+            const float *x = task->input + col * rows + row;
+            __m128 low[4], high[4];
+            for (size_t i = 0; i < 4; ++i) {
+                low[i] = _mm_loadu_ps(x + i * rows);
+                high[i] = _mm_loadu_ps(x + (i + 4) * rows);
+            }
+            _MM_TRANSPOSE4_PS(low[0], low[1], low[2], low[3]);
+            _MM_TRANSPOSE4_PS(high[0], high[1], high[2], high[3]);
+            for (size_t i = 0; i < 4; ++i) {
+                __m256 values = _mm256_insertf128_ps(_mm256_castps128_ps256(low[i]), high[i], 1);
+                _mm256_storeu_ps(task->output + (row + i) * columns + col, activate8(values, p->alpha));
+            }
+        }
+    }
+    for (; col < end; ++col) {
+        for (size_t r = row; r < row + row_count; ++r) {
+            task->output[r * columns + col] = activate(task->input[col * rows + r], p->alpha);
+        }
+    }
+    return REDWOOD_OK;
+}
+
 REDWOOD_AVX2 static RedwoodStatus apply(void *opaque, size_t tile, size_t worker) {
     (void)worker;
     const Task *task = opaque;
@@ -152,6 +190,12 @@ REDWOOD_KERNEL RedwoodStatus redwood_x86_elu_avx2(void *const *outputs, const vo
         return REDWOOD_CANCELLED;
     }
     Task task = {outputs[0], inputs[0], p, context};
+    if (p->rank == 2 && p->shape[0] >= 4 && p->shape[1] >= 8 &&
+        p->strides[0] == 1 && p->strides[1] == p->shape[0]) {
+        size_t rows = p->shape[0] / 4 + (p->shape[0] % 4 != 0);
+        size_t cols = p->shape[1] / TRANSPOSE_COLUMNS + (p->shape[1] % TRANSPOSE_COLUMNS != 0);
+        return context->thread_pool->run(context->thread_pool->context, rows * cols, apply_transposed, &task);
+    }
     size_t count = p->count / 1024 + (p->count % 1024 != 0);
     return count == 1 ? apply(&task, 0, 0) :
         context->thread_pool->run(context->thread_pool->context, count, apply, &task);

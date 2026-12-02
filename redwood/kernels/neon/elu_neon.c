@@ -8,6 +8,8 @@
 #pragma GCC optimize("fp-contract=off")
 #endif
 
+#define TRANSPOSE_COLUMNS 256
+
 typedef struct {
     size_t count, rank;
     const size_t *shape, *strides;
@@ -79,6 +81,39 @@ static float32x4_t activate4(float32x4_t x, float alpha) {
     return vbslq_f32(vcgeq_f32(x, zero), x, negative);
 }
 
+static RedwoodStatus apply_transposed(void *opaque, size_t tile, size_t worker) {
+    (void)worker;
+    const Task *task = opaque;
+    const Parameters *p = task->p;
+    if (task->context->is_cancelled(task->context->cancellation_context)) {
+        return REDWOOD_CANCELLED;
+    }
+    size_t rows = p->shape[0], columns = p->shape[1];
+    size_t tiles = columns / TRANSPOSE_COLUMNS + (columns % TRANSPOSE_COLUMNS != 0);
+    size_t row = tile / tiles * 4, first = tile % tiles * TRANSPOSE_COLUMNS;
+    size_t row_count = rows - row < 4 ? rows - row : 4;
+    size_t end = columns - first < TRANSPOSE_COLUMNS ? columns : first + TRANSPOSE_COLUMNS;
+    size_t col = first;
+    if (row_count == 4) {
+        for (; end - col >= 4; col += 4) {
+            const float *x = task->input + col * rows + row;
+            float32x4x2_t a = vtrnq_f32(vld1q_f32(x), vld1q_f32(x + rows));
+            float32x4x2_t b = vtrnq_f32(vld1q_f32(x + 2 * rows), vld1q_f32(x + 3 * rows));
+            float *y = task->output + row * columns + col;
+            vst1q_f32(y, activate4(vcombine_f32(vget_low_f32(a.val[0]), vget_low_f32(b.val[0])), p->alpha));
+            vst1q_f32(y + columns, activate4(vcombine_f32(vget_low_f32(a.val[1]), vget_low_f32(b.val[1])), p->alpha));
+            vst1q_f32(y + 2 * columns, activate4(vcombine_f32(vget_high_f32(a.val[0]), vget_high_f32(b.val[0])), p->alpha));
+            vst1q_f32(y + 3 * columns, activate4(vcombine_f32(vget_high_f32(a.val[1]), vget_high_f32(b.val[1])), p->alpha));
+        }
+    }
+    for (; col < end; ++col) {
+        for (size_t r = row; r < row + row_count; ++r) {
+            task->output[r * columns + col] = activate(task->input[col * rows + r], p->alpha);
+        }
+    }
+    return REDWOOD_OK;
+}
+
 static RedwoodStatus apply(void *opaque, size_t tile, size_t worker) {
     (void)worker;
     const Task *task = opaque;
@@ -118,6 +153,12 @@ REDWOOD_KERNEL RedwoodStatus redwood_neon_elu(void *const *outputs, const void *
         return REDWOOD_CANCELLED;
     }
     Task task = {outputs[0], inputs[0], p, context};
+    if (p->rank == 2 && p->shape[0] >= 4 && p->shape[1] >= 4 &&
+        p->strides[0] == 1 && p->strides[1] == p->shape[0]) {
+        size_t rows = p->shape[0] / 4 + (p->shape[0] % 4 != 0);
+        size_t cols = p->shape[1] / TRANSPOSE_COLUMNS + (p->shape[1] % TRANSPOSE_COLUMNS != 0);
+        return context->thread_pool->run(context->thread_pool->context, rows * cols, apply_transposed, &task);
+    }
     size_t count = p->count / 1024 + (p->count % 1024 != 0);
     return count == 1 ? apply(&task, 0, 0) :
         context->thread_pool->run(context->thread_pool->context, count, apply, &task);

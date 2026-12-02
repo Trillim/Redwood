@@ -58,6 +58,24 @@ static inline RedwoodStatus redwood_binary_task(void *opaque, size_t tile, size_
     }
     size_t begin = tile * 1024;
     size_t end = p->count - begin < 1024 ? p->count : begin + 1024;
+    if (p->dtype == REDWOOD_FP32 && p->rank &&
+        (((uintptr_t)task->a | (uintptr_t)task->b | (uintptr_t)task->output) & 3) == 0) {
+        const float *a = task->a, *b = task->b;
+        float *output = task->output;
+        size_t last = p->rank - 1, width = p->shape[last];
+        for (size_t index = begin; index < end;) {
+            size_t remaining = width - index % width;
+            size_t stop = end - index < remaining ? end : index + remaining;
+            size_t left = redwood_offset(index, p->rank, p->shape, p->a_strides);
+            size_t right = redwood_offset(index, p->rank, p->shape, p->b_strides);
+            for (; index < stop; ++index) {
+                output[index] = a[left] + b[right];
+                left += p->a_strides[last];
+                right += p->b_strides[last];
+            }
+        }
+        return REDWOOD_OK;
+    }
     for (size_t index = begin; index < end; ++index) {
         RedwoodValue a = redwood_load(task->a, redwood_offset(index, p->rank, p->shape, p->a_strides), p->dtype);
         RedwoodValue b = redwood_load(task->b, redwood_offset(index, p->rank, p->shape, p->b_strides), p->dtype);

@@ -101,6 +101,14 @@ static RedwoodStatus apply(void *opaque, size_t tile, size_t worker) {
                 float32x4_t y = b_step ? load4(task->b, b, p->dtype) : vdupq_n_f32(redwood_load(task->b, b, p->dtype).f);
                 store4(task->output, i, p->dtype, vaddq_f32(x, y));
             }
+        } else if (p->dtype == REDWOOD_FP32 &&
+                   (((uintptr_t)task->a | (uintptr_t)task->b | (uintptr_t)task->output) & 3) == 0) {
+            const float *lhs = task->a, *rhs = task->b;
+            float *output = task->output;
+            for (; i < limit; ++i, a += a_step, b += b_step) {
+                if ((i & 1023) == 0 && task->context->is_cancelled(task->context->cancellation_context)) return REDWOOD_CANCELLED;
+                output[i] = lhs[a] + rhs[b];
+            }
         }
         for (; i < limit; ++i, a += a_step, b += b_step) {
             if ((i & 1023) == 0 && task->context->is_cancelled(task->context->cancellation_context)) return REDWOOD_CANCELLED;

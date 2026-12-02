@@ -55,9 +55,20 @@ static RedwoodStatus apply(void *opaque, size_t tile, size_t worker) {
     size_t first = tile * 1024, end = p->count - first < 1024 ? p->count : first + 1024;
     size_t i = first;
     bool contiguous = redwood_contiguous(p->rank, p->shape, p->strides);
-    for (; i < end; ++i) {
-        size_t source = contiguous ? i : redwood_offset(i, p->rank, p->shape, p->strides);
-        task->output[i] = activate(task->input[source], p->alpha);
+    if (contiguous) {
+        for (; i < end; ++i) {
+            task->output[i] = activate(task->input[i], p->alpha);
+        }
+        return REDWOOD_OK;
+    }
+    size_t width = p->shape[p->rank - 1], stride = p->strides[p->rank - 1];
+    while (i < end) {
+        size_t remaining = width - i % width;
+        size_t stop = end - i < remaining ? end : i + remaining;
+        size_t source = redwood_offset(i, p->rank, p->shape, p->strides);
+        for (; i < stop; ++i, source += stride) {
+            task->output[i] = activate(task->input[source], p->alpha);
+        }
     }
     return REDWOOD_OK;
 }

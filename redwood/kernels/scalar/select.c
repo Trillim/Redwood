@@ -1,5 +1,7 @@
 #include "common.h"
 
+enum { SELECT_TILE = 1024, SELECT_DENSE_TILE = 8192 };
+
 typedef struct {
     size_t count;
     size_t rank;
@@ -56,6 +58,8 @@ typedef struct {
     const void *const *inputs;
     const void *parameters;
     const RedwoodKernelContext *context;
+    size_t condition_period;
+    size_t dense_arm;
 } RedwoodSelectionTask;
 
 static RedwoodStatus requirements(const void *parameters, size_t *inputs, size_t *outputs, size_t *scratch) {
@@ -77,8 +81,8 @@ static RedwoodStatus select_task(void *opaque, size_t tile, size_t worker) {
     if (task->context->is_cancelled(task->context->cancellation_context)) {
         return REDWOOD_CANCELLED;
     }
-    size_t begin = tile * 1024;
-    size_t end = p->count - begin < 1024 ? p->count : begin + 1024;
+    size_t begin = tile * SELECT_TILE;
+    size_t end = p->count - begin < SELECT_TILE ? p->count : begin + SELECT_TILE;
     for (size_t i = begin; i < end; ++i) {
         size_t index = redwood_offset(i, p->rank, p->shape, p->condition_strides);
         bool condition = ((const uint8_t *)task->inputs[0])[index] != 0;
@@ -90,15 +94,90 @@ static RedwoodStatus select_task(void *opaque, size_t tile, size_t worker) {
     return REDWOOD_OK;
 }
 
+static size_t repeat_period(const RedwoodSelectParameters *p, const size_t *strides) {
+    size_t period = 1;
+    bool repeating = false;
+    for (size_t axis = p->rank; axis-- > 0;) {
+        if (p->shape[axis] <= 1) {
+            continue;
+        }
+        if (strides[axis] == 0) {
+            repeating = true;
+        } else if (repeating || strides[axis] != period) {
+            return 0;
+        } else {
+            period *= p->shape[axis];
+        }
+    }
+    return period;
+}
+
+static RedwoodStatus select_dense(void *opaque, size_t tile, size_t worker) {
+    (void)worker;
+    const RedwoodSelectionTask *task = opaque;
+    const RedwoodSelectParameters *p = task->parameters;
+    if (task->context->is_cancelled(task->context->cancellation_context)) {
+        return REDWOOD_CANCELLED;
+    }
+    size_t begin = tile * SELECT_DENSE_TILE;
+    size_t end = p->count - begin < SELECT_DENSE_TILE ? p->count : begin + SELECT_DENSE_TILE;
+    bool when_true = task->dense_arm == 1;
+    const uint8_t *dense = task->inputs[task->dense_arm];
+    const uint8_t *constant = task->inputs[3 - task->dense_arm];
+    uint8_t *restrict output = task->output;
+    while (begin < end) {
+        size_t offset = begin % task->condition_period;
+        size_t count = task->condition_period - offset;
+        if (count > end - begin) {
+            count = end - begin;
+        }
+        const uint8_t *condition = (const uint8_t *)task->inputs[0] + offset;
+        if (p->dtype == REDWOOD_BOOL) {
+            bool fallback = *constant != 0;
+            for (size_t i = 0; i < count; ++i) {
+                bool value = dense[begin + i] != 0;
+                output[begin + i] = ((condition[i] != 0) == when_true) ? value : fallback;
+            }
+        } else {
+            /* Select FP32 bit patterns directly, including signed zero and NaNs. */
+            uint32_t fallback;
+            memcpy(&fallback, constant, sizeof(fallback));
+            for (size_t i = 0; i < count; ++i) {
+                size_t index = (begin + i) * sizeof(uint32_t);
+                uint32_t value;
+                memcpy(&value, dense + index, sizeof(value));
+                uint32_t chosen = ((condition[i] != 0) == when_true) ? value : fallback;
+                memcpy(output + index, &chosen, sizeof(chosen));
+            }
+        }
+        begin += count;
+    }
+    return REDWOOD_OK;
+}
+
 REDWOOD_KERNEL RedwoodStatus redwood_scalar_select(
     void *const *outputs, const void *const *inputs, void *scratch,
     const void *parameters, const RedwoodKernelContext *context
 ) {
     (void)scratch;
     const RedwoodSelectParameters *p = (const RedwoodSelectParameters *)parameters;
-    RedwoodSelectionTask task = {outputs[0], inputs, p, context};
+    RedwoodSelectionTask task = {outputs[0], inputs, p, context, 0, 0};
+    if (p->count > 1 && (p->dtype == REDWOOD_FP32 || p->dtype == REDWOOD_BOOL)) {
+        size_t a_period = repeat_period(p, p->a_strides);
+        size_t b_period = repeat_period(p, p->b_strides);
+        if ((a_period == p->count && b_period == 1) ||
+            (a_period == 1 && b_period == p->count)) {
+            task.condition_period = repeat_period(p, p->condition_strides);
+            if (task.condition_period > 1) {
+                task.dense_arm = a_period == p->count ? 1 : 2;
+                return context->thread_pool->run(context->thread_pool->context,
+                    p->count / SELECT_DENSE_TILE + (p->count % SELECT_DENSE_TILE != 0),
+                    select_dense, &task);
+            }
+        }
+    }
     return context->thread_pool->run(context->thread_pool->context,
-        p->count / 1024 + (p->count % 1024 != 0), select_task, &task);
+        p->count / SELECT_TILE + (p->count % SELECT_TILE != 0), select_task, &task);
 }
 
 REDWOOD_KERNEL const char *redwood_scalar_select_rdl(void) {
