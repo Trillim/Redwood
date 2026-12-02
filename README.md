@@ -4,7 +4,7 @@ Redwood is an open source inference engine from [Trillim](https://trillim.com). 
 
 Provide an RDL program and the model's checkpoint files. RDL describes the architecture and full inference procedure; the compiler selects optimized kernels and plans memory for the target hardware. Run the compiled model from Python or the `redwood` CLI.
 
-RDL files are text programs you can share and reuse with compatible model checkpoints.
+Download a `.rdl` file from the [RDL library](https://trillim.com/docs/rdl-library/bitnet-2b/). Save it anywhere and pass its path to `redwood compile` with the matching checkpoint directory. Alternatively, you can write [RDL from scratch](https://trillim.com/docs/rdl/)
 
 ```sh
 uv add redwood-trillim
