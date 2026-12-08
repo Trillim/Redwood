@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import math
 from collections.abc import Callable, Iterator, Mapping
+from typing import cast
 
 from ...rdl.core.core_dataclasses import _Region
 from ...rdl.core.core_pydantic_models import (
@@ -133,9 +134,15 @@ def _cost(candidate: _KernelMatch, costs: _CostModel | None) -> float:
     if costs is None:
         return 1.0
     if callable(costs):
-        result = costs(candidate)
+        evaluate = cast(Callable[[_KernelMatch], float], costs)
+        result = evaluate(candidate)
     else:
-        result = costs.get(candidate.anchor, {}).get(candidate.kernel.name, 1.0)
+        kernel_costs = costs.get(candidate.anchor)
+        result = (
+            1.0
+            if kernel_costs is None
+            else kernel_costs.get(candidate.kernel.name, 1.0)
+        )
     if math.isnan(result) or result < 0:
         raise ValueError("kernel costs must be nonnegative")
     return result

@@ -5,6 +5,7 @@ import math
 from collections.abc import Hashable
 from dataclasses import replace
 from fractions import Fraction
+from typing import cast
 
 import numpy as np
 from pydantic import BaseModel
@@ -214,17 +215,20 @@ def _normal(
                 if isinstance(item, Weight):
                     return ("weight", item.root)
                 if isinstance(item, np.ndarray):
-                    if item.size <= 64 and item.dtype.kind in "biuf":
+                    array = cast(
+                        "np.ndarray[tuple[int, ...], np.dtype[np.generic]]", item
+                    )
+                    if array.size <= 64 and array.dtype.kind in "biuf":
                         return (
                             "array",
-                            item.shape,
+                            array.shape,
                             tuple(_scalar_key(number.item()) for number in item.flat),
                         )
                     return (
                         "array",
-                        item.dtype.str,
-                        item.shape,
-                        hashlib.sha256(item.tobytes()).digest(),
+                        array.dtype.str,
+                        array.shape,
+                        hashlib.sha256(array.tobytes()).digest(),
                     )
                 if isinstance(item, (tuple, list)):
                     return tuple(encode(part) for part in item)

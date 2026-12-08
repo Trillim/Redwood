@@ -6,7 +6,7 @@ import sys
 from argparse import ArgumentParser
 from pathlib import Path
 
-import soundfile as sf  # type: ignore[import-untyped]
+import soundfile as sf
 from PIL import Image
 from pydantic import JsonValue, TypeAdapter
 

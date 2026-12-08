@@ -104,7 +104,7 @@ class _ShapeExpression:
     def __eq__(self, other: object) -> bool:
         if not isinstance(other, _ShapeExpression):
             return NotImplemented
-        pending = [(self, other)]
+        pending: list[tuple[_ShapeExpression, _ShapeExpression]] = [(self, other)]
         visited: set[tuple[int, int]] = set()
         while pending:
             left, right = pending.pop()

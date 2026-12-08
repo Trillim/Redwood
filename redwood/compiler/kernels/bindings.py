@@ -739,7 +739,7 @@ def _row_int8_blocked(context: _KernelBindingContext) -> dict[str, _ParameterVal
 def _rmsnorm_quantize(context: _KernelBindingContext) -> dict[str, _ParameterValue]:
     source = context.inputs["x"]
     dtype = context.attrs.get("dtype") or source.dtype
-    if dtype not in {"bf16", "fp32"}:
+    if not isinstance(dtype, str) or (dtype != "bf16" and dtype != "fp32"):
         raise ValueError(
             "fused RMSNorm quantization requires BF16 or FP32 normalization"
         )

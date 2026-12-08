@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from collections.abc import Hashable
 from math import prod
+from typing import cast
 
 import numpy as np
 from numpy.typing import NDArray
@@ -42,7 +43,7 @@ from .rewrite import _rebuild, _replace_arguments, _replace_tensors
 from .walk import _ordered_operators, _walk
 
 _LIMIT = 65536
-_UNHASHABLE = object()
+_UNHASHABLE = cast(Hashable, object())
 _FUSED_WEIGHT_DTYPES = _QUANTIZED_DTYPES | {"bf16", "fp16"}
 
 
@@ -349,9 +350,10 @@ def _key(value: object) -> Hashable:
         values = tuple((name, _key(item)) for name, item in vars(value).items())
         return _UNHASHABLE if any(item is _UNHASHABLE for _, item in values) else values
     if isinstance(value, np.ndarray):
+        array = cast("np.ndarray[tuple[int, ...], np.dtype[np.generic]]", value)
         return (
-            (value.dtype.str, value.shape, value.tobytes())
-            if value.size <= _LIMIT
+            (array.dtype.str, array.shape, array.tobytes())
+            if array.size <= _LIMIT
             else _UNHASHABLE
         )
     if isinstance(value, (tuple, list)):

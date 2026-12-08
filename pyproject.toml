@@ -44,18 +44,18 @@ build-backend = "hatchling.build"
 [dependency-groups]
 dev = [
     "hypothesis==6.168.1",
-    "mypy==2.3.1",
     "pytest==9.1.1",
     "ruff==0.16.9",
     "taskipy==1.14.1",
+    "ty==1.3.0",
 ]
 
 [tool.taskipy.tasks]
 lint = "ruff check ."
 fmt = "ruff format ."
 test = "pytest ."
-check = "task lint && mypy --strict redwood tests && task test"
-clean = "rm -rf build dist *.egg-info .pytest_cache .ruff_cache .mypy_cache"
+check = "task lint && ty check redwood tests && task test"
+clean = "rm -rf build dist *.egg-info .pytest_cache .ruff_cache"
 licenses = "uvx --from pip-licenses pip-licenses --python=.venv/bin/python --from=mixed --ignore-packages redwood-trillim --format=plain-vertical --with-license-file --with-notice-file --no-license-path --output-file THIRD_PARTY_LICENSES"
 build = "uv build"
 ship = "uv run --env-file .env --with hatchling python scripts/ship.py"
@@ -73,4 +73,8 @@ docs = "redwood/docs"
 ".agents/skills" = "redwood/skills"
 
 [tool.ruff.lint]
-extend-select = ["I"]
+extend-select = ["ANN", "I"]
+
+[tool.ty.rules]
+missing-type-argument = "error"
+unsound-return = "error"

@@ -136,7 +136,7 @@ def _invoke(
     if status != 0:
         raise RuntimeError(f"native benchmark returned status {status}")
     return (
-        tuple(samples),
+        tuple(float(sample) for sample in samples),
         tuple(c.string_at(item.address, item.size) for item in outputs),
         total,
     )

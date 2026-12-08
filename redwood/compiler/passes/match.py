@@ -74,7 +74,9 @@ def _literal_equal(left: object, right: object) -> bool:
     if isinstance(right, np.ndarray) and right.shape == ():
         right = right.item()
     if isinstance(left, np.ndarray) and isinstance(right, np.ndarray):
-        return left.dtype == right.dtype and np.array_equal(left, right, equal_nan=True)
+        return bool(left.dtype == right.dtype) and np.array_equal(
+            left, right, equal_nan=True
+        )
     if isinstance(left, BaseModel) and isinstance(right, BaseModel):
         return type(left) is type(right) and _literal_equal(vars(left), vars(right))
     if isinstance(left, dict) and isinstance(right, dict):

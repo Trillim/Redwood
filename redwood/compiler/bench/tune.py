@@ -390,7 +390,8 @@ def _invocation(
             "benchmark native footprint exceeds the preparation/reference memory budget"
         )
     inputs = []
-    descriptions = []
+    descriptions: list[dict[str, _JSON]] = []
+    description: dict[str, _JSON]
     for tensor, size in zip(candidate.inputs, footprint.inputs, strict=True):
         fixture_key = (_base(tensor), candidate.packings.get(tensor, "canonical"))
         if fixture_key not in fixtures:

@@ -20,8 +20,12 @@ def Construct[**P, R: Tensor | tuple[Tensor, ...]](
 
     The compiler executes the sole region and binds its results to the call's
     outputs, or substitutes an equivalent kernel. User-defined constructs use
-    this same decorator. Callbacks run at graph construction time only.
+    this same decorator. Callbacks must have a qualified name and run at graph
+    construction time only.
     """
+    qualified_name = getattr(function, "__qualname__", None)
+    if not isinstance(qualified_name, str):
+        raise TypeError("Construct requires a callable with a qualified name")
     checked = validate_call(
         config=ConfigDict(arbitrary_types_allowed=True, strict=True)
     )(function)
@@ -43,7 +47,7 @@ def Construct[**P, R: Tensor | tuple[Tensor, ...]](
         bound.apply_defaults()
         region = _build_region((), body)
         operator = _Operator(
-            f"{function.__module__}.{function.__qualname__}",
+            f"{function.__module__}.{qualified_name}",
             _ConstructArgs(arguments=dict(bound.arguments)),
             outputs=tuple((value.shape, value.dtype) for value in region.outputs),
             regions=(region,),

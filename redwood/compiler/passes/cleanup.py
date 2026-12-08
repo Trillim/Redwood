@@ -17,23 +17,23 @@ def _cleanup(manifest: _ExecutableManifest) -> _ExecutableManifest:
         if isinstance(value, str):
             return {value} if value in manifest.buffers else set()
         if isinstance(value, list):
-            return set().union(*(references(item) for item in value))
+            return {name for item in value for name in references(item)}
         if isinstance(value, dict):
             name = value.get("expr")
             if isinstance(name, str):
                 if name not in expression_reads:
                     expression_reads[name] = references(manifest.expressions[name])
                 return expression_reads[name]
-            return set().union(
-                *(
-                    references(item)
-                    for key, item in value.items()
-                    if key != "outputs"
+            reads: set[str] = set()
+            for key, item in value.items():
+                if (
+                    key != "outputs"
                     or "op" not in value
                     or value.get("effectful")
                     or value.get("op") in {"if", "while", "reduce"}
-                )
-            )
+                ):
+                    reads.update(references(item))
+            return reads
         return set()
 
     def intern(value: JsonValue) -> int:

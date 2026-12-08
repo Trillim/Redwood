@@ -366,11 +366,10 @@ def _type_range(dtype: DType | None) -> tuple[int, int] | None:
     if dtype not in _INTEGERS or dtype is None:
         return None
     bits = int(dtype.removeprefix("u").removeprefix("int"))
-    return (
-        (0, 2**bits - 1)
-        if dtype.startswith("uint")
-        else (-(2 ** (bits - 1)), 2 ** (bits - 1) - 1)
-    )
+    if dtype.startswith("uint"):
+        return 0, (1 << bits) - 1
+    limit = 1 << (bits - 1)
+    return -limit, limit - 1
 
 
 def _store(
@@ -796,7 +795,7 @@ def _constant(state: _InferenceState, operator: _Operator, args: _ConstantArgs) 
         values = (
             tuple(
                 _constant_expression(int(bool(item)) if dtype == "bool" else int(item))
-                for item in value.flat
+                for item in value.flat  # ty: ignore[not-iterable]
             )
             if _integer(dtype) and value.size <= 4096
             else None

@@ -46,7 +46,7 @@ Use the [processing skill](.agents/skills/redwood-processing/SKILL.md).
 ## Implementation
 
 - Keep implementations simple, consistent and within the requested scope
-- Focus on type safety; use strict mypy checks and avoid `Any`
+- Use ty and Ruff to enforce type safety and avoid `Any`
 - Use type inference where sufficient and explicit annotations where needed
 - Use Pydantic for external inputs and dataclasses for internal records, grouped in `<module>_pydantic_models.py` and `<module>_dataclasses.py` respectively
 - Keep helpers private and expose only the interfaces users need
@@ -73,7 +73,7 @@ Run local CI before committing, opening a PR and merging:
 uv run task check
 ```
 
-This runs linting, strict mypy checks and the existing tests. Fix failures before proceeding. Repeat checks after changes introduced by a rebase.
+This runs Ruff, ty and the existing tests. Fix failures before proceeding. Repeat checks after changes introduced by a rebase.
 
 ## Git etiquette
 

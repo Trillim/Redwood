@@ -9,7 +9,7 @@ import signal
 import subprocess
 import sys
 import tempfile
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Generator
 from contextlib import ExitStack, contextmanager
 from pathlib import Path
 
@@ -38,7 +38,7 @@ _FLAGS = (
 
 
 @contextmanager
-def _locked(destination: Path) -> Iterator[None]:
+def _locked(destination: Path) -> Generator[None]:
     destination.parent.mkdir(parents=True, exist_ok=True)
     with (destination.parent / f".{destination.name}.lock").open("a+b") as lock:
         if sys.platform == "win32":
@@ -377,7 +377,7 @@ def _build_backend(
 
 
 @contextmanager
-def _build_cpu() -> Iterator[Path]:
+def _build_cpu() -> Generator[Path]:
     installed = _VERSION_ROOT / "bench/native.so"
     if installed.is_file():
         yield installed

@@ -68,7 +68,7 @@ def _parameter_references(value: _ParameterValue) -> set[Tensor]:
     if isinstance(value, _ShapeExpression):
         return _references(value)
     if isinstance(value, tuple):
-        return set().union(*(_parameter_references(item) for item in value))
+        return {tensor for item in value for tensor in _parameter_references(item)}
     return set()
 
 
