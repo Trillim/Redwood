@@ -31,6 +31,9 @@ TARGETS = {
     "windows-x86_64": ("x86_64-windows-gnu", "win_amd64", "x86"),
     "windows-arm64": ("aarch64-windows-gnu", "win_arm64", "neon"),
 }
+COMPILE_TIMEOUT = 60
+# Cold cross-target links may build the target's libc and C++ standard library.
+LINK_TIMEOUT = 600
 
 
 def compile_kernel(
@@ -58,9 +61,14 @@ def compile_kernel(
             str(assembly),
         ],
         workspace=workspace,
+        timeout=COMPILE_TIMEOUT,
     )
     symbol = _kernel_symbol(source, assembly.read_bytes(), leading_underscore=macos)
-    _run([*compiler, "-c", str(assembly), "-o", str(output)], workspace=workspace)
+    _run(
+        [*compiler, "-c", str(assembly), "-o", str(output)],
+        workspace=workspace,
+        timeout=COMPILE_TIMEOUT,
+    )
     return symbol, output
 
 
@@ -103,7 +111,15 @@ def main() -> None:
         with TemporaryDirectory(prefix=".ship-", dir=dist) as temporary:
             workspace = Path(temporary)
             native = workspace / "native"
-            compiler = [zig, "cc", "-target", target, "-mcpu=baseline"]
+            # Zig 0.17.1 can leak its stderr lock when terminal progress is canceled.
+            compiler = [
+                zig,
+                "cc",
+                "-target",
+                target,
+                "-mcpu=baseline",
+                "-fno-color-diagnostics",
+            ]
             if macos:
                 compiler.extend(
                     [
@@ -156,6 +172,7 @@ def main() -> None:
                         str(directory / "kernels.so"),
                     ],
                     workspace=workspace,
+                    timeout=LINK_TIMEOUT,
                 )
                 (directory / "index.json").write_text(index.model_dump_json() + "\n")
                 print(f"  Built {len(index.symbols)} {selected} kernels", flush=True)
@@ -190,6 +207,7 @@ def main() -> None:
                     str(worker),
                 ],
                 workspace=workspace,
+                timeout=LINK_TIMEOUT,
             )
             _run(
                 [
@@ -208,6 +226,7 @@ def main() -> None:
                     str(harness),
                 ],
                 workspace=workspace,
+                timeout=LINK_TIMEOUT,
             )
             for path in native.rglob("*"):
                 if path.suffix in {".lib", ".pdb"}:
@@ -258,5 +277,5 @@ if __name__ == "__main__":
         main()
     except KeyboardInterrupt:
         raise SystemExit("Shipping cancelled.") from None
-    except (OSError, ValueError, RuntimeError, subprocess.CalledProcessError) as error:
+    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
         raise SystemExit(f"Shipping failed: {error}") from None

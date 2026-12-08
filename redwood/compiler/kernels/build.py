@@ -55,11 +55,15 @@ def _locked(destination: Path) -> Iterator[None]:
         yield
 
 
-def _run(command: list[str], *, workspace: Path | None = None) -> None:
+def _run(
+    command: list[str], *, workspace: Path | None = None, timeout: float | None = None
+) -> None:
     with ExitStack() as temporary:
         environment = None
         if Path(command[0]).stem.lower() == "zig":
             environment = os.environ.copy()
+            # Zig progress IPC refers to a descriptor we do not pass to children.
+            environment.pop("ZIG_PROGRESS", None)
             directory = workspace or Path(
                 temporary.enter_context(
                     tempfile.TemporaryDirectory(prefix="redwood-build-")
@@ -77,7 +81,7 @@ def _run(command: list[str], *, workspace: Path | None = None) -> None:
             env=environment,
         )
         try:
-            status = process.wait()
+            status = process.wait(timeout=timeout)
             if status:
                 raise subprocess.CalledProcessError(status, command)
         except BaseException:
