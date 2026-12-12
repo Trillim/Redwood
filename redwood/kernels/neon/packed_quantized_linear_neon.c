@@ -1053,6 +1053,65 @@ static inline void prefill_group(const Task *task, const int8x16_t *input, size_
     }
 }
 
+typedef struct {
+    const Task *task;
+    const int8x16_t *packed;
+    size_t row, rows;
+} PrefillPanel;
+
+I8MM
+static RedwoodStatus prefill_columns(void *opaque, size_t tile, size_t worker) {
+    (void)worker;
+    const PrefillPanel *panel = opaque;
+    const Task *task = panel->task;
+    const Parameters *p = task->p;
+    size_t width = task->layout->width;
+    size_t row = panel->row, rows = panel->rows;
+    size_t first = tile * task->columns;
+    size_t end = p->outputs - first < task->columns ? p->outputs : first + task->columns;
+    size_t column = first;
+    while (end - column >= 8) {
+        size_t column_pairs = width == LOWBIT_WIDTH && end - column >= 16 ? 8 : 4;
+        float32x4_t totals[PREFILL_ROWS / 2 * MAX_COLUMN_PAIRS];
+        memset(totals, 0, rows / 2 * column_pairs * sizeof(*totals));
+        for (size_t g = 0; g < task->groups; ++g) {
+            if (task->context->is_cancelled(task->context->cancellation_context)) {
+                return REDWOOD_CANCELLED;
+            }
+            const int8x16_t *input = panel->packed + g * rows * width / 16;
+            if (width == Q6_WIDTH) {
+                prefill_group(task, input, rows, column, g, Q6_WIDTH, 4, totals);
+            } else if (column_pairs == 8) {
+                prefill_group(task, input, rows, column, g, LOWBIT_WIDTH, 8, totals);
+            } else if (width == LOWBIT_WIDTH) {
+                prefill_group(task, input, rows, column, g, LOWBIT_WIDTH, 4, totals);
+            } else {
+                prefill_group(task, input, rows, column, g, GROUP32_WIDTH, 4, totals);
+            }
+        }
+        for (size_t r = 0; r < rows; r += 2) {
+            for (size_t c = 0; c < column_pairs; c += 2) {
+                float32x4_t a = totals[r / 2 * column_pairs + c];
+                float32x4_t b = totals[r / 2 * column_pairs + c + 1];
+                store_tile(task, row + r, column + 2 * c, zip_low_f32(a, b));
+                store_tile(task, row + r + 1, column + 2 * c, zip_high_f32(a, b));
+            }
+        }
+        column += 2 * column_pairs;
+    }
+    if (column < end) {
+        RedwoodStatus status = project_i8mm_edges(task, row, rows, column, end);
+        if (status != REDWOOD_OK) {
+            return status;
+        }
+    }
+    size_t remaining = p->tokens - row - rows;
+    if (remaining && remaining < 2 * ROW_PAIRS) {
+        return project_i8mm_edges(task, row + rows, remaining, first, end);
+    }
+    return REDWOOD_OK;
+}
+
 I8MM
 static RedwoodStatus prefill(const Task *task, int8x16_t *scratch) {
     const Parameters *p = task->p;
@@ -1079,45 +1138,16 @@ static RedwoodStatus prefill(const Task *task, int8x16_t *scratch) {
                 }
             }
         }
-        size_t column = 0;
-        while (p->outputs - column >= 8) {
-            size_t column_pairs = width == LOWBIT_WIDTH && p->outputs - column >= 16 ? 8 : 4;
-            float32x4_t totals[PREFILL_ROWS / 2 * MAX_COLUMN_PAIRS];
-            memset(totals, 0, rows / 2 * column_pairs * sizeof(*totals));
-            for (size_t g = 0; g < task->groups; ++g) {
-                if (task->context->is_cancelled(task->context->cancellation_context)) {
-                    return REDWOOD_CANCELLED;
-                }
-                const int8x16_t *input = scratch + g * rows * width / 16;
-                if (width == Q6_WIDTH) {
-                    prefill_group(task, input, rows, column, g, Q6_WIDTH, 4, totals);
-                } else if (column_pairs == 8) {
-                    prefill_group(task, input, rows, column, g, LOWBIT_WIDTH, 8, totals);
-                } else if (width == LOWBIT_WIDTH) {
-                    prefill_group(task, input, rows, column, g, LOWBIT_WIDTH, 4, totals);
-                } else {
-                    prefill_group(task, input, rows, column, g, GROUP32_WIDTH, 4, totals);
-                }
-            }
-            for (size_t r = 0; r < rows; r += 2) {
-                for (size_t c = 0; c < column_pairs; c += 2) {
-                    float32x4_t a = totals[r / 2 * column_pairs + c];
-                    float32x4_t b = totals[r / 2 * column_pairs + c + 1];
-                    store_tile(task, row + r, column + 2 * c, zip_low_f32(a, b));
-                    store_tile(task, row + r + 1, column + 2 * c, zip_high_f32(a, b));
-                }
-            }
-            column += 2 * column_pairs;
-        }
-        if (column < p->outputs) {
-            RedwoodStatus status = project_i8mm_edges(task, row, rows, column, p->outputs);
-            if (status != REDWOOD_OK) {
-                return status;
-            }
+        PrefillPanel panel = {task, scratch, row, rows};
+        const RedwoodThreadPool *pool = task->context->thread_pool;
+        RedwoodStatus status = task->column_tiles == 1 ? prefill_columns(&panel, 0, 0) :
+            pool->run(pool->context, task->column_tiles, prefill_columns, &panel);
+        if (status != REDWOOD_OK) {
+            return status;
         }
         row += rows;
     }
-    return project_i8mm_edges(task, row, p->tokens - row, 0, p->outputs);
+    return REDWOOD_OK;
 }
 
 #endif
@@ -1164,9 +1194,14 @@ REDWOOD_KERNEL RedwoodStatus redwood_neon_packed_quantized_linear(
     const bool lowbit = p->weight_dtype == REDWOOD_GRP_BINARY || p->weight_dtype == REDWOOD_GRP_TERNARY;
     const bool supported_width = lowbit ? p->width >= LOWBIT_WIDTH : p->width % layout->width == 0;
     if (supported_width && (group32 || lowbit || p->weight_dtype == REDWOOD_DUBGRP_INT6) && has_dotprod()) {
-        if (workers == 1 && scratch && p->tokens >= 16 && p->outputs >= 8 &&
-            p->width <= PREFILL_WIDTH && p->width % layout->width == 0 &&
-            has_i8mm()) {
+        // Keep row parallelism when there isn't a full column tile per worker.
+        bool enough_columns = workers == 1 || p->outputs / workers >= PACKED_COLUMNS;
+        if (enough_columns && scratch && p->tokens >= 16 && p->outputs >= 8 &&
+            p->width <= PREFILL_WIDTH && p->width % layout->width == 0 && has_i8mm()) {
+            if (workers == 1) {
+                task.columns = p->outputs;
+                task.column_tiles = 1;
+            }
             return prefill(&task, scratch);
         }
         project_task = project_dotprod;
