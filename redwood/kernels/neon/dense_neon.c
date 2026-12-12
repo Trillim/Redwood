@@ -2090,13 +2090,16 @@ REDWOOD_KERNEL RedwoodStatus redwood_neon_dense(void *const *outputs, const void
         bool direct_input = single && direct_activation(p);
         bool direct_weights = single && direct_weight(p);
         if (direct_weights) {
-            /* Direct weights need no packing buffer. Bound each call for cancellation. */
-            width = 1024;
+            /* Keep short edge tiles unchanged to preserve BLAS reduction order. */
+            width = p->m == 1 && p->n % 1024 == 0 ? 4096 : 1024;
             if (direct_input) {
                 height = 256;
                 depth = 4096;
             } else if (p->m <= 16) {
                 depth = BLOCK_M * BLOCK_K / 16;
+            } else if (p->a_dtype != REDWOOD_FP32 && p->m % 4 == 0 && p->n % 64 == 0) {
+                /* One lane can pack eight row tiles into their combined scratch. */
+                height = 8 * BLOCK_M;
             }
         } else if (direct_input) {
             /* Reuse each packed weight panel across a full group of rows. */
@@ -2109,7 +2112,7 @@ REDWOOD_KERNEL RedwoodStatus redwood_neon_dense(void *const *outputs, const void
         size_t reuse = direct_input || direct_weights ? 1 : row_reuse(p, context);
         size_t groups = rows / reuse + (rows % reuse != 0);
         size_t count = p->batches * groups * columns;
-        size_t lanes = direct_input ? 1 : (count < LANES ? count : LANES);
+        size_t lanes = direct_input || direct_weights ? 1 : (count < LANES ? count : LANES);
         BlasTask job = {task, scratch, count, lanes, reuse, height, width, depth, NULL};
         const RedwoodThreadPool *pool = context->thread_pool;
         if (p->rank == 0 && p->batches == 1 && p->a_dtype != REDWOOD_FP32 &&
