@@ -1177,10 +1177,11 @@ static RedwoodStatus pack_prefill(void *opaque, size_t tile, size_t worker) {
 }
 
 I8MM
-static RedwoodStatus prefill(const Task *task, int8x16_t *scratch) {
+static RedwoodStatus prefill(const Task *task, int8x16_t *scratch, size_t capacity) {
     const Parameters *p = task->p;
-    for (size_t row = 0; row < p->tokens; row += PREFILL_ROWS) {
-        size_t rows = panel_rows(p->tokens - row);
+    for (size_t row = 0; row < p->tokens; row += capacity) {
+        size_t remaining = p->tokens - row;
+        size_t rows = remaining < capacity ? panel_rows(remaining) : capacity;
         const RedwoodThreadPool *pool = task->context->thread_pool;
         size_t tiles = 1;
         if (pool->worker_count >= 8 && rows * p->width >= 128 * 1024) {
@@ -1257,8 +1258,14 @@ REDWOOD_KERNEL RedwoodStatus redwood_neon_packed_quantized_linear(
     if (supported_width && (group32 || lowbit || p->weight_dtype == REDWOOD_DUBGRP_INT6) && has_dotprod()) {
         // Keep row parallelism when there isn't a full column tile per worker.
         bool enough_columns = workers == 1 || p->outputs / workers >= PACKED_COLUMNS;
+        // For wide projections, pack fewer rows into the same scratch reservation.
+        size_t capacity = PREFILL_ROWS;
+        if (p->width > PREFILL_WIDTH && p->tokens >= 16) {
+            capacity = panel_rows(p->tokens) * PREFILL_WIDTH / p->width;
+            capacity -= capacity % PACKED_ROWS;
+        }
         if (enough_columns && scratch && p->tokens >= 16 && p->outputs >= 8 &&
-            p->width <= PREFILL_WIDTH && p->width % layout->width == 0 && has_i8mm()) {
+            capacity >= 16 && p->width % layout->width == 0 && has_i8mm()) {
             if (workers == 1) {
                 task.columns = p->outputs;
                 task.column_tiles = 1;
@@ -1267,7 +1274,7 @@ REDWOOD_KERNEL RedwoodStatus redwood_neon_packed_quantized_linear(
                 task.columns = 8;
                 task.column_tiles = p->outputs / 8 + (p->outputs % 8 != 0);
             }
-            return prefill(&task, scratch);
+            return prefill(&task, scratch, capacity);
         }
         project_task = project_dotprod;
         bool prefer_i8mm = p->tokens >= I8MM_ROWS;
