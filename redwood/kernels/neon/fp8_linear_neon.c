@@ -191,7 +191,40 @@ static inline __attribute__((always_inline)) RedwoodStatus project_direct(
     size_t first = tile % columns * DIRECT_COLUMNS;
     size_t last = p->outputs - first < DIRECT_COLUMNS ? p->outputs : first + DIRECT_COLUMNS;
     size_t input = row * p->width;
-    for (size_t column = first; column < last; ++column) {
+    size_t column = first;
+    /* Four neighboring rows of the weight matrix share one scale per depth block. */
+    if (p->tokens == 1 && p->width % SCALE_BLOCK == 0) {
+        for (; last - column >= 4; column += 4) {
+            Values16 sums[4] = {0};
+            for (size_t k = 0; k < p->width; k += SCALE_BLOCK) {
+                if ((k & 2047) == 0 && cancelled(task)) {
+                    return REDWOOD_CANCELLED;
+                }
+                float scale = weight_scale(task, column, k);
+                if (!(fabsf(scale) <= FLT_MAX / 256.0f)) {
+                    goto remainder;
+                }
+                float32x4_t multiplier = vdupq_n_f32(scale * 256.0f);
+                for (size_t j = 0; j < SCALE_BLOCK; j += 16) {
+                    Values16 x = load_activation(task->input, k + j, dtype);
+                    for (size_t c = 0; c < 4; ++c) {
+                        Values16 w = load_weight(task->weight + (column + c) * p->width + k + j, multiplier);
+                        sums[c].v0 = vfmaq_f32(sums[c].v0, w.v0, x.v0);
+                        sums[c].v1 = vfmaq_f32(sums[c].v1, w.v1, x.v1);
+                        sums[c].v2 = vfmaq_f32(sums[c].v2, w.v2, x.v2);
+                        sums[c].v3 = vfmaq_f32(sums[c].v3, w.v3, x.v3);
+                    }
+                }
+            }
+            for (size_t c = 0; c < 4; ++c) {
+                Values16 sum = sums[c];
+                float value = vaddvq_f32(vaddq_f32(vaddq_f32(sum.v0, sum.v1), vaddq_f32(sum.v2, sum.v3)));
+                store_output(task->output, column + c, p->output_dtype, value);
+            }
+        }
+    }
+remainder:
+    for (; column < last; ++column) {
         if (cancelled(task)) {
             return REDWOOD_CANCELLED;
         }
