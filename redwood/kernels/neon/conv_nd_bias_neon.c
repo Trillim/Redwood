@@ -253,8 +253,9 @@ static RedwoodStatus image_tiles(void *opaque, size_t lane, size_t worker) {
     const Parameters *p = task->p;
     size_t k = p->channels * task->kernel_volume;
     size_t width = image_capacity(task->output_volume) / job->lanes / 64 * 64;
-    if (width > IMAGE_STRIP) {
-        width = IMAGE_STRIP;
+    size_t limit = job->lanes == 1 ? IMAGE_STRIP : IMAGE_STRIP / 2;
+    if (width > limit) {
+        width = limit;
     }
     float *packed = job->weights + (p->outputs + lane * width) * k;
     unsigned previous = job->get_threading();

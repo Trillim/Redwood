@@ -343,40 +343,34 @@ DOTPROD static RedwoodStatus project_decode(void *opaque, size_t tile, size_t wo
         return project_dotprod(opaque, tile, worker);
     }
     const int8_t *scales = task->weight + p->outputs * width;
-    for (size_t column = first; column < end; column += 4) {
-        float32x4_t total = vdupq_n_f32(0);
+    // Load four consecutive scales per column and accumulate groups in their original order.
+    for (size_t column = first; column < end; column += 2) {
+        float total[2] = {0};
         for (size_t k = 0; k < width; k += 128) {
             if ((k & 4095) == 0 && task->context->is_cancelled(task->context->cancellation_context)) {
                 return REDWOOD_CANCELLED;
             }
-            size_t offset = column * width + k;
-            /* Transpose four columns of BF16 scales into one vector per group. */
-            uint16x4_t bits[4];
-            for (size_t c = 0; c < 4; ++c) {
-                memcpy(&bits[c], scales + (offset + c * width) / 16, sizeof(bits[c]));
-            }
-            uint16x8x2_t pairs = vzipq_u16(vcombine_u16(bits[0], bits[1]), vcombine_u16(bits[2], bits[3]));
-            uint16x8x2_t groups = vzipq_u16(pairs.val[0], pairs.val[1]);
-            uint16x4_t scale[4] = {
-                vget_low_u16(groups.val[0]), vget_high_u16(groups.val[0]),
-                vget_low_u16(groups.val[1]), vget_high_u16(groups.val[1]),
-            };
-            for (size_t i = 0; i < 4; ++i) {
-                int8x16_t a = vld1q_s8(task->input + k + 32 * i);
-                int8x16_t b = vld1q_s8(task->input + k + 32 * i + 16);
+            for (size_t c = 0; c < 2; ++c) {
+                size_t offset = (column + c) * width + k;
+                uint16x4_t scale;
+                memcpy(&scale, scales + offset / 16, sizeof(scale));
                 int32x4_t dots[4];
-                for (size_t c = 0; c < 4; ++c) {
-                    const int8_t *w = task->weight + offset + c * width + 32 * i;
-                    dots[c] = dot_product(vdupq_n_s32(0), a, vld1q_s8(w));
-                    dots[c] = dot_product(dots[c], b, vld1q_s8(w + 16));
+                for (size_t i = 0; i < 4; ++i) {
+                    const int8_t *a = task->input + k + i * 32;
+                    const int8_t *b = task->weight + offset + i * 32;
+                    dots[i] = dot_product(vdupq_n_s32(0), vld1q_s8(a), vld1q_s8(b));
+                    dots[i] = dot_product(dots[i], vld1q_s8(a + 16), vld1q_s8(b + 16));
                 }
                 int32x4_t sums = vpaddq_s32(vpaddq_s32(dots[0], dots[1]), vpaddq_s32(dots[2], dots[3]));
-                total = vfmaq_f32(total, vcvtq_f32_s32(sums), vreinterpretq_f32_u32(vshll_n_u16(scale[i], 16)));
+                float32x4_t values = vcvtq_f32_s32(sums);
+                float32x4_t factors = vreinterpretq_f32_u32(vshll_n_u16(scale, 16));
+                for (size_t i = 0; i < 4; ++i) {
+                    total[c] = fmaf(values[i], factors[i], total[c]);
+                }
             }
         }
-        for (size_t c = 0; c < 4; ++c) {
-            store(task, 0, column + c, total[c]);
-        }
+        store(task, 0, column, total[0]);
+        store(task, 0, column + 1, total[1]);
     }
     return REDWOOD_OK;
 }
