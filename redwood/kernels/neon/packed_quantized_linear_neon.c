@@ -940,7 +940,7 @@ static RedwoodStatus project_i8mm(void *opaque, size_t tile, size_t worker) {
     }
 }
 
-enum { ROW_PAIRS = 2, COLUMN_PAIRS = 4 };
+enum { ROW_PAIRS = 2, MAX_COLUMN_PAIRS = 8 };
 
 static inline float prefill_scale(const Task *task, size_t index, const Block *block) {
     if (block->dtype == REDWOOD_GRP_TERNARY) {
@@ -956,12 +956,12 @@ static inline float prefill_scale(const Task *task, size_t index, const Block *b
 
 I8MM __attribute__((always_inline))
 static inline void prefill_group(const Task *task, const int8x16_t *input, size_t rows, size_t column,
-                                 size_t group, size_t width, float32x4_t *totals) {
-    int8x16_t weights[Q6_WIDTH / 8][COLUMN_PAIRS];
-    int32x4_t subscales[Q6_WIDTH / 16][COLUMN_PAIRS];
-    float32x4_t scales[COLUMN_PAIRS];
+                                 size_t group, size_t width, size_t column_pairs, float32x4_t *totals) {
+    int8x16_t weights[Q6_WIDTH / 8][MAX_COLUMN_PAIRS];
+    int32x4_t subscales[Q6_WIDTH / 16][MAX_COLUMN_PAIRS];
+    float32x4_t scales[MAX_COLUMN_PAIRS];
     const Layout *layout = task->layout;
-    for (size_t c = 0; c < COLUMN_PAIRS; ++c) {
+    for (size_t c = 0; c < column_pairs; ++c) {
         size_t a = (column + 2 * c) * task->groups + group;
         size_t b = a + task->groups;
         Block left = {task->values + a * layout->values, task->high + a * layout->high,
@@ -982,10 +982,10 @@ static inline void prefill_group(const Task *task, const int8x16_t *input, size_
         }
     }
     for (size_t r = 0; r < rows; r += 2 * ROW_PAIRS) {
-        int32x4_t dots[ROW_PAIRS][COLUMN_PAIRS] = {0};
+        int32x4_t dots[ROW_PAIRS][MAX_COLUMN_PAIRS] = {0};
         for (size_t k = 0; k < width / 16; ++k) {
             for (size_t i = 0; i < ROW_PAIRS; ++i) {
-                for (size_t c = 0; c < COLUMN_PAIRS; ++c) {
+                for (size_t c = 0; c < column_pairs; ++c) {
                     int32x4_t dot = width == Q6_WIDTH ? vdupq_n_s32(0) : dots[i][c];
                     dot = matrix_product(dot, input[i], weights[2 * k][c]);
                     dot = matrix_product(dot, input[ROW_PAIRS + i], weights[2 * k + 1][c]);
@@ -995,10 +995,10 @@ static inline void prefill_group(const Task *task, const int8x16_t *input, size_
             input += 2 * ROW_PAIRS;
         }
         for (size_t i = 0; i < ROW_PAIRS; ++i) {
-            for (size_t c = 0; c < COLUMN_PAIRS; ++c) {
+            for (size_t c = 0; c < column_pairs; ++c) {
                 totals[c] = vfmaq_f32(totals[c], vcvtq_f32_s32(dots[i][c]), scales[c]);
             }
-            totals += COLUMN_PAIRS;
+            totals += column_pairs;
         }
     }
 }
@@ -1030,29 +1030,34 @@ static RedwoodStatus prefill(const Task *task, int8x16_t *scratch) {
             }
         }
         size_t column = 0;
-        for (; p->outputs - column >= 2 * COLUMN_PAIRS; column += 2 * COLUMN_PAIRS) {
-            float32x4_t totals[PREFILL_ROWS / 2 * COLUMN_PAIRS] = {0};
+        while (p->outputs - column >= 8) {
+            size_t column_pairs = width == LOWBIT_WIDTH && p->outputs - column >= 16 ? 8 : 4;
+            float32x4_t totals[PREFILL_ROWS / 2 * MAX_COLUMN_PAIRS];
+            memset(totals, 0, rows / 2 * column_pairs * sizeof(*totals));
             for (size_t g = 0; g < task->groups; ++g) {
                 if (task->context->is_cancelled(task->context->cancellation_context)) {
                     return REDWOOD_CANCELLED;
                 }
                 const int8x16_t *input = scratch + g * rows * width / 16;
                 if (width == Q6_WIDTH) {
-                    prefill_group(task, input, rows, column, g, Q6_WIDTH, totals);
+                    prefill_group(task, input, rows, column, g, Q6_WIDTH, 4, totals);
+                } else if (column_pairs == 8) {
+                    prefill_group(task, input, rows, column, g, LOWBIT_WIDTH, 8, totals);
                 } else if (width == LOWBIT_WIDTH) {
-                    prefill_group(task, input, rows, column, g, LOWBIT_WIDTH, totals);
+                    prefill_group(task, input, rows, column, g, LOWBIT_WIDTH, 4, totals);
                 } else {
-                    prefill_group(task, input, rows, column, g, GROUP32_WIDTH, totals);
+                    prefill_group(task, input, rows, column, g, GROUP32_WIDTH, 4, totals);
                 }
             }
             for (size_t r = 0; r < rows; r += 2) {
-                for (size_t c = 0; c < COLUMN_PAIRS; c += 2) {
-                    float32x4_t a = totals[r / 2 * COLUMN_PAIRS + c];
-                    float32x4_t b = totals[r / 2 * COLUMN_PAIRS + c + 1];
+                for (size_t c = 0; c < column_pairs; c += 2) {
+                    float32x4_t a = totals[r / 2 * column_pairs + c];
+                    float32x4_t b = totals[r / 2 * column_pairs + c + 1];
                     store_tile(task, row + r, column + 2 * c, zip_low_f32(a, b));
                     store_tile(task, row + r + 1, column + 2 * c, zip_high_f32(a, b));
                 }
             }
+            column += 2 * column_pairs;
         }
         if (column < p->outputs) {
             RedwoodStatus status = project_i8mm_edges(task, row, rows, column, p->outputs);
