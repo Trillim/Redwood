@@ -2,6 +2,10 @@
 #include <arm_neon.h>
 #include <math.h>
 #include <stdatomic.h>
+#if defined(__APPLE__)
+#include <pthread.h>
+#include <sys/sysctl.h>
+#endif
 #ifdef _WIN32
 #include <windows.h>
 #else
@@ -258,6 +262,53 @@ static inline void store(const Task *t, size_t index, float value) {
     RedwoodValue result = {.f = add_bias(t, index % t->p->n, value)};
     redwood_store(t->output, index, t->p->out_dtype, result);
 }
+
+#if defined(__APPLE__) && (!defined(__apple_build_version__) || __clang_major__ > 17)
+/* The stock builder reassembles with baseline CPU flags. */
+__asm__(".arch armv8.6-a+bf16");
+static bool has_bfdot;
+static pthread_once_t bfdot_once = PTHREAD_ONCE_INIT;
+
+static void detect_bfdot(void) {
+    int enabled = 0;
+    size_t size = sizeof(enabled);
+    has_bfdot = sysctlbyname("hw.optional.arm.FEAT_BF16", &enabled, &size, NULL, 0) == 0 && enabled;
+}
+
+__attribute__((target("bf16")))
+static RedwoodStatus decode_bfdot(const Task *t, size_t a_base, size_t b_base,
+                                  size_t output, size_t first, size_t last) {
+    const Parameters *p = t->p;
+    const uint16_t *a = (const uint16_t *)t->a + a_base;
+    for (size_t column = first; column < last; column += 2) {
+        const uint16_t *b = (const uint16_t *)t->b + b_base + column * p->b_col_stride;
+        const uint16_t *next = column + 1 < last ? b + p->b_col_stride : b;
+        float32x4_t sums[2][8] = {0};
+        for (size_t k = 0; k < p->k; k += 64) {
+            if ((k & 8191) == 0 && t->context->is_cancelled(t->context->cancellation_context)) {
+                return REDWOOD_CANCELLED;
+            }
+            for (size_t i = 0; i < 8; ++i) {
+                size_t offset = k + 8 * i;
+                bfloat16x8_t x = vreinterpretq_bf16_u16(vld1q_u16(a + offset));
+                bfloat16x8_t w0 = vreinterpretq_bf16_u16(vld1q_u16(b + offset));
+                bfloat16x8_t w1 = vreinterpretq_bf16_u16(vld1q_u16(next + offset));
+                sums[0][i] = vbfdotq_f32(sums[0][i], x, w0);
+                sums[1][i] = vbfdotq_f32(sums[1][i], x, w1);
+            }
+        }
+        for (size_t c = 0; c < 2 && column + c < last; ++c) {
+            for (size_t n = 4; n != 0; n /= 2) {
+                for (size_t i = 0; i < n; ++i) {
+                    sums[c][i] = vaddq_f32(sums[c][i], sums[c][i + n]);
+                }
+            }
+            store(t, output + column + c, vaddvq_f32(sums[c][0]));
+        }
+    }
+    return REDWOOD_OK;
+}
+#endif
 
 static inline bool ordered_narrow_shape(const Parameters *p) {
     return p->a_col_stride == 1 && p->b_row_stride == 1 &&
@@ -1258,9 +1309,16 @@ static RedwoodStatus project(void *opaque, size_t index, size_t worker) {
     if (p->a_col_stride == 1 && p->b_row_stride == 1) {
         if (precise(p)) {
             if (p->m == 1 && p->k >= 64 && p->a_dtype == REDWOOD_BF16 &&
-                p->b_dtype == REDWOOD_BF16 && p->out_dtype == REDWOOD_BF16 &&
-                t->context->thread_pool->worker_count == 1) {
-                return decode_typed_tile(t, a_base, b_base, output, first, last, REDWOOD_BF16, REDWOOD_BF16);
+                p->b_dtype == REDWOOD_BF16 && p->out_dtype == REDWOOD_BF16) {
+#if defined(__APPLE__) && (!defined(__apple_build_version__) || __clang_major__ > 17)
+                pthread_once(&bfdot_once, detect_bfdot);
+                if (has_bfdot && p->k % 64 == 0) {
+                    return decode_bfdot(t, a_base, b_base, output, first, last);
+                }
+#endif
+                if (t->context->thread_pool->worker_count == 1) {
+                    return decode_typed_tile(t, a_base, b_base, output, first, last, REDWOOD_BF16, REDWOOD_BF16);
+                }
             }
             return ordered_dot_tile(t, a_base, b_base, output, rows, first, last);
         }

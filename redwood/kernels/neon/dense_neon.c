@@ -318,6 +318,9 @@ static size_t tile_rows(const Parameters *p, size_t workers) {
 }
 
 static size_t tile_columns(const Parameters *p, size_t workers) {
+    if (workers > 1 && p->m == 1 && p->b_dtype == REDWOOD_BF16 && p->b_row_stride == 1 && p->n / workers >= 2048) {
+        return 256;
+    }
     if (workers > 1 && p->m == 1 && !precise(p) && direct_weight(p)) {
         if (p->n / 256 >= workers) {
             return 128;
@@ -572,7 +575,7 @@ static RedwoodStatus decode_tile(const Task *t, size_t a_base, size_t b_base,
         return decode_typed_tile(t, a_base, b_base, output, first, last, REDWOOD_BF16, REDWOOD_FP32);
     }
     if (p->a_dtype == REDWOOD_FP32 && p->b_dtype == REDWOOD_BF16) {
-        if (p->k > 4096 && p->k % 32 == 0 && t->context->thread_pool->worker_count == 1) {
+        if (p->k > 4096 && p->k % 32 == 0) {
             return decode_wide(t, a_base, b_base, output, first, last);
         }
         return decode_typed_tile(t, a_base, b_base, output, first, last, REDWOOD_FP32, REDWOOD_BF16);
@@ -1304,15 +1307,16 @@ static RedwoodStatus project(void *opaque, size_t index, size_t worker) {
     if (p->a_col_stride == 1 && p->b_row_stride == 1) {
         if (precise(p)) {
             if (p->m == 1 && p->k >= 64 && p->a_dtype == REDWOOD_BF16 &&
-                p->b_dtype == REDWOOD_BF16 && p->out_dtype == REDWOOD_BF16 &&
-                t->context->thread_pool->worker_count == 1) {
+                p->b_dtype == REDWOOD_BF16 && p->out_dtype == REDWOOD_BF16) {
 #if defined(__APPLE__) && (!defined(__apple_build_version__) || __clang_major__ > 17)
                 pthread_once(&bfdot_once, detect_bfdot);
                 if (has_bfdot && p->k % 64 == 0) {
                     return decode_bfdot(t, a_base, b_base, output, first, last);
                 }
 #endif
-                return decode_typed_tile(t, a_base, b_base, output, first, last, REDWOOD_BF16, REDWOOD_BF16);
+                if (t->context->thread_pool->worker_count == 1) {
+                    return decode_typed_tile(t, a_base, b_base, output, first, last, REDWOOD_BF16, REDWOOD_BF16);
+                }
             }
             return ordered_dot_tile(t, a_base, b_base, output, rows, first, last);
         }
@@ -1778,7 +1782,7 @@ typedef struct {
     const Task *task;
     const float *activation;
     float *weight, *accumulator;
-    size_t row, rows;
+    size_t row, rows, lanes;
     atomic_bool ordinary;
 } WideBf16Task;
 
@@ -1988,6 +1992,40 @@ static RedwoodStatus try_shared_blas(const WideBf16Task *job, bool *completed) {
     return status;
 }
 
+static RedwoodStatus direct_bf16(void *opaque, size_t lane, size_t worker) {
+    (void)worker;
+    WideBf16Task *job = opaque;
+    const Task *task = job->task;
+    const Parameters *p = task->p;
+    size_t begin = lane * p->n / job->lanes;
+    size_t end = (lane + 1) * p->n / job->lanes;
+    float *scratch = job->weight + begin * p->k;
+    BNNSFilterParameters options = {.n_threads = 1};
+    size_t columns = UINT64_C(16000000000) / (job->rows * p->k);
+    BNNSNDArrayDescriptor a = {.layout = BNNSDataLayoutRowMajorMatrix,
+        .size = {p->k, job->rows}, .data = (uint16_t *)task->a + job->row * p->k,
+        .data_type = BNNSDataTypeBFloat16};
+    for (size_t first = begin; first < end; first += columns) {
+        if (task->context->is_cancelled(task->context->cancellation_context)) {
+            return REDWOOD_CANCELLED;
+        }
+        size_t count = end - first < columns ? end - first : columns;
+        BNNSNDArrayDescriptor b = {.layout = BNNSDataLayoutRowMajorMatrix,
+            .size = {p->k, count}, .data = (uint16_t *)task->b + first * p->k,
+            .data_type = BNNSDataTypeBFloat16};
+        BNNSNDArrayDescriptor c = {.layout = BNNSDataLayoutRowMajorMatrix,
+            .size = {count, job->rows}, .stride = {1, p->n},
+            .data = job->accumulator + first, .data_type = BNNSDataTypeFloat32};
+        ssize_t needed = matmul_workspace(false, true, 1.0f, &a, &b, &c, &options);
+        if (needed < 0 || (size_t)needed > (end - begin) * p->k * sizeof(float) ||
+            matmul(false, true, 1.0f, &a, &b, &c, scratch, &options) != 0) {
+            atomic_store_explicit(&job->ordinary, false, memory_order_relaxed);
+            return REDWOOD_OK;
+        }
+    }
+    return REDWOOD_OK;
+}
+
 static RedwoodStatus try_wide_bf16(const Task *task, float *scratch, bool *handled) {
     *handled = false;
     const Parameters *p = task->p;
@@ -1996,38 +2034,23 @@ static RedwoodStatus try_wide_bf16(const Task *task, float *scratch, bool *handl
     if (!rows || !initialize_blas() || !default_fpcr()) {
         return REDWOOD_OK;
     }
-    if (pool->worker_count == 1 && compact_bf16(p) && matmul && matmul_workspace) {
+    if (compact_bf16(p) && matmul && matmul_workspace) {
         /* The unused FP32 weight buffer provides workspace for a direct BF16 product. */
-        WideBf16Task job = {task, NULL, NULL, scratch + p->n * p->k, 0, 0, ATOMIC_VAR_INIT(true)};
-        BNNSFilterParameters options = {.n_threads = 1};
-        size_t columns = UINT64_C(16000000000) / (rows * p->k);
+        size_t lanes = p->n / 256;
+        if (lanes > pool->worker_count) {
+            lanes = pool->worker_count;
+        }
+        WideBf16Task job = {task, NULL, scratch, scratch + p->n * p->k, 0, 0, lanes, ATOMIC_VAR_INIT(true)};
         for (job.row = 0; job.row < p->m; job.row += rows) {
             job.rows = p->m - job.row < rows ? p->m - job.row : rows;
-            BNNSNDArrayDescriptor a = {.layout = BNNSDataLayoutRowMajorMatrix,
-                .size = {p->k, job.rows}, .data = (uint16_t *)task->a + job.row * p->k,
-                .data_type = BNNSDataTypeBFloat16};
-            for (size_t first = 0; first < p->n; first += columns) {
-                if (task->context->is_cancelled(task->context->cancellation_context)) {
-                    return REDWOOD_CANCELLED;
-                }
-                size_t count = p->n - first < columns ? p->n - first : columns;
-                BNNSNDArrayDescriptor b = {.layout = BNNSDataLayoutRowMajorMatrix,
-                    .size = {p->k, count}, .data = (uint16_t *)task->b + first * p->k,
-                    .data_type = BNNSDataTypeBFloat16};
-                BNNSNDArrayDescriptor c = {.layout = BNNSDataLayoutRowMajorMatrix,
-                    .size = {count, job.rows}, .stride = {1, p->n},
-                    .data = job.accumulator + first, .data_type = BNNSDataTypeFloat32};
-                ssize_t needed = matmul_workspace(false, true, 1.0f, &a, &b, &c, &options);
-                if (needed < 0 || (size_t)needed > p->n * p->k * sizeof(float) ||
-                    matmul(false, true, 1.0f, &a, &b, &c, scratch, &options) != 0) {
-                    return REDWOOD_OK;
-                }
+            RedwoodStatus status = lanes == 1 ? direct_bf16(&job, 0, 0) :
+                pool->run(pool->context, lanes, direct_bf16, &job);
+            if (status != REDWOOD_OK || !atomic_load_explicit(&job.ordinary, memory_order_relaxed)) {
+                return status;
             }
-            for (size_t r = 0; r < job.rows; ++r) {
-                RedwoodStatus status = cast_wide_bf16(&job, r, 0);
-                if (status != REDWOOD_OK) {
-                    return status;
-                }
+            status = pool->run(pool->context, job.rows, cast_wide_bf16, &job);
+            if (status != REDWOOD_OK) {
+                return status;
             }
         }
         *handled = true;
@@ -2038,7 +2061,7 @@ static RedwoodStatus try_wide_bf16(const Task *task, float *scratch, bool *handl
     }
     float *activation = p->a_dtype == REDWOOD_FP32 ? NULL : scratch + p->n * p->k;
     float *accumulator = scratch + p->n * p->k + (activation != NULL ? rows * p->k : 0);
-    WideBf16Task job = {task, activation, scratch, accumulator, 0, 0, ATOMIC_VAR_INIT(true)};
+    WideBf16Task job = {task, activation, scratch, accumulator, 0, 0, 0, ATOMIC_VAR_INIT(true)};
     size_t weight_tiles = p->n / WIDE_BF16_PACK_ROWS + (p->n % WIDE_BF16_PACK_ROWS != 0);
     RedwoodStatus status = pool->run(pool->context, weight_tiles, pack_wide_bf16, &job);
     if (status != REDWOOD_OK || !atomic_load_explicit(&job.ordinary, memory_order_relaxed)) {
