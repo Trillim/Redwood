@@ -269,7 +269,9 @@ static inline void tiled(
 ) {
     constexpr uint columns = width / splits, stride = width + 4, threads = 4 * rows * splits;
     uint head = group.y, kv = head / (p.heads / p.kv_heads);
-    uint start = group.x * rows, query = (simd / splits) * 8, offset = (simd % splits) * columns;
+    // Schedule the longest causal tiles first.
+    uint start = ((p.queries - 1) / rows - group.x) * rows;
+    uint query = (simd / splits) * 8, offset = (simd % splits) * columns;
     // Each lane owns two adjacent columns of an 8x8 matrix fragment.
     uint row = ((lane & 16) >> 2) + ((lane >> 1) & 3);
     uint col = ((lane & 8) >> 1) + ((lane & 1) << 1);
@@ -299,17 +301,13 @@ static inline void tiled(
     for (uint token = first; token < last; token += 8) {
         #pragma unroll
         for (uint chunk = tid; chunk < 8 * width / 4; chunk += threads) {
-            uint index = token + chunk / (width / 4), channel = chunk * 4 % width;
-            Quad key = 0, value = 0;
-            if (index < last) {
-                size_t a = size_t(index) * p.k_token + size_t(kv) * p.k_head + channel;
-                size_t b = size_t(index) * p.v_token + size_t(kv) * p.v_head + channel;
-                key = read_tile<Quad>(k, a, p.k_dtype);
-                value = read_tile<Quad>(v, b, p.v_dtype);
-            }
-            uint slot = chunk + index - token;
-            keys[slot] = key;
-            values[slot] = value;
+            // The score mask excludes padded lanes from the softmax.
+            uint row_in_tile = chunk / (width / 4), channel = chunk * 4 % width;
+            uint index = min(token + row_in_tile, last - 1);
+            size_t a = size_t(index) * p.k_token + size_t(kv) * p.k_head + channel;
+            size_t b = size_t(index) * p.v_token + size_t(kv) * p.v_head + channel;
+            keys[chunk + row_in_tile] = read_tile<Quad>(k, a, p.k_dtype);
+            values[chunk + row_in_tile] = read_tile<Quad>(v, b, p.v_dtype);
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
         simdgroup_float8x8 scores(0);
