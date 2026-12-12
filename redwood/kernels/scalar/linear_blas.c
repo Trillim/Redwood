@@ -570,10 +570,23 @@ static RedwoodStatus grouped_project_impl(void *opaque, size_t index, size_t wor
     return t->context->is_cancelled(t->context->cancellation_context) ? REDWOOD_CANCELLED : REDWOOD_OK;
 }
 
+static size_t wide_height(const Parameters *p, const RedwoodKernelContext *context) {
+#if defined(__APPLE__) && defined(__aarch64__)
+    if (context->thread_pool->worker_count == 1 && get_threading && set_threading) {
+        /* Each reserved lane fits BLOCK_M rows. Cap the work between cancellation checks. */
+        size_t rows = (UINT64_C(1) << 32) / (p->n * p->k);
+        return rows < LANES * BLOCK_M ? rows : LANES * BLOCK_M;
+    }
+#else
+    (void)context;
+#endif
+    return BLOCK_M * BLOCK_K / p->k;
+}
+
 static RedwoodStatus project_wide(const BlasTask *job, size_t lane) {
     const Task *task = &job->task;
     const Parameters *p = task->p;
-    size_t height = BLOCK_M * BLOCK_K / p->k;
+    size_t height = wide_height(p, task->context);
     float *input = job->scratch + lane * WORKSPACE;
     for (size_t tile = lane; tile < job->count; tile += job->lanes) {
         size_t row = tile * height;
@@ -603,7 +616,10 @@ static RedwoodStatus project(void *opaque, size_t index, size_t worker) {
 #ifdef __APPLE__
     if (get_threading != NULL && set_threading != NULL) {
         unsigned previous = get_threading();
-        if (previous != 1 && set_threading(1) == 0) {
+        if (previous != 1) {
+            if (set_threading(1) != 0) {
+                return REDWOOD_ERROR;
+            }
             RedwoodStatus status = project_impl(opaque, index, worker);
             (void)set_threading(previous);
             return status;
@@ -642,11 +658,12 @@ REDWOOD_KERNEL RedwoodStatus redwood_scalar_blas_linear(void *const *outputs, co
         return REDWOOD_ERROR;
     }
     if (wide_projection(p)) {
-        size_t height = BLOCK_M * BLOCK_K / p->k;
+        size_t height = wide_height(p, context);
         size_t count = p->m / height + (p->m % height != 0);
-        size_t lanes = count < LANES ? count : LANES;
+        size_t lanes = context->thread_pool->worker_count == 1 ? 1 : (count < LANES ? count : LANES);
         BlasTask task = {{outputs[0], inputs[0], inputs[1], p, context}, scratch, count, lanes, 1};
-        return context->thread_pool->run(context->thread_pool->context, lanes, project, &task);
+        return lanes == 1 ? project(&task, 0, 0) :
+            context->thread_pool->run(context->thread_pool->context, lanes, project, &task);
     }
     size_t rows = p->m / block_m(p) + (p->m % block_m(p) != 0);
     size_t columns = p->n / block_n(p) + (p->n % block_n(p) != 0);
