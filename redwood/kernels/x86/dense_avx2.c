@@ -76,36 +76,41 @@ WIDE static inline __m256 load_bf16(const uint16_t *data) {
     return _mm256_castsi256_ps(_mm256_slli_epi32(_mm256_cvtepu16_epi32(bits), 16));
 }
 
-WIDE static RedwoodStatus decode_fp32_bf16(void *opaque, size_t tile, size_t worker) {
-    (void)worker;
-    const Task *task = opaque;
+WIDE static inline __attribute__((always_inline)) RedwoodStatus decode_blocks(
+    const Task *task, size_t first, size_t end, bool fp32_input
+) {
     const RedwoodMatmulParameters *p = task->p;
-    size_t first = tile * 64;
-    size_t end = p->n - first < 64 ? p->n : first + 64;
-    const float *x = task->input;
     const uint16_t *weights = task->weight;
     const size_t width = p->k;
-    for (size_t col = first; col < end; col += 8) {
-        if (task->context->is_cancelled(task->context->cancellation_context)) return REDWOOD_CANCELLED;
-        __m256 sums[8] = {0};
+    // Sapphire Rapids benefits from a shorter prefetch distance than Zen 4.
+    size_t distance = width >= 2048 && __builtin_cpu_is("intel") ? 512 : width;
+    for (size_t col = first; col < end; col += 4) {
+        __m256 sums[4] = {0};
         const uint16_t *w = weights + col * width;
-        for (size_t k = 0; k < width; k += 32) {
-            // Stream the next eight columns into cache while consuming this group.
-            if (p->n - col >= 16) {
-                const uint16_t *ahead = w + 8 * width;
-                for (size_t i = 0; i < 8; ++i) {
-                    _mm_prefetch((const char *)(ahead + i * width + k), _MM_HINT_T2);
+        for (size_t start = 0; start < width;) {
+            if (task->context->is_cancelled(task->context->cancellation_context)) return REDWOOD_CANCELLED;
+            size_t stop = width - start < 4096 ? width : start + 4096;
+            for (size_t k = start; k < stop; k += 32) {
+                // Continue each stream at the corresponding column in the next group.
+                size_t ahead = k + distance;
+                if (ahead < width || p->n - col >= 8) {
+                    if (ahead >= width) ahead += 3 * width;
+                    for (size_t i = 0; i < 4; ++i) {
+                        _mm_prefetch((const char *)(w + i * width + ahead), _MM_HINT_T2);
+                    }
+                }
+                for (size_t j = 0; j < 32; j += 8) {
+                    __m256 x = fp32_input ? _mm256_loadu_ps((const float *)task->input + k + j) :
+                        load_bf16((const uint16_t *)task->input + k + j);
+                    for (size_t i = 0; i < 4; ++i) {
+                        sums[i] = _mm256_fmadd_ps(x, load_bf16(w + i * width + k + j), sums[i]);
+                    }
                 }
             }
-            for (size_t j = 0; j < 32; j += 8) {
-                __m256 a = _mm256_loadu_ps(x + k + j);
-                for (size_t i = 0; i < 8; ++i) {
-                    sums[i] = _mm256_fmadd_ps(a, load_bf16(w + i * width + k + j), sums[i]);
-                }
-            }
+            start = stop;
         }
-        for (size_t i = 0; i < 8; ++i) {
-            redwood_store(task->output, col + i, REDWOOD_FP32, (RedwoodValue){.f = sum8(sums[i])});
+        for (size_t i = 0; i < 4; ++i) {
+            store(task, 0, col + i, sum8(sums[i]));
         }
     }
     return REDWOOD_OK;
@@ -118,6 +123,9 @@ WIDE static RedwoodStatus decode_bf16(void *opaque, size_t tile, size_t worker) 
     size_t first = tile * 64;
     size_t end = p->n - first < 64 ? p->n : first + 64;
     bool fp32_input = p->a_dtype == REDWOOD_FP32;
+    if (p->k % 32 == 0 && p->n % 4 == 0) {
+        return fp32_input ? decode_blocks(task, first, end, true) : decode_blocks(task, first, end, false);
+    }
     const uint16_t *weights = task->weight;
     for (size_t column = first; column < end;) {
         size_t count = end - column >= 8 ? 8 : 1;
@@ -301,9 +309,6 @@ REDWOOD_KERNEL RedwoodStatus redwood_x86_dense_avx2(void *const *outputs, const 
         (p->a_dtype == REDWOOD_BF16 || (p->a_dtype == REDWOOD_FP32 && p->out_dtype == REDWOOD_FP32));
     if (features && p->m == 1 && p->n >= 8 && p->k >= 64 && bf16_weight_vector) {
         size_t tiles = p->n / 64 + (p->n % 64 != 0);
-        if (p->a_dtype == REDWOOD_FP32 && p->k <= 4096 && p->k % 32 == 0 && p->n % 8 == 0) {
-            return context->thread_pool->run(context->thread_pool->context, tiles, decode_fp32_bf16, &task);
-        }
         return context->thread_pool->run(context->thread_pool->context, tiles, decode_bf16, &task);
     }
     if (features && (ecx & (1u << 29))) {

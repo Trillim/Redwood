@@ -93,9 +93,17 @@ SIMD static RedwoodStatus decode(void *opaque, size_t tile, size_t worker) {
         size_t c1 = count > 1 ? column + 1 : column, c2 = count > 2 ? column + 2 : column,
                c3 = count > 3 ? column + 3 : column;
         __m256 a = _mm256_setzero_ps(), b = a, c = a, d = a;
+        // Stream the next weight cache lines in address order across the four columns.
+        const int8_t *ahead = NULL;
+        if (end - column >= 4 && (end - column - 4) * p->width >= 8192)
+            ahead = task->weight + column * p->width + 8192;
         for (size_t k = 0; k < p->width; k += 32) {
             if (p->width > 32768 && (k & 1023) == 0 && task->context->is_cancelled(task->context->cancellation_context))
                 return REDWOOD_CANCELLED;
+            if (ahead) {
+                _mm_prefetch((const char *)(ahead + 4 * k), _MM_HINT_T0);
+                _mm_prefetch((const char *)(ahead + 4 * k + 64), _MM_HINT_T0);
+            }
             __m256i x = _mm256_loadu_si256((const __m256i *)(task->input + k)), magnitude = _mm256_abs_epi8(x);
             a = _mm256_fmadd_ps(
                 product(magnitude, x, _mm256_loadu_si256((const __m256i *)(task->weight + column * p->width + k))),

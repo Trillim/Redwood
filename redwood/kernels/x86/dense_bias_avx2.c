@@ -240,6 +240,41 @@ static RedwoodStatus bf16_decode(void *opaque, size_t tile, size_t worker) {
     return task->context->is_cancelled(task->context->cancellation_context) ? REDWOOD_CANCELLED : REDWOOD_OK;
 }
 
+__attribute__((target("avx2,fma")))
+static inline __attribute__((always_inline)) RedwoodStatus decode_block(const Task *task, size_t tile, uint32_t weight_type) {
+    const Parameters *p = task->p;
+    size_t first = tile * 32;
+    size_t end = p->n - first < 32 ? p->n : first + 32;
+    for (size_t column = first; column < end; column += 8) {
+        __m256 sums[8] = {0};
+        for (size_t begin = 0; begin < p->k; begin += 1024) {
+            if (task->context->is_cancelled(task->context->cancellation_context)) {
+                return REDWOOD_CANCELLED;
+            }
+            size_t stop = p->k - begin < 1024 ? p->k : begin + 1024;
+            for (size_t k = begin; k < stop; k += 8) {
+                __m256 x = load8(task->input, k, p->a_dtype, false);
+                for (size_t lane = 0; lane < 8; ++lane) {
+                    __m256 w = load8(task->weight, (column + lane) * p->k + k, weight_type, false);
+                    sums[lane] = _mm256_fmadd_ps(x, w, sums[lane]);
+                }
+            }
+        }
+        for (size_t lane = 0; lane < 8; ++lane) {
+            store(task, column + lane, column + lane, sum8(sums[lane]), 0);
+        }
+    }
+    return REDWOOD_OK;
+}
+
+__attribute__((target("avx2,fma")))
+static RedwoodStatus decode_tile(void *opaque, size_t tile, size_t worker) {
+    (void)worker;
+    const Task *task = opaque;
+    return task->p->b_dtype == REDWOOD_BF16 ? decode_block(task, tile, REDWOOD_BF16)
+                                           : decode_block(task, tile, REDWOOD_FP32);
+}
+
 DENSE_FAST static inline __attribute__((always_inline)) RedwoodStatus project_rows(
     const Task *task, size_t row, size_t rows, size_t first, size_t end,
     size_t batch, size_t a_base, size_t b_base, uint32_t input_type, uint32_t weight_type) {
@@ -299,9 +334,9 @@ DENSE_FAST static RedwoodStatus fast_dense_project(void *opaque, size_t tile, si
     size_t row_tiles = p->m / 4 + (p->m % 4 != 0);
     size_t column_tiles = p->n / 32 + (p->n % 32 != 0);
     size_t batch = tile / column_tiles / row_tiles;
-    size_t row = tile / column_tiles % row_tiles * 4;
+    size_t row = tile % row_tiles * 4;
     size_t rows = p->m - row < 4 ? p->m - row : 4;
-    size_t first = tile % column_tiles * 32, end = p->n - first < 32 ? p->n : first + 32;
+    size_t first = tile / row_tiles % column_tiles * 32, end = p->n - first < 32 ? p->n : first + 32;
     size_t a_base = redwood_offset(batch, p->rank, p->batch_shape, p->a_batch_strides) + row * p->a_row_stride;
     size_t b_base = redwood_offset(batch, p->rank, p->batch_shape, p->b_batch_strides);
     if (p->a_dtype == REDWOOD_BF16 && p->b_dtype == REDWOOD_FP32) {
@@ -659,6 +694,12 @@ REDWOOD_KERNEL RedwoodStatus redwood_x86_dense_bias(void *const *outputs, const 
     size_t count = p->batches * (p->m / rows + (p->m % rows != 0)) * (p->n / 32 + (p->n % 32 != 0));
     unsigned features = optional_features();
     Task task = {outputs[0], inputs[0], inputs[1], inputs[2], p, context, (features & (1u << 29)) != 0, (features & (1u << 12)) != 0, scratch};
+    if (task.fma && p->batches == 1 && !p->rank && p->m == 1 && p->n % 8 == 0 && p->k % 8 == 0 &&
+        p->k >= 64 && p->a_col_stride == 1 && p->b_row_stride == 1 && p->b_col_stride == p->k &&
+        ((p->b_dtype == REDWOOD_BF16 && p->a_dtype == REDWOOD_BF16) ||
+         (task.f16c && p->b_dtype == REDWOOD_FP32 && (p->a_dtype == REDWOOD_BF16 || p->a_dtype == REDWOOD_FP32)))) {
+        return context->thread_pool->run(context->thread_pool->context, count, decode_tile, &task);
+    }
     if (task.fma && p->m == 1 && p->n >= 8 && p->k >= 64 &&
         p->a_dtype == REDWOOD_BF16 && p->b_dtype == REDWOOD_BF16 &&
         p->a_col_stride == 1 && p->b_row_stride == 1 && p->b_col_stride == p->k) {

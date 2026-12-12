@@ -43,6 +43,7 @@ SIMD static RedwoodStatus project(void *opaque, size_t task_index, size_t worker
     size_t first = (task_index % chunks) * task->tiles_per_task;
     size_t last = tiles - first < task->tiles_per_task ? tiles : first + task->tiles_per_task;
     const int8_t *input = task->input + row * p->width;
+    bool prefetch = __builtin_cpu_is("intel");
     float multiplier = 1.0f / task->scales[row];
     for (size_t tile = first; tile < last; ++tile) {
         if (task->context->is_cancelled(task->context->cancellation_context)) return REDWOOD_CANCELLED;
@@ -54,8 +55,13 @@ SIMD static RedwoodStatus project(void *opaque, size_t task_index, size_t worker
             __m256i x = _mm256_loadu_si256((const __m256i *)(input + k));
             __m256i magnitude = _mm256_abs_epi8(x);
             const int8_t *block = weight + k * 32;
+            const int8_t *ahead = (last - tile) * p->width - k > 256 ? block + 8192 : block;
             #pragma GCC unroll 32
             for (size_t i = 0; i < 32; ++i) {
+                if (prefetch && i % 4 == 0) {
+                    _mm_prefetch((const char *)(ahead + i * 32), _MM_HINT_T0);
+                    _mm_prefetch((const char *)(ahead + i * 32 + 64), _MM_HINT_T0);
+                }
                 __m256i w = _mm256_loadu_si256((const __m256i *)(block + i * 32));
                 __m256i signed_weight = _mm256_sign_epi8(w, x);
                 sums[i] = _mm256_add_epi32(sums[i], _mm256_madd_epi16(_mm256_maddubs_epi16(magnitude, signed_weight), _mm256_set1_epi16(1)));
