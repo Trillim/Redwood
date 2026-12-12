@@ -781,7 +781,7 @@ static bool transpose_gather(const RedwoodIndexParameters *p) {
         p->slice_rank == 1 && p->index_shape[0] == p->items && p->index_strides[0] == 1 &&
         p->indexed_strides[0] == 1 && p->slice_strides[0] > 1 &&
         p->slice_size == p->slice_shape[0] && p->items >= TRANSPOSE_ITEMS &&
-        p->slice_size >= TRANSPOSE_ROWS;
+        p->slice_size > 1;
 }
 
 static RedwoodStatus gather_transpose_task(void *opaque, size_t index, size_t worker) {

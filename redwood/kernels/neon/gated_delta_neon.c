@@ -9,7 +9,7 @@
 #pragma GCC optimize("fp-contract=off")
 #endif
 
-enum { TILE = 32, DECODE_TILE = 64, LANES = 4, PACKED_KEYS = 128 };
+enum { TILE = 32, LANES = 4, PACKED_KEYS = 128 };
 
 typedef struct {
     size_t rows, heads, keys, values;
@@ -66,13 +66,13 @@ static float decay_value(const Task *task, size_t element) {
 }
 
 static inline __attribute__((always_inline)) RedwoodStatus recurrence(
-    const Task *task, size_t index, size_t columns, float *packed, bool single_row
+    const Task *task, size_t index, float *packed, bool single_row
 ) {
     const Parameters *p = task->parameters;
     const RedwoodKernelContext *context = task->context;
-    size_t tiles = p->values / columns;
+    size_t tiles = p->values / TILE;
     size_t head = index / tiles;
-    size_t column = index % tiles * columns;
+    size_t column = index % tiles * TILE;
     size_t state_offset = head * p->keys * p->values + column;
     float *state = task->state + state_offset;
     const float *source = task->initial + state_offset;
@@ -87,13 +87,14 @@ static inline __attribute__((always_inline)) RedwoodStatus recurrence(
             if (i && (i & 127) == 0 && context->is_cancelled(context->cancellation_context)) {
                 return REDWOOD_CANCELLED;
             }
-            memcpy(state + i * p->values, source + i * p->values, columns * sizeof(float));
+            memcpy(state + i * p->values, source + i * p->values, TILE * sizeof(float));
         }
         return REDWOOD_OK;
     }
 
+    bool check_keys = !packed && !single_row;
     float *working = packed ? packed : state;
-    size_t working_stride = packed ? columns : p->values;
+    size_t working_stride = packed ? TILE : p->values;
     size_t source_stride = p->values;
     for (size_t row = 0; row < p->rows; ++row) {
         if (context->is_cancelled(context->cancellation_context)) {
@@ -107,18 +108,18 @@ static inline __attribute__((always_inline)) RedwoodStatus recurrence(
         const float *key = task->k + element * p->keys;
         const float *value = task->v + element * p->values + column;
         float32x4_t decay = vdupq_n_f32(decay_value(task, element));
-        float32x4_t predicted[columns / LANES], update[columns / LANES];
-        for (size_t lane = 0; lane < columns / LANES; ++lane) {
+        float32x4_t predicted[TILE / LANES], update[TILE / LANES];
+        for (size_t lane = 0; lane < TILE / LANES; ++lane) {
             predicted[lane] = vdupq_n_f32(0.0f);
         }
         for (size_t i = 0; i < p->keys; ++i) {
-            if (i && (i & 127) == 0 && context->is_cancelled(context->cancellation_context)) {
+            if (check_keys && i && (i & 127) == 0 && context->is_cancelled(context->cancellation_context)) {
                 return REDWOOD_CANCELLED;
             }
             const float *input = source + i * source_stride;
             float *destination = working + i * working_stride;
             float32x4_t k = vdupq_n_f32(key[i]);
-            for (size_t lane = 0; lane < columns / LANES; ++lane) {
+            for (size_t lane = 0; lane < TILE / LANES; ++lane) {
                 size_t offset = lane * LANES;
                 float32x4_t memory = vmulq_f32(vld1q_f32(input + offset), decay);
                 if (!single_row) {
@@ -127,21 +128,21 @@ static inline __attribute__((always_inline)) RedwoodStatus recurrence(
                 predicted[lane] = vaddq_f32(predicted[lane], vmulq_f32(memory, k));
             }
         }
-        float32x4_t result[columns / LANES];
-        for (size_t lane = 0; lane < columns / LANES; ++lane) {
+        float32x4_t result[TILE / LANES];
+        for (size_t lane = 0; lane < TILE / LANES; ++lane) {
             float32x4_t residual = vsubq_f32(vld1q_f32(value + lane * LANES),
                                             predicted[lane]);
             update[lane] = vmulq_n_f32(residual, task->beta[element]);
             result[lane] = vdupq_n_f32(0.0f);
         }
         for (size_t i = 0; i < p->keys; ++i) {
-            if (i && (i & 127) == 0 && context->is_cancelled(context->cancellation_context)) {
+            if (check_keys && i && (i & 127) == 0 && context->is_cancelled(context->cancellation_context)) {
                 return REDWOOD_CANCELLED;
             }
             const float *input = single_row ? source + i * source_stride : working + i * working_stride;
             float *destination = target + i * target_stride;
             float32x4_t k = vdupq_n_f32(key[i]), q = vdupq_n_f32(query[i]);
-            for (size_t lane = 0; lane < columns / LANES; ++lane) {
+            for (size_t lane = 0; lane < TILE / LANES; ++lane) {
                 size_t offset = lane * LANES;
                 float32x4_t memory = vld1q_f32(input + offset);
                 if (single_row) {
@@ -153,7 +154,7 @@ static inline __attribute__((always_inline)) RedwoodStatus recurrence(
             }
         }
         float *output = task->output + element * p->values + column;
-        for (size_t lane = 0; lane < columns / LANES; ++lane) {
+        for (size_t lane = 0; lane < TILE / LANES; ++lane) {
             vst1q_f32(output + lane * LANES, result[lane]);
         }
         source = working;
@@ -164,20 +165,20 @@ static inline __attribute__((always_inline)) RedwoodStatus recurrence(
 
 static RedwoodStatus recurrence_strided(void *opaque, size_t index, size_t worker) {
     (void)worker;
-    return recurrence(opaque, index, TILE, NULL, false);
+    return recurrence(opaque, index, NULL, false);
 }
 
 static RedwoodStatus recurrence_packed(void *opaque, size_t index, size_t worker) {
     (void)worker;
     /* Keep both per-token passes in a dense, cache-resident tile. */
     _Alignas(128) float packed[PACKED_KEYS * TILE];
-    return recurrence(opaque, index, TILE, packed, false);
+    return recurrence(opaque, index, packed, false);
 }
 
 static RedwoodStatus recurrence_decode(void *opaque, size_t index, size_t worker) {
     (void)worker;
     /* Recompute the decay on the second pass to avoid an intermediate state write. */
-    return recurrence(opaque, index, DECODE_TILE, NULL, true);
+    return recurrence(opaque, index, NULL, true);
 }
 
 REDWOOD_KERNEL RedwoodStatus redwood_neon_gated_delta(
@@ -190,16 +191,13 @@ REDWOOD_KERNEL RedwoodStatus redwood_neon_gated_delta(
         inputs[0], inputs[1], inputs[2], inputs[3], inputs[4], inputs[5],
         outputs[1], outputs[2], p, context
     };
-    size_t columns = TILE;
     RedwoodTask compute = recurrence_strided;
-    if (p->rows == 1 && p->values % DECODE_TILE == 0 &&
-        p->heads * (p->values / DECODE_TILE) >= context->thread_pool->worker_count) {
-        columns = DECODE_TILE;
+    if (p->rows == 1 && p->keys <= PACKED_KEYS) {
         compute = recurrence_decode;
     } else if (p->rows > 1 && p->keys <= PACKED_KEYS && p->values > TILE) {
         compute = recurrence_packed;
     }
-    size_t tiles = p->heads * (p->values / columns);
+    size_t tiles = p->heads * (p->values / TILE);
     RedwoodStatus status = context->thread_pool->run(
         context->thread_pool->context, tiles, compute, &task);
     if (status == REDWOOD_OK) {

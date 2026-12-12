@@ -1,5 +1,8 @@
 #include "common.h"
 #include <limits.h>
+#ifdef __APPLE__
+#include <dlfcn.h>
+#endif
 
 #define TRANSPOSED 0
 #define BIASED 0
@@ -46,6 +49,18 @@ static bool volume(size_t dimensions, const size_t *shape, size_t *result) {
     }
     return true;
 }
+
+#ifdef __APPLE__
+enum { CHANNEL_BLOCK = 32, OUTPUT_BLOCK = 64, POSITION_BLOCK = 128 };
+
+static bool time_major(const Parameters *p) {
+    return p->dimensions == 1 && p->groups == 1 && p->padding[0] == 0 && p->dilation[0] == 1 &&
+        p->channel_stride == 1 && p->input_strides[0] == p->channels &&
+        p->input_dtype == REDWOOD_FP32 && p->output_dtype == REDWOOD_FP32 &&
+        redwood_float(p->weight_dtype) && p->channels >= CHANNEL_BLOCK && p->outputs >= 16 &&
+        p->kernel[0] <= 32;
+}
+#endif
 
 static RedwoodStatus requirements(const void *parameters, size_t *inputs, size_t *outputs, size_t *scratch) {
     const Parameters *p = parameters;
@@ -138,6 +153,11 @@ static RedwoodStatus requirements(const void *parameters, size_t *inputs, size_t
 #if BIASED
     if (!product(p->outputs, redwood_itemsize(p->bias_dtype), &inputs[2])) {
         return REDWOOD_ERROR;
+    }
+#endif
+#ifdef __APPLE__
+    if (time_major(p)) {
+        *scratch = (POSITION_BLOCK + OUTPUT_BLOCK) * CHANNEL_BLOCK * p->kernel[0] * sizeof(float);
     }
 #endif
     return REDWOOD_OK;
@@ -264,6 +284,112 @@ static float32x4_t round4(float32x4_t values, uint32_t dtype) {
     return vld1q_f32(lanes);
 }
 
+#endif
+
+#ifdef __APPLE__
+typedef struct {
+    const Task *task;
+    float *scratch;
+    size_t first, n, base, k, lanes;
+    void (*sgemm)(int, int, int, int, int, int, float, const float *, int, const float *, int, float, float *, int);
+    unsigned (*get_threading)(void);
+    int (*set_threading)(unsigned);
+} TimeBlock;
+
+static RedwoodStatus convolve_time_block(void *opaque, size_t lane, size_t worker) {
+    (void)worker;
+    const TimeBlock *block = opaque;
+    const Task *task = block->task;
+    const Parameters *p = task->p;
+    const size_t first = block->first, n = block->n, k = block->k, base = block->base;
+    const size_t taps = p->kernel[0], length = task->output_volume;
+    const size_t rows = OUTPUT_BLOCK / block->lanes;
+    float *scratch = block->scratch;
+    float *weights = scratch + POSITION_BLOCK * CHANNEL_BLOCK * taps + lane * rows * k;
+    unsigned previous = block->get_threading();
+    if (previous != 1 && block->set_threading(1) != 0) {
+        return REDWOOD_ERROR;
+    }
+    RedwoodStatus status = REDWOOD_OK;
+    for (size_t output = lane * rows; output < p->outputs; output += rows * block->lanes) {
+        if (task->context->is_cancelled(task->context->cancellation_context)) {
+            status = REDWOOD_CANCELLED;
+            goto done;
+        }
+        size_t m = p->outputs - output < rows ? p->outputs - output : rows;
+        for (size_t i = 0; i < m; ++i) {
+            size_t index = ((output + i) * p->channels + base) * taps;
+            size_t j = 0;
+            for (; j + 4 <= k; j += 4) {
+                vst1q_f32(weights + i * k + j, load4(task->weight, index + j, p->weight_dtype, 1));
+            }
+            for (; j < k; ++j) {
+                weights[i * k + j] = redwood_load(task->weight, index + j, p->weight_dtype).f;
+            }
+        }
+        block->sgemm(101, 111, 112, (int)m, (int)n, (int)k, 1.0f, weights, (int)k,
+              scratch, (int)k, base == 0 ? 0.0f : 1.0f,
+              (float *)task->output + output * length + first, (int)length);
+    }
+done:
+    if (previous != 1) {
+        (void)block->set_threading(previous);
+    }
+    return status;
+}
+
+static RedwoodStatus convolve_time_major(const Task *task, float *scratch) {
+    const Parameters *p = task->p;
+    const size_t taps = p->kernel[0], length = task->output_volume;
+    void *library = dlopen("/System/Library/Frameworks/Accelerate.framework/Accelerate", RTLD_LOCAL | RTLD_LAZY);
+    if (!library) {
+        return REDWOOD_ERROR;
+    }
+    const RedwoodThreadPool *pool = task->context->thread_pool;
+    TimeBlock block = {.task = task, .scratch = scratch, .lanes = 1};
+    if (p->outputs >= OUTPUT_BLOCK) {
+        block.lanes = pool->worker_count >= 4 ? 4 : pool->worker_count >= 2 ? 2 : 1;
+    }
+    void *gemm = dlsym(library, "cblas_sgemm$NEWLAPACK");
+    void *getter = dlsym(library, "BLASGetThreading"), *setter = dlsym(library, "BLASSetThreading");
+    memcpy(&block.sgemm, &gemm, sizeof(block.sgemm));
+    memcpy(&block.get_threading, &getter, sizeof(block.get_threading));
+    memcpy(&block.set_threading, &setter, sizeof(block.set_threading));
+    if (!block.sgemm || !block.get_threading || !block.set_threading) {
+        dlclose(library);
+        return REDWOOD_ERROR;
+    }
+    RedwoodStatus status = REDWOOD_OK;
+    /* Pack each window in channel-then-tap order to match the weight reduction.
+       Blocking channels bounds scratch independently of the audio length. */
+    for (size_t first = 0; first < length; first += POSITION_BLOCK) {
+        size_t n = length - first < POSITION_BLOCK ? length - first : POSITION_BLOCK;
+        for (size_t base = 0; base < p->channels; base += CHANNEL_BLOCK) {
+            size_t channels = p->channels - base < CHANNEL_BLOCK ? p->channels - base : CHANNEL_BLOCK;
+            size_t k = channels * taps;
+            for (size_t j = 0; j < n; ++j) {
+                const float *x = (const float *)task->input + (first + j) * p->stride[0] * p->channels + base;
+                for (size_t c = 0; c < channels; ++c) {
+                    for (size_t t = 0; t < taps; ++t) {
+                        scratch[j * k + c * taps + t] = x[t * p->channels + c];
+                    }
+                }
+            }
+            block.first = first;
+            block.n = n;
+            block.base = base;
+            block.k = k;
+            status = block.lanes == 1 ? convolve_time_block(&block, 0, 0) :
+                pool->run(pool->context, block.lanes, convolve_time_block, &block);
+            if (status != REDWOOD_OK) {
+                goto done;
+            }
+        }
+    }
+done:
+    dlclose(library);
+    return status;
+}
 #endif
 
 static RedwoodStatus convolve_vectors(const Task *task, size_t output, size_t position, const size_t *out, size_t step, size_t lanes) {
@@ -443,6 +569,55 @@ static RedwoodStatus convolve1(const Task *task, size_t output, size_t position,
     }
 #endif
     store(task, output, position, sum);
+    return REDWOOD_OK;
+}
+
+/* Short filters with one input per group share a contiguous window across
+   the whole tile. Only boundary tiles need a padded copy. */
+static RedwoodStatus convolve_window(void *opaque, size_t tile, size_t worker) {
+    (void)worker;
+    const Task *task = opaque;
+    const Parameters *p = task->p;
+    if (task->context->is_cancelled(task->context->cancellation_context)) {
+        return REDWOOD_CANCELLED;
+    }
+    size_t tiles = (task->output_volume + 63) / 64;
+    size_t output = tile / tiles, begin = tile % tiles * 64;
+    size_t count = task->output_volume - begin < 64 ? task->output_volume - begin : 64;
+    size_t channel = output / (p->outputs / p->groups);
+    const float *input = (const float *)task->input + channel * p->channel_stride;
+    size_t padding = p->padding[0], width = task->kernel_volume;
+    float padded[64 + 32] = {0};
+    if (begin >= padding && begin - padding + 64 + width - 1 <= task->input_volume) {
+        input += begin - padding;
+    } else {
+        size_t left = padding > begin ? padding - begin : 0;
+        size_t start = begin + left - padding;
+        if (start < task->input_volume && left < count + width - 1) {
+            size_t n = count + width - 1 - left;
+            if (n > task->input_volume - start) {
+                n = task->input_volume - start;
+            }
+            memcpy(padded + left, input + start, n * sizeof(float));
+        }
+        input = padded;
+    }
+    float32x4_t sums[16] = {0};
+    for (size_t tap = 0; tap < width; ++tap) {
+        float weight = redwood_load(task->weight, output * width + tap, p->weight_dtype).f;
+        for (size_t i = 0; i < 16; ++i) {
+            sums[i] = vfmaq_n_f32(sums[i], vld1q_f32(input + tap + 4 * i), weight);
+        }
+    }
+    float *destination = (float *)task->output + output * task->output_volume + begin;
+    for (size_t i = 0; 4 * i < count; ++i) {
+        float32x4_t value = sums[i];
+        if (count - 4 * i >= 4) {
+            vst1q_f32(destination + 4 * i, value);
+        } else {
+            memcpy(destination + 4 * i, &value, (count - 4 * i) * sizeof(float));
+        }
+    }
     return REDWOOD_OK;
 }
 
@@ -715,6 +890,18 @@ REDWOOD_KERNEL RedwoodStatus redwood_neon_conv_nd(void *const *outputs, const vo
     }
     task.output_contiguous = task.output_contiguous &&
         (p->outputs <= 1 || p->output_channel_stride == output_spacing);
+#ifdef __APPLE__
+    if (task.output_contiguous && time_major(p) &&
+        task.output_volume <= INT_MAX && scratch &&
+        (uintptr_t)task.input % sizeof(float) == 0 && (uintptr_t)task.output % sizeof(float) == 0 &&
+        (uintptr_t)scratch % sizeof(float) == 0 &&
+        (uintptr_t)task.weight % redwood_itemsize(p->weight_dtype) == 0) {
+        RedwoodStatus status = convolve_time_major(&task, scratch);
+        if (status != REDWOOD_ERROR) {
+            return status;
+        }
+    }
+#endif
     task.spatial_contiguous = true;
     size_t spacing = 1;
     for (size_t axis = p->dimensions; axis-- > 0;) {
@@ -750,6 +937,13 @@ REDWOOD_KERNEL RedwoodStatus redwood_neon_conv_nd(void *const *outputs, const vo
     }
     size_t tiles = task.output_volume / 64 + (task.output_volume % 64 != 0);
     size_t count = p->outputs * tiles;
+    if (p->dimensions == 1 && p->groups == p->channels && task.kernel_volume <= 32 &&
+        p->stride[0] == 1 && p->dilation[0] == 1 && p->input_strides[0] == 1 &&
+        task.output_volume >= 16 && task.output_contiguous && redwood_float(p->weight_dtype) &&
+        p->input_dtype == REDWOOD_FP32 && p->output_dtype == REDWOOD_FP32 &&
+        (uintptr_t)task.input % sizeof(float) == 0 && (uintptr_t)task.output % sizeof(float) == 0) {
+        return context->thread_pool->run(context->thread_pool->context, count, convolve_window, &task);
+    }
     if (task.output_volume <= 4 && p->channels == p->groups) {
         return context->thread_pool->run(context->thread_pool->context,
             count / 32 + (count % 32 != 0), convolve_batch, &task);
@@ -826,7 +1020,7 @@ REDWOOD_KERNEL const RedwoodParameterSchema *redwood_neon_conv_nd_parameters(voi
     static const size_t inputs[] = {1, 1, 1}, outputs[] = {1};
     static const RedwoodParameterSchema schema = {
         sizeof(Parameters), REDWOOD_ALIGNOF(Parameters), sizeof(fields) / sizeof(fields[0]), fields,
-        BIASED ? 3 : 2, 1, requirements, NULL, inputs, outputs, 1
+        BIASED ? 3 : 2, 1, requirements, NULL, inputs, outputs, REDWOOD_ALIGNOF(float)
     };
     return &schema;
 }

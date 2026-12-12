@@ -363,6 +363,22 @@ static bool has_dotprod(void) {
     return support == 2;
 }
 
+DOTPROD
+static inline int32x4_t ternary_dot(const int8_t *input, uint8x16_t first, uint8x16_t second) {
+    const uint8x16_t packed[] = { first, second };
+    int32x4_t outer = vdupq_n_s32(0), middle = vdupq_n_s32(0), upper = vdupq_n_s32(0);
+    // The middle planes are multiples of 4 and 16. Shift the sums once per group.
+    for (size_t i = 0; i < 2; ++i) {
+        const uint8x16_t codes = packed[i];
+        const int8_t *x = input + 16 * i;
+        outer = dot_product(outer, vld1q_s8(x), vreinterpretq_s8_u8(vshrq_n_u8(codes, 6)));
+        outer = dot_product(outer, vld1q_s8(x + 96), vreinterpretq_s8_u8(vandq_u8(codes, vdupq_n_u8(3))));
+        middle = dot_product(middle, vld1q_s8(x + 64), vreinterpretq_s8_u8(vandq_u8(codes, vdupq_n_u8(12))));
+        upper = dot_product(upper, vld1q_s8(x + 32), vreinterpretq_s8_u8(vandq_u8(codes, vdupq_n_u8(48))));
+    }
+    return vsraq_n_s32(vsraq_n_s32(outer, middle, 2), upper, 4);
+}
+
 DOTPROD __attribute__((always_inline))
 static inline RedwoodStatus project_dotprod_columns(const Task *task, size_t row, size_t rows,
                                                 size_t first, size_t end, uint32_t dtype,
@@ -384,7 +400,7 @@ static inline RedwoodStatus project_dotprod_columns(const Task *task, size_t row
         float32x4_t totals[PACKED_ROWS] = {0};
         uint8x16_t invalid = vdupq_n_u8(0);
         for (size_t g = 0; g < full_groups; ++g) {
-            if ((g & (q6 ? 0 : group32 ? 7 : 1)) == 0 && task->context->is_cancelled(task->context->cancellation_context)) {
+            if ((g & (q6 ? 0 : group32 ? 7 : 15)) == 0 && task->context->is_cancelled(task->context->cancellation_context)) {
                 return REDWOOD_CANCELLED;
             }
             uint8x16_t packed[2][LOWBIT_COLUMNS];
@@ -419,37 +435,43 @@ static inline RedwoodStatus project_dotprod_columns(const Task *task, size_t row
 
             int32x4_t dots[PACKED_ROWS][LOWBIT_COLUMNS] = {0};
             const int8_t *input = task->input + row * p->width + g * group_width;
+            if (ternary && rows == 1 && activation_sums) {
+                for (size_t c = 0; c < LOWBIT_COLUMNS; ++c) {
+                    dots[0][c] = ternary_dot(input, packed[0][c], packed[1][c]);
+                }
+            } else {
 #if defined(__clang__)
 #pragma clang loop unroll(full)
 #elif defined(__GNUC__)
 #pragma GCC unroll 8
 #endif
-            for (size_t chunk = 0; chunk < group_width / 16; ++chunk) {
-                int8x16_t activations[PACKED_ROWS];
-                for (size_t r = 0; r < rows; ++r) {
-                    activations[r] = vld1q_s8(input + r * p->width + chunk * 16);
-                }
-                for (size_t c = 0; c < LOWBIT_COLUMNS; ++c) {
-                    int8x16_t weights;
-                    if (direct_decode) {
-                        weights = decode(&blocks[c], chunk * 16);
-                    } else if (ternary) {
-                        int8x16_t shift = vdupq_n_s8((int)(chunk / 2) * 2 - 6);
-                        uint8x16_t codes = vshlq_u8(packed[chunk % 2][c], shift);
-                        codes = vandq_u8(codes, vdupq_n_u8(3));
-                        weights = vreinterpretq_s8_u8(activation_sums ? codes : vsubq_u8(codes, one));
-                    } else {
-                        uint8x16_t indices = vaddq_u8(first_pair, vdupq_n_u8((uint8_t)(chunk * 2)));
-                        uint8x16_t bytes = vqtbl1q_u8(packed[0][c], indices);
-                        uint8x16_t bits = vtstq_u8(bytes, sign_mask);
-                        weights = vreinterpretq_s8_u8(activation_sums ? bits : vornq_u8(one, bits));
-                    }
+                for (size_t chunk = 0; chunk < group_width / 16; ++chunk) {
+                    int8x16_t activations[PACKED_ROWS];
                     for (size_t r = 0; r < rows; ++r) {
-                        if (q6) {
-                            int32x4_t dot = dot_product(vdupq_n_s32(0), activations[r], weights);
-                            dots[r][c] = vmlaq_n_s32(dots[r][c], dot, blocks[c].subscales[chunk]);
+                        activations[r] = vld1q_s8(input + r * p->width + chunk * 16);
+                    }
+                    for (size_t c = 0; c < LOWBIT_COLUMNS; ++c) {
+                        int8x16_t weights;
+                        if (direct_decode) {
+                            weights = decode(&blocks[c], chunk * 16);
+                        } else if (ternary) {
+                            int8x16_t shift = vdupq_n_s8((int)(chunk / 2) * 2 - 6);
+                            uint8x16_t codes = vshlq_u8(packed[chunk % 2][c], shift);
+                            codes = vandq_u8(codes, vdupq_n_u8(3));
+                            weights = vreinterpretq_s8_u8(activation_sums ? codes : vsubq_u8(codes, one));
                         } else {
-                            dots[r][c] = dot_product(dots[r][c], activations[r], weights);
+                            uint8x16_t indices = vaddq_u8(first_pair, vdupq_n_u8((uint8_t)(chunk * 2)));
+                            uint8x16_t bytes = vqtbl1q_u8(packed[0][c], indices);
+                            uint8x16_t bits = vtstq_u8(bytes, sign_mask);
+                            weights = vreinterpretq_s8_u8(activation_sums ? bits : vornq_u8(one, bits));
+                        }
+                        for (size_t r = 0; r < rows; ++r) {
+                            if (q6) {
+                                int32x4_t dot = dot_product(vdupq_n_s32(0), activations[r], weights);
+                                dots[r][c] = vmlaq_n_s32(dots[r][c], dot, blocks[c].subscales[chunk]);
+                            } else {
+                                dots[r][c] = dot_product(dots[r][c], activations[r], weights);
+                            }
                         }
                     }
                 }
@@ -509,7 +531,7 @@ static inline RedwoodStatus project_dotprod_dtype(const Task *task, size_t row, 
     }
 }
 
-enum { MAX_SUM_GROUPS = 128 };
+enum { MAX_SUM_GROUPS = 256 };
 
 DOTPROD
 static RedwoodStatus project_lowbit_decode(const Task *task, size_t row, size_t first, size_t end) {
@@ -1213,6 +1235,17 @@ static RedwoodStatus finish_output(void *opaque, size_t row, size_t worker) {
             vst1q_u16((uint16_t *)job->output + start + c, vreinterpretq_u16_f16(halves));
         }
     }
+#ifdef DOTPROD
+    if (job->p->output_dtype == REDWOOD_BF16 || job->p->output_dtype == REDWOOD_FP32) {
+        const Task task = {.p = job->p, .output = job->output, .activation_scales = job->scales};
+        for (; columns - c >= LOWBIT_COLUMNS; c += LOWBIT_COLUMNS) {
+            if ((c & 1023) == 0 && job->context->is_cancelled(job->context->cancellation_context)) {
+                return REDWOOD_CANCELLED;
+            }
+            store_tile(&task, job->row + row, c, vld1q_f32(values + c));
+        }
+    }
+#endif
     for (; c < columns; ++c) {
         if ((c & 1023) == 0 && job->context->is_cancelled(job->context->cancellation_context)) {
             return REDWOOD_CANCELLED;
@@ -1337,6 +1370,10 @@ static RedwoodStatus run_shared_blas(void *opaque, size_t tile, size_t worker) {
 
 static RedwoodStatus try_shared_blas(const BlasTask *job, bool *completed) {
     const RedwoodThreadPool *pool = job->context->thread_pool;
+    if (pool->worker_count == 1) {
+        *completed = true;
+        return multiply_blas(job);
+    }
     uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
     if (!now) {
         *completed = false;
@@ -1360,9 +1397,10 @@ static RedwoodStatus try_blas(
     *handled = false;
     const size_t rows = blas_rows(p);
     const RedwoodThreadPool *pool = context->thread_pool;
+    const size_t workers = pool->worker_count;
+    bool use_bnns = workers == 1 || (workers >= 4 && workers <= 32);
     if (!blas_workspace(p) || !initialize_blas() || !default_fpcr() ||
-        (compact ? (matmul == NULL || pool->worker_count < 4 || pool->worker_count > 32) :
-                   !blas_thread_limit(pool->worker_count))) {
+        (compact ? (matmul == NULL || !use_bnns) : !blas_thread_limit(workers))) {
         return REDWOOD_OK;
     }
     /* INT8 codes and BF16 weight scales are exact in the compact BF16 operands. */

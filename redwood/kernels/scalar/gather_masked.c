@@ -479,6 +479,24 @@ static inline RedwoodStatus redwood_gather_task(void *opaque, size_t item, size_
             return REDWOOD_CANCELLED;
         }
         size_t end = p->slice_size - begin < 1024 ? p->slice_size : begin + 1024;
+        if (p->dtype == REDWOOD_FP32 && p->slice_rank == 1) {
+            uint8_t *out = (uint8_t *)task->output + (item * p->slice_size + begin) * sizeof(float);
+            if (!active) {
+                for (size_t i = begin; i < end; ++i) {
+                    memcpy(out + (i - begin) * sizeof(float), &p->fill_float, sizeof(float));
+                }
+            } else if (p->slice_strides[0] == 1) {
+                memcpy(out, (const uint8_t *)task->inputs[0] + (source + begin) * sizeof(float),
+                       (end - begin) * sizeof(float));
+            } else {
+                const uint8_t *in = (const uint8_t *)task->inputs[0] + source * sizeof(float);
+                size_t stride = p->slice_strides[0] * sizeof(float);
+                for (size_t i = begin; i < end; ++i) {
+                    memcpy(out + (i - begin) * sizeof(float), in + i * stride, sizeof(float));
+                }
+            }
+            continue;
+        }
         for (size_t i = begin; i < end; ++i) {
             size_t output_index = item * p->slice_size + i;
             size_t input_index = source + redwood_offset(i, p->slice_rank, p->slice_shape, p->slice_strides);
@@ -502,7 +520,8 @@ static inline RedwoodStatus redwood_gather_task(void *opaque, size_t item, size_
 }
 
 static inline size_t redwood_gather_batch_size(const RedwoodIndexParameters *p) {
-    return p->slice_size != 0 && p->slice_size < 256 ? 256 / p->slice_size : 1;
+    size_t elements = p->dtype == REDWOOD_FP32 && p->slice_rank == 1 && p->count >= 65536 ? 4096 : 256;
+    return p->slice_size && p->slice_size < elements ? elements / p->slice_size : 1;
 }
 
 static RedwoodStatus redwood_gather_batch(void *opaque, size_t batch, size_t worker) {
