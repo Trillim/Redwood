@@ -86,9 +86,22 @@ AVX2 static RedwoodStatus row_sum(void *opaque, size_t row, size_t worker) {
     const LinearParameters *p = task->params;
     __m256i sum = _mm256_setzero_si256(), ones = _mm256_set1_epi8(1);
     size_t k = 0;
-    for (; p->width - k >= 32; k += 32) {
-        if ((k & 4095) == 0 && task->context->is_cancelled(task->context->cancellation_context)) return REDWOOD_CANCELLED;
-        sum = _mm256_dpbusd_avx_epi32(sum, ones, _mm256_loadu_si256((const __m256i *)(task->codes + row * p->width + k)));
+    const int8_t *input = task->codes + row * p->width;
+    while (p->width - k >= 32) {
+        if (task->context->is_cancelled(task->context->cancellation_context)) {
+            return REDWOOD_CANCELLED;
+        }
+        size_t end = p->width - k < 4096 ? p->width : k + 4096;
+        __m256i other = _mm256_setzero_si256();
+        for (; end - k >= 64; k += 64) {
+            sum = _mm256_dpbusd_avx_epi32(sum, ones, _mm256_loadu_si256((const __m256i *)(input + k)));
+            other = _mm256_dpbusd_avx_epi32(other, ones, _mm256_loadu_si256((const __m256i *)(input + k + 32)));
+        }
+        sum = _mm256_add_epi32(sum, other);
+        if (end - k >= 32) {
+            sum = _mm256_dpbusd_avx_epi32(sum, ones, _mm256_loadu_si256((const __m256i *)(input + k)));
+            k += 32;
+        }
     }
     int32_t total = sum8(sum);
     for (; k < p->width; ++k) {
@@ -119,13 +132,10 @@ AVX2 static __m256i dot(__m256i sum, __m256i w0, __m256i w1, __m256i w2, __m256i
     return _mm256_dpbusd_avx_epi32(sum, w3, _mm256_loadu_si256((const __m256i *)(input + 96)));
 }
 
-AVX2 static RedwoodStatus prefill(void *opaque, size_t tile, size_t worker) {
-    (void)worker;
-    const LinearTask *task = opaque;
+AVX2 static inline __attribute__((always_inline)) RedwoodStatus prefill_rows(
+    const LinearTask *task, size_t row, size_t column, size_t rows
+) {
     const LinearParameters *p = task->params;
-    size_t tiles = p->outputs / 16 + (p->outputs % 16 != 0);
-    size_t row = (tile / tiles) * 8, column = (tile % tiles) * 16;
-    size_t rows = p->tokens - row < 8 ? p->tokens - row : 8;
     size_t end = p->outputs - column < 16 ? p->outputs : column + 16;
     const int8_t *x0 = task->codes + row * p->width;
     const int8_t *x1 = rows > 1 ? x0 + p->width : x0;
@@ -137,36 +147,54 @@ AVX2 static RedwoodStatus prefill(void *opaque, size_t tile, size_t worker) {
     const int8_t *x7 = rows > 7 ? x6 + p->width : x0;
     const __m256i mask = _mm256_set1_epi8(3);
     if (task->context->is_cancelled(task->context->cancellation_context)) return REDWOOD_CANCELLED;
-    for (; column < end; ++column) {
-        const uint8_t *weight = task->weight + column * (p->width / 4);
-        __m256i s0 = _mm256_setzero_si256(), s1 = s0, s2 = s0, s3 = s0;
-        __m256i s4 = s0, s5 = s0, s6 = s0, s7 = s0;
-        for (size_t k = 0; k < p->width; k += 128) {
-            if (p->width > 32768 && (k & 4095) == 0 && task->context->is_cancelled(task->context->cancellation_context)) return REDWOOD_CANCELLED;
-            __m256i packed = _mm256_loadu_si256((const __m256i *)(weight + k / 4));
-            __m256i w0 = _mm256_and_si256(_mm256_srli_epi16(packed, 6), mask);
-            __m256i w1 = _mm256_and_si256(_mm256_srli_epi16(packed, 4), mask);
-            __m256i w2 = _mm256_and_si256(_mm256_srli_epi16(packed, 2), mask);
-            __m256i w3 = _mm256_and_si256(packed, mask);
-            s0 = dot(s0, w0, w1, w2, w3, x0 + k);
-            if (rows > 1) s1 = dot(s1, w0, w1, w2, w3, x1 + k);
-            if (rows > 2) s2 = dot(s2, w0, w1, w2, w3, x2 + k);
-            if (rows > 3) s3 = dot(s3, w0, w1, w2, w3, x3 + k);
-            if (rows > 4) s4 = dot(s4, w0, w1, w2, w3, x4 + k);
-            if (rows > 5) s5 = dot(s5, w0, w1, w2, w3, x5 + k);
-            if (rows > 6) s6 = dot(s6, w0, w1, w2, w3, x6 + k);
-            if (rows > 7) s7 = dot(s7, w0, w1, w2, w3, x7 + k);
+    /* Keep eight activation rows and partial sums together in L1. */
+    const size_t first = column;
+    __m256i sums[16][8] = {0};
+    for (size_t base = 0; base < p->width; base += 3584) {
+        if (task->context->is_cancelled(task->context->cancellation_context)) return REDWOOD_CANCELLED;
+        size_t limit = p->width - base < 3584 ? p->width : base + 3584;
+        for (size_t j = 0; j < end - first; ++j) {
+            const uint8_t *weight = task->weight + (first + j) * (p->width / 4);
+            for (size_t k = base; k < limit; k += 128) {
+                __m256i packed = _mm256_loadu_si256((const __m256i *)(weight + k / 4));
+                __m256i w0 = _mm256_and_si256(_mm256_srli_epi16(packed, 6), mask);
+                __m256i w1 = _mm256_and_si256(_mm256_srli_epi16(packed, 4), mask);
+                __m256i w2 = _mm256_and_si256(_mm256_srli_epi16(packed, 2), mask);
+                __m256i w3 = _mm256_and_si256(packed, mask);
+                sums[j][0] = dot(sums[j][0], w0, w1, w2, w3, x0 + k);
+                if (rows > 1) sums[j][1] = dot(sums[j][1], w0, w1, w2, w3, x1 + k);
+                if (rows > 2) sums[j][2] = dot(sums[j][2], w0, w1, w2, w3, x2 + k);
+                if (rows > 3) sums[j][3] = dot(sums[j][3], w0, w1, w2, w3, x3 + k);
+                if (rows > 4) sums[j][4] = dot(sums[j][4], w0, w1, w2, w3, x4 + k);
+                if (rows > 5) sums[j][5] = dot(sums[j][5], w0, w1, w2, w3, x5 + k);
+                if (rows > 6) sums[j][6] = dot(sums[j][6], w0, w1, w2, w3, x6 + k);
+                if (rows > 7) sums[j][7] = dot(sums[j][7], w0, w1, w2, w3, x7 + k);
+            }
         }
-        store(task, row, column, s0);
-        if (rows > 1) store(task, row + 1, column, s1);
-        if (rows > 2) store(task, row + 2, column, s2);
-        if (rows > 3) store(task, row + 3, column, s3);
-        if (rows > 4) store(task, row + 4, column, s4);
-        if (rows > 5) store(task, row + 5, column, s5);
-        if (rows > 6) store(task, row + 6, column, s6);
-        if (rows > 7) store(task, row + 7, column, s7);
+    }
+    for (; column < end; ++column) {
+        store(task, row, column, sums[column - first][0]);
+        if (rows > 1) store(task, row + 1, column, sums[column - first][1]);
+        if (rows > 2) store(task, row + 2, column, sums[column - first][2]);
+        if (rows > 3) store(task, row + 3, column, sums[column - first][3]);
+        if (rows > 4) store(task, row + 4, column, sums[column - first][4]);
+        if (rows > 5) store(task, row + 5, column, sums[column - first][5]);
+        if (rows > 6) store(task, row + 6, column, sums[column - first][6]);
+        if (rows > 7) store(task, row + 7, column, sums[column - first][7]);
     }
     return REDWOOD_OK;
+}
+
+AVX2 static RedwoodStatus prefill(void *opaque, size_t tile, size_t worker) {
+    (void)worker;
+    const LinearTask *task = opaque;
+    const LinearParameters *p = task->params;
+    size_t tiles = p->outputs / 16 + (p->outputs % 16 != 0);
+    size_t row = (tile / tiles) * 8, column = (tile % tiles) * 16;
+    if (p->tokens - row >= 8) {
+        return prefill_rows(task, row, column, 8);
+    }
+    return prefill_rows(task, row, column, p->tokens - row);
 }
 
 AVX2 static __m256i decode_dot(__m256i sum, __m256i packed, __m256i x0, __m256i x1, __m256i x2, __m256i x3) {
