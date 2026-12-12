@@ -260,8 +260,9 @@ SIMD static inline __m128 fold(__m256 a, __m256 b) {
     return _mm_add_ps(_mm256_castps256_ps128(sum), _mm256_extractf128_ps(sum, 1));
 }
 
-SIMD static RedwoodStatus fast_scores(const RedwoodAttentionTask *task, const QueryTile *tile,
-                                    const uint16_t *keys, float scale) {
+SIMD static inline __attribute__((always_inline)) RedwoodStatus score_rows(
+    const RedwoodAttentionTask *task, const QueryTile *tile, const uint16_t *keys, float scale, size_t width
+) {
     const RedwoodAttentionParameters *p = task->parameters;
     size_t stride = p->k_strides[1];
     if (tile->rows == 1) {
@@ -273,7 +274,7 @@ SIMD static RedwoodStatus fast_scores(const RedwoodAttentionTask *task, const Qu
                 _mm_prefetch((const char *)(keys + (key + 8) * stride), _MM_HINT_T0);
                 _mm_prefetch((const char *)(keys + (key + 8) * stride + 32), _MM_HINT_T0);
             }
-            tile->scores[0][key] = dot(tile->query[0], keys, key * stride, p->key_dim) * scale;
+            tile->scores[0][key] = dot(tile->query[0], keys, key * stride, width) * scale;
         }
         return REDWOOD_OK;
     }
@@ -288,7 +289,7 @@ SIMD static RedwoodStatus fast_scores(const RedwoodAttentionTask *task, const Qu
         __m256 a0 = _mm256_setzero_ps(), b0 = a0;
         __m256 a1 = a0, b1 = a0, a2 = a0, b2 = a0, a3 = a0, b3 = a0;
         size_t base = key * stride;
-        for (size_t channel = 0; channel < p->key_dim; channel += 16) {
+        for (size_t channel = 0; channel < width; channel += 16) {
             __m256 k0 = load8(keys, base + channel), k1 = load8(keys, base + channel + 8);
             a0 = _mm256_fmadd_ps(_mm256_loadu_ps(queries[0] + channel), k0, a0);
             b0 = _mm256_fmadd_ps(_mm256_loadu_ps(queries[0] + channel + 8), k1, b0);
@@ -308,6 +309,12 @@ SIMD static RedwoodStatus fast_scores(const RedwoodAttentionTask *task, const Qu
         tile->scores[3][key] = _mm_cvtss_f32(_mm_shuffle_ps(result, result, 0xff));
     }
     return REDWOOD_OK;
+}
+
+SIMD static RedwoodStatus fast_scores(const RedwoodAttentionTask *task, const QueryTile *tile,
+                                    const uint16_t *keys, float scale) {
+    if (task->parameters->key_dim == 64) return score_rows(task, tile, keys, scale, 64);
+    return score_rows(task, tile, keys, scale, 128);
 }
 
 SIMD static void bind_tile(const RedwoodAttentionTask *task, size_t index, size_t tiles, float *scores,
@@ -529,13 +536,31 @@ SIMD static RedwoodStatus decode_values(void *opaque, size_t index, size_t worke
     return apply_values(task, &tile, group / decode->tiles, decode->inverse[group], first, first + DECODE_CHANNEL_TILE);
 }
 
-// Reuse the idle task buffers on one worker to keep a strided head contiguous across query tiles.
-SIMD static RedwoodStatus attend_head(void *opaque, size_t head, size_t worker) {
+typedef struct {
+    RedwoodAttentionTask task;
+    size_t head, lanes;
+} PackedHead;
+
+static RedwoodStatus attend_packed(void *opaque, size_t lane, size_t worker) {
     (void)worker;
-    RedwoodAttentionTask task = *(const RedwoodAttentionTask *)opaque;
+    const PackedHead *job = opaque;
+    const RedwoodAttentionTask *task = &job->task;
+    size_t tiles = query_tiles(task->parameters);
+    float *scores = task->scratch + lane * QUERY_TILE * task->parameters->length;
+    for (size_t tile = lane; tile < tiles; tile += job->lanes) {
+        if (task->context->is_cancelled(task->context->cancellation_context)) return REDWOOD_CANCELLED;
+        RedwoodStatus status = attend_tile(task, job->head * tiles + tile, tiles, scores);
+        if (status != REDWOOD_OK) return status;
+    }
+    return REDWOOD_OK;
+}
+
+// Keep each strided head contiguous and share its read-only keys and values across workers.
+SIMD static RedwoodStatus attend_head(const RedwoodAttentionTask *source, size_t head, size_t lanes) {
+    RedwoodAttentionTask task = *source;
     RedwoodAttentionParameters p = *task.parameters;
-    size_t tiles = query_tiles(&p);
-    uint16_t *keys = (uint16_t *)(task.scratch + QUERY_TILE * p.length);
+
+    uint16_t *keys = (uint16_t *)(task.scratch + lanes * QUERY_TILE * p.length);
     uint16_t *values = keys + p.length * p.key_dim;
     const uint16_t *src_k = (const uint16_t *)task.keys + head * p.k_strides[0];
     const uint16_t *src_v = (const uint16_t *)task.values + head * p.v_strides[0];
@@ -550,12 +575,9 @@ SIMD static RedwoodStatus attend_head(void *opaque, size_t head, size_t worker) 
     task.parameters = &p;
     task.keys = keys;
     task.values = values;
-    for (size_t tile = 0; tile < tiles; ++tile) {
-        if (task.context->is_cancelled(task.context->cancellation_context)) return REDWOOD_CANCELLED;
-        RedwoodStatus status = attend_tile(&task, head * tiles + tile, tiles, task.scratch);
-        if (status != REDWOOD_OK) return status;
-    }
-    return REDWOOD_OK;
+    const RedwoodThreadPool *pool = task.context->thread_pool;
+    PackedHead job = {task, head, lanes};
+    return lanes == 1 ? attend_packed(&job, 0, 0) : pool->run(pool->context, lanes, attend_packed, &job);
 }
 
 static size_t task_count(size_t work, const RedwoodThreadPool *pool) {
@@ -588,10 +610,16 @@ REDWOOD_KERNEL RedwoodStatus redwood_x86_attention_bf16_fma(void *const *outputs
     size_t tasks = task_count(work, context->thread_pool);
     RedwoodAttentionTask task = {outputs[0], inputs[0], inputs[1], inputs[2], scratch, p, context};
     const RedwoodThreadPool *pool = context->thread_pool;
-    // One score tile plus both BF16 matrices occupy 68 floats per key for dimension 64.
-    if (pool->worker_count == 1 && work >= 68 / QUERY_TILE && p->queries >= 64 && p->length &&
-        p->key_dim == 64 && !p->windowed && (p->k_strides[1] != 64 || p->v_strides[1] != 64))
-        return pool->run(pool->context, p->kv_heads, attend_head, &task);
+    // Both BF16 matrices occupy 64 floats per key, leaving up to 16 independent score tiles.
+    if (pool->worker_count && pool->worker_count <= MAX_TASKS - 64 / QUERY_TILE &&
+        work >= 64 / QUERY_TILE + pool->worker_count && p->queries >= 64 && p->length &&
+        p->key_dim == 64 && !p->windowed && (p->k_strides[1] != 64 || p->v_strides[1] != 64)) {
+        for (size_t head = 0; head < p->kv_heads; ++head) {
+            RedwoodStatus status = attend_head(&task, head, pool->worker_count);
+            if (status != REDWOOD_OK) return status;
+        }
+        return REDWOOD_OK;
+    }
     size_t visible = p->windowed && p->window < p->length ? p->window : p->length;
     if (p->queries == 1 && visible >= 2 * DECODE_KEY_TILE && work == tasks && work <= pool->worker_count / 2) {
         size_t parts = pool->worker_count / work;

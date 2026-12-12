@@ -1,3 +1,14 @@
+#if defined(__linux__) && defined(__x86_64__) && (defined(__clang__) ? __clang_major__ >= 14 : __GNUC__ >= 12)
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE
+#endif
+#include <asm/prctl.h>
+#include <sys/syscall.h>
+#include <unistd.h>
+#if defined(ARCH_REQ_XCOMP_PERM) && defined(ARCH_GET_XCOMP_PERM)
+#define HAVE_AMX_BF16 1
+#endif
+#endif
 #include "common.h"
 #include <cpuid.h>
 #include <immintrin.h>
@@ -253,6 +264,12 @@ static inline __attribute__((always_inline)) RedwoodStatus decode_block(const Ta
             }
             size_t stop = p->k - begin < 1024 ? p->k : begin + 1024;
             for (size_t k = begin; k < stop; k += 8) {
+                if (weight_type == REDWOOD_FP32 && !(k % 16) && p->n - column >= 16) {
+                    const float *w = (const float *)task->weight + (column + 8) * p->k + k;
+                    for (size_t i = 0; i < 8; ++i) {
+                        _mm_prefetch((const char *)(w + i * p->k), _MM_HINT_T2);
+                    }
+                }
                 __m256 x = load8(task->input, k, p->a_dtype, false);
                 for (size_t lane = 0; lane < 8; ++lane) {
                     __m256 w = load8(task->weight, (column + lane) * p->k + k, weight_type, false);
@@ -340,6 +357,33 @@ DENSE_FAST static RedwoodStatus fast_dense_project(void *opaque, size_t tile, si
     size_t a_base = redwood_offset(batch, p->rank, p->batch_shape, p->a_batch_strides) + row * p->a_row_stride;
     size_t b_base = redwood_offset(batch, p->rank, p->batch_shape, p->b_batch_strides);
     if (p->a_dtype == REDWOOD_BF16 && p->b_dtype == REDWOOD_FP32) {
+        if (rows == 4 && p->k >= 8 && p->k % 8 == 0) {
+            const uint16_t *x = (const uint16_t *)task->input + a_base;
+            for (; end - first >= 3; first += 3) {
+                const float *w = (const float *)task->weight + b_base + first * p->b_col_stride;
+                __m256 sums[4][3] = {0};
+                for (size_t k = 0; k < p->k;) {
+                    if (task->context->is_cancelled(task->context->cancellation_context)) return REDWOOD_CANCELLED;
+                    size_t stop = p->k - k < 1024 ? p->k : k + 1024;
+                    for (; k < stop; k += 8) {
+                        __m256 a = _mm256_loadu_ps(w + k);
+                        __m256 b = _mm256_loadu_ps(w + p->b_col_stride + k);
+                        __m256 c = _mm256_loadu_ps(w + 2 * p->b_col_stride + k);
+                        for (size_t i = 0; i < 4; ++i) {
+                            __m256 v = fast_load8(x, i * p->a_row_stride + k, REDWOOD_BF16);
+                            sums[i][0] = _mm256_fmadd_ps(v, a, sums[i][0]);
+                            sums[i][1] = _mm256_fmadd_ps(v, b, sums[i][1]);
+                            sums[i][2] = _mm256_fmadd_ps(v, c, sums[i][2]);
+                        }
+                    }
+                }
+                for (size_t i = 0; i < 4; ++i) {
+                    for (size_t j = 0; j < 3; ++j) {
+                        store(task, (batch * p->m + row + i) * p->n + first + j, first + j, sum8(sums[i][j]), 0);
+                    }
+                }
+            }
+        }
         if (rows == 4) {
             return project_rows(task, row, 4, first, end, batch, a_base, b_base, REDWOOD_BF16, REDWOOD_FP32);
         }
@@ -680,6 +724,123 @@ static RedwoodStatus packed_panels(void *opaque, size_t lane, size_t worker) {
     return REDWOOD_OK;
 }
 
+#ifdef HAVE_AMX_BF16
+// Tile data is an opt-in extended register state on Linux.
+static bool tiles_available(void) {
+    unsigned a, b, c, d;
+    const unsigned features = (1u << 24) | (1u << 22);
+    if (!__get_cpuid_count(7, 0, &a, &b, &c, &d) || (d & features) != features) return false;
+    if (!__get_cpuid(1, &a, &b, &c, &d) || !(c & bit_OSXSAVE)) return false;
+    unsigned long state;
+    if (syscall(SYS_arch_prctl, ARCH_GET_XCOMP_PERM, &state) != 0) return false;
+    return (state & (1ul << 18)) || syscall(SYS_arch_prctl, ARCH_REQ_XCOMP_PERM, 18) == 0;
+}
+
+// A tile row holds the same adjacent pair of BF16 weights from each output column.
+VECTOR static void transpose_pairs(const uint8_t *w, size_t stride, uint8_t *dest) {
+    __m256i a[8], b[8];
+    for (size_t i = 0; i < 8; ++i)
+        a[i] = _mm256_loadu_si256((const __m256i *)(w + i * stride));
+    for (size_t i = 0; i < 8; i += 2) {
+        b[i] = _mm256_unpacklo_epi32(a[i], a[i + 1]);
+        b[i + 1] = _mm256_unpackhi_epi32(a[i], a[i + 1]);
+    }
+    for (size_t i = 0; i < 8; i += 4) {
+        a[i] = _mm256_unpacklo_epi64(b[i], b[i + 2]);
+        a[i + 1] = _mm256_unpackhi_epi64(b[i], b[i + 2]);
+        a[i + 2] = _mm256_unpacklo_epi64(b[i + 1], b[i + 3]);
+        a[i + 3] = _mm256_unpackhi_epi64(b[i + 1], b[i + 3]);
+    }
+    for (size_t i = 0; i < 4; ++i) {
+        _mm256_storeu_si256((__m256i *)(dest + i * 128), _mm256_permute2x128_si256(a[i], a[i + 4], 0x20));
+        _mm256_storeu_si256((__m256i *)(dest + (i + 4) * 128), _mm256_permute2x128_si256(a[i], a[i + 4], 0x31));
+    }
+}
+
+enum { TILE_K = 128, TILE_M = 128, TILE_N = 64 };
+
+__attribute__((target("amx-tile,amx-bf16")))
+static void tile_panel(const uint8_t *x, size_t stride, const uint8_t *weights, float *out,
+                       size_t rows, size_t n, size_t k, size_t depth, uint8_t *tail) {
+    static const struct {
+        uint8_t palette, reserved[15];
+        uint16_t columns[16];
+        uint8_t rows[16];
+    } config = {1, {0}, {64, 64, 64, 64, 64, 64, 64, 64}, {16, 16, 16, 16, 16, 16, 16, 16}};
+    if (rows % 32) {
+        size_t first = rows - rows % 32;
+        for (size_t r = 0; r < rows % 32; ++r)
+            memcpy(tail + r * k * 2, x + (first + r) * stride, k * 2);
+        memset(tail + rows % 32 * k * 2, 0, (32 - rows % 32) * k * 2);
+    }
+    // The eight registers hold a 2 x 2 output tile and two tiles from each input.
+    _tile_loadconfig(&config);
+    for (size_t i = 0; i < rows; i += 32) {
+        const uint8_t *a = rows - i < 32 ? tail : x + i * stride;
+        size_t as = rows - i < 32 ? k * 2 : stride;
+        for (size_t j = 0; j < n; j += 32) {
+            const uint8_t *b = weights + j * k * 2;
+            float *c = out + i * n + j;
+            if (!depth) {
+                _tile_zero(0);
+                _tile_zero(1);
+                _tile_zero(2);
+                _tile_zero(3);
+            } else {
+                _tile_loadd(0, c, n * 4);
+                _tile_loadd(1, c + 16, n * 4);
+                _tile_loadd(2, c + 16 * n, n * 4);
+                _tile_loadd(3, c + 16 * n + 16, n * 4);
+            }
+            for (size_t t = 0; t < k; t += 32) {
+                _tile_loadd(4, a + t * 2, as);
+                _tile_loadd(5, a + 16 * as + t * 2, as);
+                _tile_loadd(6, b + t * 64, 128);
+                _tile_loadd(7, b + t * 64 + 64, 128);
+                _tile_dpbf16ps(0, 4, 6);
+                _tile_dpbf16ps(1, 4, 7);
+                _tile_dpbf16ps(2, 5, 6);
+                _tile_dpbf16ps(3, 5, 7);
+            }
+            _tile_stored(0, c, n * 4);
+            _tile_stored(1, c + 16, n * 4);
+            _tile_stored(2, c + 16 * n, n * 4);
+            _tile_stored(3, c + 16 * n + 16, n * 4);
+        }
+    }
+    _tile_release();
+}
+
+VECTOR static RedwoodStatus tile_bias(void *opaque, size_t tile, size_t worker) {
+    (void)worker;
+    const Task *task = opaque;
+    const Parameters *p = task->p;
+    const size_t blocks = (p->m + TILE_M - 1) / TILE_M;
+    size_t row = tile % blocks * TILE_M, column = tile / blocks * TILE_N;
+    size_t m = p->m - row < TILE_M ? p->m - row : TILE_M;
+    size_t n = p->n - column < TILE_N ? p->n - column : TILE_N;
+    _Alignas(64) float c[TILE_M * TILE_N];
+    _Alignas(64) uint8_t b[TILE_N * TILE_K * 2], tail[32 * TILE_K * 2];
+    for (size_t d = 0; d < p->k; d += TILE_K) {
+        if (task->context->is_cancelled(task->context->cancellation_context)) return REDWOOD_CANCELLED;
+        size_t k = p->k - d < TILE_K ? p->k - d : TILE_K;
+        for (size_t j = 0; j < n; j += 8) {
+            const uint8_t *w = (const uint8_t *)task->weight + ((column + j) * p->b_col_stride + d) * 2;
+            uint8_t *dst = b + j / 32 * 32 * k * 2 + (j % 32) * 4;
+            for (size_t t = 0; t < k; t += 16)
+                transpose_pairs(w + t * 2, p->b_col_stride * 2, dst + t * 64);
+        }
+        const uint8_t *a = (const uint8_t *)task->input + (row * p->a_row_stride + d) * 2;
+        tile_panel(a, p->a_row_stride * 2, b, c, m, n, k, d, tail);
+    }
+    for (size_t i = 0; i < m; ++i) {
+        for (size_t j = 0; j < n; ++j)
+            store(task, (row + i) * p->n + column + j, column + j, c[i * n + j], 0);
+    }
+    return REDWOOD_OK;
+}
+#endif
+
 REDWOOD_KERNEL RedwoodStatus redwood_x86_dense_bias(void *const *outputs, const void *const *inputs, void *scratch, const void *parameters, const RedwoodKernelContext *context) {
     if (context->is_cancelled(context->cancellation_context)) {
         return REDWOOD_CANCELLED;
@@ -694,6 +855,14 @@ REDWOOD_KERNEL RedwoodStatus redwood_x86_dense_bias(void *const *outputs, const 
     size_t count = p->batches * (p->m / rows + (p->m % rows != 0)) * (p->n / 32 + (p->n % 32 != 0));
     unsigned features = optional_features();
     Task task = {outputs[0], inputs[0], inputs[1], inputs[2], p, context, (features & (1u << 29)) != 0, (features & (1u << 12)) != 0, scratch};
+#ifdef HAVE_AMX_BF16
+    if (p->batches == 1 && !p->rank && p->m >= 32 && p->n % 32 == 0 && p->k >= 256 && p->k % 32 == 0 &&
+        p->a_dtype == REDWOOD_BF16 && p->b_dtype == REDWOOD_BF16 &&
+        p->a_col_stride == 1 && p->b_row_stride == 1 && tiles_available()) {
+        size_t tiles = ((p->m + TILE_M - 1) / TILE_M) * ((p->n + TILE_N - 1) / TILE_N);
+        return context->thread_pool->run(context->thread_pool->context, tiles, tile_bias, &task);
+    }
+#endif
     if (task.fma && p->batches == 1 && !p->rank && p->m == 1 && p->n % 8 == 0 && p->k % 8 == 0 &&
         p->k >= 64 && p->a_col_stride == 1 && p->b_row_stride == 1 && p->b_col_stride == p->k &&
         ((p->b_dtype == REDWOOD_BF16 && p->a_dtype == REDWOOD_BF16) ||
