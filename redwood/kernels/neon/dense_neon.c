@@ -147,7 +147,8 @@ static bool blas_shape(const Parameters *p, size_t workers) {
         p->k >= 256 && p->n > 262143 / p->k;
     bool single = workers == 1 && p->k >= 256 && p->n > 32767 / p->k &&
         (direct_weight(p) || (p->m >= 8 && direct_activation(p)));
-    return large || medium || vocabulary || contiguous || direct || single;
+    bool parallel = workers > 1 && direct_weight(p) && p->m >= 16 && p->k >= 256 && p->n > 262143 / p->k;
+    return large || medium || vocabulary || contiguous || direct || single || parallel;
 }
 
 static bool reserve_blas(const Parameters *p) {
@@ -317,6 +318,14 @@ static size_t tile_rows(const Parameters *p, size_t workers) {
 }
 
 static size_t tile_columns(const Parameters *p, size_t workers) {
+    if (workers > 1 && p->m == 1 && !precise(p) && direct_weight(p)) {
+        if (p->n / 256 >= workers) {
+            return 128;
+        }
+        if (p->n / 64 < workers) {
+            return 32;
+        }
+    }
     if (p->m == 1 && precise(p) && p->a_col_stride == 1 && p->b_row_stride == 1 &&
         p->k >= 256 && p->n >= 256 && p->batches * (p->n / 64) < workers) {
         return p->batches * (p->n / 32) >= workers ? 32 : 16;
@@ -2086,22 +2095,35 @@ REDWOOD_KERNEL RedwoodStatus redwood_neon_dense(void *const *outputs, const void
 #endif
     if (use_blas(p, context)) {
         size_t height = block_m(p), width = block_n(p), depth = block_k(p);
-        bool single = context->thread_pool->worker_count == 1 && p->out_dtype == REDWOOD_FP32;
-        bool direct_input = single && direct_activation(p);
-        bool direct_weights = single && direct_weight(p);
+        size_t workers = context->thread_pool->worker_count;
+        bool direct_input = direct_activation(p);
+        bool direct_weights = direct_weight(p);
+        bool serial_tiles = workers == 1 && (direct_input || direct_weights);
         if (direct_weights) {
-            /* Keep short edge tiles unchanged to preserve BLAS reduction order. */
-            width = p->m == 1 && p->n % 1024 == 0 ? 4096 : 1024;
+            if (workers == 1) {
+                /* Keep short edge tiles unchanged to preserve BLAS reduction order. */
+                width = p->m == 1 && p->n % 1024 == 0 ? 4096 : 1024;
+            } else {
+                /* Distribute whole column panels before splitting rows. */
+                size_t panels = p->n / 64 + (p->n % 64 != 0);
+                width = 64 * (panels / workers + (panels % workers != 0));
+                if (width > 1024) {
+                    width = 1024;
+                }
+            }
             if (direct_input) {
                 height = 256;
                 depth = 4096;
             } else if (p->m <= 16) {
                 depth = BLOCK_M * BLOCK_K / 16;
+            } else if (workers > 1) {
+                /* Direct weights leave room for two activation tiles per lane. */
+                height = 2 * BLOCK_M;
             } else if (p->a_dtype != REDWOOD_FP32 && p->m % 4 == 0 && p->n % 64 == 0) {
                 /* One lane can pack eight row tiles into their combined scratch. */
                 height = 8 * BLOCK_M;
             }
-        } else if (direct_input) {
+        } else if (serial_tiles) {
             /* Reuse each packed weight panel across a full group of rows. */
             height = 512;
             width = BLOCK_N;
@@ -2109,13 +2131,13 @@ REDWOOD_KERNEL RedwoodStatus redwood_neon_dense(void *const *outputs, const void
         }
         size_t rows = p->m / height + (p->m % height != 0);
         size_t columns = p->n / width + (p->n % width != 0);
-        size_t reuse = direct_input || direct_weights ? 1 : row_reuse(p, context);
+        size_t reuse = serial_tiles ? 1 : row_reuse(p, context);
         size_t groups = rows / reuse + (rows % reuse != 0);
         size_t count = p->batches * groups * columns;
-        size_t lanes = direct_input || direct_weights ? 1 : (count < LANES ? count : LANES);
+        size_t lanes = serial_tiles ? 1 : (count < LANES ? count : LANES);
         BlasTask job = {task, scratch, count, lanes, reuse, height, width, depth, NULL};
         const RedwoodThreadPool *pool = context->thread_pool;
-        if (p->rank == 0 && p->batches == 1 && p->a_dtype != REDWOOD_FP32 &&
+        if (!direct_weights && p->rank == 0 && p->batches == 1 && p->a_dtype != REDWOOD_FP32 &&
             p->a_col_stride == 1 && p->m >= 32 && columns >= 4 && count >= pool->worker_count &&
             p->k <= lanes * activation_workspace(p) / p->m) {
             /* Share each depth panel without changing its BLAS stride. */
