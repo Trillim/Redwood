@@ -1,6 +1,9 @@
 #include "common.h"
 #include <arm_neon.h>
 #include <math.h>
+#if defined(__APPLE__)
+#include <pthread.h>
+#endif
 
 #if defined(__APPLE__) && defined(__aarch64__)
 /* AArch64 NEON is baseline; the macOS catalog does not read CPU feature flags. */
@@ -101,6 +104,43 @@ static inline uint32x4_t rounding_sensitive(float32x4_t value, uint32_t dtype) {
     uint32x4_t subnormal = vcltq_u32(vandq_u32(bits, vdupq_n_u32(0x7fffffff)), vdupq_n_u32(0x38800000));
     return vorrq_u32(tie, subnormal);
 }
+
+#if defined(__APPLE__)
+static float bf16_silu[1u << 16];
+static pthread_once_t silu_once = PTHREAD_ONCE_INIT;
+
+/* BF16 has few enough values to tabulate the gate, including its intermediate rounding. */
+static void initialize_silu(void) {
+    for (unsigned i = 0; i <= UINT16_MAX; ++i) {
+        float gate = redwood_bf16((uint16_t)i);
+        float e = round_scalar(expf(-fabsf(gate)), REDWOOD_BF16);
+        float denominator = round_scalar(1.0f + e, REDWOOD_BF16);
+        float probability = gate >= 0.0f ? 1.0f / denominator : round_scalar(e / denominator, REDWOOD_BF16);
+        bf16_silu[i] = gate * probability;
+    }
+}
+
+static RedwoodStatus multiply_bf16(const RedwoodActivationTask *task) {
+    pthread_once(&silu_once, initialize_silu);
+    const uint16_t *gates = task->gate;
+    size_t count = task->parameters->count;
+    size_t i = 0;
+    for (; count - i >= 4; i += 4) {
+        if ((i & 4095) == 0 && task->context->is_cancelled(task->context->cancellation_context)) {
+            return REDWOOD_CANCELLED;
+        }
+        float32x4_t gate = {bf16_silu[gates[i]], bf16_silu[gates[i + 1]],
+                            bf16_silu[gates[i + 2]], bf16_silu[gates[i + 3]]};
+        float32x4_t up = load4(task->up, i, REDWOOD_BF16);
+        store4(task->output, i, task->parameters->output_dtype, vmulq_f32(gate, up));
+    }
+    for (; i < count; ++i) {
+        float value = bf16_silu[gates[i]] * redwood_load(task->up, i, REDWOOD_BF16).f;
+        redwood_store(task->output, i, task->parameters->output_dtype, (RedwoodValue){.f = value});
+    }
+    return REDWOOD_OK;
+}
+#endif
 
 static inline RedwoodStatus redwood_activation_requirements(const void *parameters, size_t *inputs, size_t *outputs,
                                                             size_t *scratch) {
@@ -211,6 +251,16 @@ REDWOOD_KERNEL RedwoodStatus redwood_neon_silu_mul(void *const *outputs, const v
     }
     const RedwoodActivationParameters *p = (const RedwoodActivationParameters *)parameters;
     RedwoodActivationTask task = {outputs[0], inputs[0], inputs[1], p, context};
+#if defined(__APPLE__)
+    if (p->input_dtype == REDWOOD_BF16 && p->count >= 256 && context->thread_pool->worker_count == 1 &&
+        (((uintptr_t)task.gate | (uintptr_t)task.up | (uintptr_t)task.output) & 3) == 0) {
+        uint64_t fpcr;
+        __asm__ volatile("mrs %0, fpcr" : "=r"(fpcr));
+        if (fpcr == 0) {
+            return multiply_bf16(&task);
+        }
+    }
+#endif
     size_t tiles = p->count / 4096 + (p->count % 4096 != 0);
     if (p->count <= 16384) {
         for (size_t tile = 0; tile < tiles; ++tile) {
