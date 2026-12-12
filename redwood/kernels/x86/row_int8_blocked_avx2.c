@@ -28,10 +28,9 @@ static RedwoodStatus requirements(const void *parameters, size_t *inputs, size_t
     return REDWOOD_OK;
 }
 
-SIMD static int32_t sum8(__m256i value) {
-    __m128i sum = _mm_add_epi32(_mm256_castsi256_si128(value), _mm256_extracti128_si256(value, 1));
-    sum = _mm_hadd_epi32(sum, sum);
-    return _mm_cvtsi128_si32(_mm_hadd_epi32(sum, sum));
+SIMD static __m128i reduce4(__m256i a, __m256i b, __m256i c, __m256i d) {
+    __m256i pairs = _mm256_hadd_epi32(_mm256_hadd_epi32(a, b), _mm256_hadd_epi32(c, d));
+    return _mm_add_epi32(_mm256_castsi256_si128(pairs), _mm256_extracti128_si256(pairs, 1));
 }
 
 SIMD static RedwoodStatus project(void *opaque, size_t task_index, size_t worker) {
@@ -52,23 +51,35 @@ SIMD static RedwoodStatus project(void *opaque, size_t task_index, size_t worker
         const int8_t *weight = task->weight + tile * 32 * p->width;
         for (size_t k = 0; k < p->width; k += 32) {
             if (p->width > 32768 && (k & 1023) == 0 && task->context->is_cancelled(task->context->cancellation_context)) return REDWOOD_CANCELLED;
-            __m256i lo = _mm256_cvtepi8_epi16(_mm_loadu_si128((const __m128i *)(input + k)));
-            __m256i hi = _mm256_cvtepi8_epi16(_mm_loadu_si128((const __m128i *)(input + k + 16)));
+            __m256i x = _mm256_loadu_si256((const __m256i *)(input + k));
+            __m256i magnitude = _mm256_abs_epi8(x);
             const int8_t *block = weight + k * 32;
+            if (k + 64 < p->width) {
+                for (size_t i = 0; i < 1024; i += 64) _mm_prefetch(block + 2048 + i, _MM_HINT_T0);
+            }
             for (size_t i = 0; i < 32; ++i) {
-                __m256i wlo = _mm256_cvtepi8_epi16(_mm_loadu_si128((const __m128i *)(block + i * 32)));
-                __m256i whi = _mm256_cvtepi8_epi16(_mm_loadu_si128((const __m128i *)(block + i * 32 + 16)));
-                sums[i] = _mm256_add_epi32(sums[i], _mm256_add_epi32(_mm256_madd_epi16(lo, wlo), _mm256_madd_epi16(hi, whi)));
+                __m256i w = _mm256_loadu_si256((const __m256i *)(block + i * 32));
+                __m256i signed_weight = _mm256_sign_epi8(w, x);
+                sums[i] = _mm256_add_epi32(sums[i], _mm256_madd_epi16(_mm256_maddubs_epi16(magnitude, signed_weight), _mm256_set1_epi16(1)));
             }
         }
-        for (size_t i = 0; i < 32; ++i) {
+        for (size_t i = 0; i < 32; i += 4) {
             size_t column = tile * 32 + i;
-            uint16_t bits;
-            memcpy(&bits, (const uint8_t *)task->weight + p->outputs * p->width + column * 2, sizeof(bits));
-            RedwoodValue value = {.f = (float)sum8(sums[i]) * (redwood_bf16(bits) * multiplier)};
+            __m128i total = reduce4(sums[i], sums[i + 1], sums[i + 2], sums[i + 3]);
+            const uint8_t *scales = (const uint8_t *)task->weight + p->outputs * p->width + column * 2;
+            __m128i bits = _mm_loadl_epi64((const __m128i *)scales);
+            __m128 scale = _mm_castsi128_ps(_mm_unpacklo_epi16(_mm_setzero_si128(), bits));
+            __m128 values = _mm_mul_ps(_mm_cvtepi32_ps(total), _mm_mul_ps(scale, _mm_set1_ps(multiplier)));
             size_t index = row * p->outputs + column;
-            if (p->output_dtype == REDWOOD_FP32) memcpy((uint8_t *)task->output + index * 4, &value.f, sizeof(value.f));
-            else redwood_store(task->output, index, p->output_dtype, value);
+            if (p->output_dtype == REDWOOD_FP32) {
+                memcpy((uint8_t *)task->output + index * 4, &values, sizeof(values));
+            } else {
+                float result[4];
+                _mm_storeu_ps(result, values);
+                for (size_t j = 0; j < 4; ++j) {
+                    redwood_store(task->output, index + j, p->output_dtype, (RedwoodValue){.f = result[j]});
+                }
+            }
         }
     }
     return REDWOOD_OK;

@@ -134,26 +134,35 @@ VECTOR static RedwoodStatus direct(void *opaque, size_t tile, size_t worker) {
     size_t row = tile / task->column_tiles;
     size_t first = tile % task->column_tiles * BLOCK_N;
     size_t end = p->columns - first < BLOCK_N ? p->columns : first + BLOCK_N;
-    for (size_t column = first; column < end; ++column) {
-        __m256 total = _mm256_setzero_ps();
-        size_t a = row * p->width, b = column * p->width;
+    size_t a = row * p->width;
+    for (size_t column = first; column < end;) {
+        size_t count = end - column >= 4 ? 4 : 1;
+        __m256 totals[4] = {0};
         size_t k = 0;
         for (; p->width - k >= 8; k += 8) {
             if ((k & 1023) == 0 && task->context->is_cancelled(task->context->cancellation_context)) {
                 return REDWOOD_CANCELLED;
             }
             __m256 x = widen8(task->input + (a + k) * 2);
-            __m256 w = widen8(task->weight + (b + k) * 2);
-            total = _mm256_fmadd_ps(x, w, total);
+            for (size_t i = 0; i < count; ++i) {
+                size_t b = (column + i) * p->width;
+                __m256 w = widen8(task->weight + (b + k) * 2);
+                totals[i] = _mm256_fmadd_ps(x, w, totals[i]);
+            }
         }
-        __m128 sum = _mm_add_ps(_mm256_castps256_ps128(total), _mm256_extractf128_ps(total, 1));
-        sum = _mm_hadd_ps(sum, sum);
-        float value = _mm_cvtss_f32(_mm_hadd_ps(sum, sum));
-        for (; k < p->width; ++k) {
-            value = fmaf(redwood_load(task->input, a + k, REDWOOD_BF16).f,
-                         redwood_load(task->weight, b + k, REDWOOD_BF16).f, value);
+        for (size_t i = 0; i < count; ++i) {
+            __m256 total = totals[i];
+            __m128 sum = _mm_add_ps(_mm256_castps256_ps128(total), _mm256_extractf128_ps(total, 1));
+            sum = _mm_hadd_ps(sum, sum);
+            float value = _mm_cvtss_f32(_mm_hadd_ps(sum, sum));
+            size_t b = (column + i) * p->width;
+            for (size_t j = k; j < p->width; ++j) {
+                value = fmaf(redwood_load(task->input, a + j, REDWOOD_BF16).f,
+                             redwood_load(task->weight, b + j, REDWOOD_BF16).f, value);
+            }
+            redwood_store(task->output, row * p->columns + column + i, REDWOOD_BF16, (RedwoodValue){.f = value});
         }
-        redwood_store(task->output, row * p->columns + column, REDWOOD_BF16, (RedwoodValue){.f = value});
+        column += count;
     }
     return task->context->is_cancelled(task->context->cancellation_context) ? REDWOOD_CANCELLED : REDWOOD_OK;
 }

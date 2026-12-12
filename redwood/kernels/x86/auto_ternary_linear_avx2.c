@@ -67,7 +67,7 @@ static RedwoodStatus requirements(const void *parameters, size_t *inputs, size_t
     return REDWOOD_OK;
 }
 
-#define AVX2 __attribute__((target("avx2")))
+#define AVX2 __attribute__((target("avx2,fma")))
 
 AVX2 static inline __m256 load8(const void *data, size_t index, uint32_t dtype) {
     if (dtype == REDWOOD_FP32) {
@@ -141,6 +141,49 @@ AVX2 static inline int32_t sum_products(__m256i products) {
     return _mm_cvtsi128_si32(_mm_hadd_epi32(sum, sum));
 }
 
+AVX2 static inline __m256i signed_pairs(const int8_t *codes, __m256i signs) {
+    __m256i values = _mm256_loadu_si256((const __m256i *)codes);
+    return _mm256_maddubs_epi16(_mm256_set1_epi8(1), _mm256_sign_epi8(values, signs));
+}
+
+AVX2 static inline __attribute__((always_inline)) RedwoodStatus project_groups(
+    const Task *task, size_t row, size_t rows, size_t column, size_t groups, float *totals
+) {
+    const Parameters *p = task->p;
+    const uint8_t *scales = task->weight + p->outputs * groups * LOWBIT_BYTES;
+    const __m256i mask = _mm256_set1_epi8(3);
+    const __m256i one = _mm256_set1_epi8(1);
+    for (size_t g = 0; g < p->width / LOWBIT_WIDTH; ++g) {
+        if ((g & 15) == 0 && task->context->is_cancelled(task->context->cancellation_context)) {
+            return REDWOOD_CANCELLED;
+        }
+        size_t block = column * groups + g;
+        __m256i packed = _mm256_loadu_si256((const __m256i *)(task->weight + block * LOWBIT_BYTES));
+        // A reserved 11 code has both bits set in the same pair.
+        __m256i invalid = _mm256_and_si256(packed, _mm256_srli_epi16(packed, 1));
+        if (!_mm256_testz_si256(invalid, _mm256_set1_epi8(0x55))) {
+            for (size_t r = 0; r < rows; ++r) {
+                totals[r] = NAN;
+            }
+            return REDWOOD_OK;
+        }
+        __m256i a = _mm256_sub_epi8(_mm256_and_si256(_mm256_srli_epi16(packed, 6), mask), one);
+        __m256i b = _mm256_sub_epi8(_mm256_and_si256(_mm256_srli_epi16(packed, 4), mask), one);
+        __m256i c = _mm256_sub_epi8(_mm256_and_si256(_mm256_srli_epi16(packed, 2), mask), one);
+        __m256i d = _mm256_sub_epi8(_mm256_and_si256(packed, mask), one);
+        uint16_t bits;
+        memcpy(&bits, scales + block * 2, sizeof(bits));
+        for (size_t r = 0; r < rows; ++r) {
+            const int8_t *x = task->codes + (row + r) * p->width + g * LOWBIT_WIDTH;
+            __m256i low = _mm256_add_epi16(signed_pairs(x, a), signed_pairs(x + 32, b));
+            __m256i high = _mm256_add_epi16(signed_pairs(x + 64, c), signed_pairs(x + 96, d));
+            __m256i products = _mm256_madd_epi16(_mm256_add_epi16(low, high), _mm256_set1_epi16(1));
+            totals[r] = fmaf((float)sum_products(products), redwood_bf16(bits), totals[r]);
+        }
+    }
+    return REDWOOD_OK;
+}
+
 AVX2 static RedwoodStatus project(void *opaque, size_t index, size_t worker) {
     (void)worker;
     const Task *task = opaque;
@@ -154,44 +197,23 @@ AVX2 static RedwoodStatus project(void *opaque, size_t index, size_t worker) {
     for (size_t column = first; column < end; ++column) {
         float totals[4] = {0};
         if (ordinary) {
-            for (size_t g = 0; g < groups; ++g) {
+            RedwoodStatus status = rows == 1 ? project_groups(task, row, 1, column, groups, totals) :
+                rows == 4 ? project_groups(task, row, 4, column, groups, totals) :
+                project_groups(task, row, rows, column, groups, totals);
+            if (status != REDWOOD_OK) {
+                return status;
+            }
+            size_t count = p->width % LOWBIT_WIDTH;
+            if (count) {
                 if (task->context->is_cancelled(task->context->cancellation_context)) {
                     return REDWOOD_CANCELLED;
                 }
+                size_t g = groups - 1;
                 size_t block = column * groups + g;
                 const uint8_t *packed = task->weight + block * LOWBIT_BYTES;
-                size_t count = p->width - g * 128 < 128 ? p->width - g * 128 : 128;
                 int32_t sums[4] = {0};
                 bool invalid = false;
-                size_t k = 0;
-                if (count >= 32) {
-                    __m256i packed_codes = _mm256_loadu_si256((const __m256i *)packed);
-                    __m256i mask = _mm256_set1_epi8(3);
-                    __m256i one = _mm256_set1_epi8(1);
-                    __m256i weights[] = {
-                        _mm256_srli_epi16(packed_codes, 6), _mm256_srli_epi16(packed_codes, 4),
-                        _mm256_srli_epi16(packed_codes, 2), packed_codes
-                    };
-                    __m256i products[4] = {0};
-                    for (; count - k >= 32; k += 32) {
-                        __m256i code = _mm256_and_si256(weights[k / 32], mask);
-                        if (_mm256_movemask_epi8(_mm256_cmpeq_epi8(code, mask))) {
-                            invalid = true;
-                            break;
-                        }
-                        __m256i sign = _mm256_sub_epi8(code, one);
-                        for (size_t r = 0; r < rows; ++r) {
-                            const int8_t *source = task->codes + (row + r) * p->width + g * 128 + k;
-                            __m256i x = _mm256_loadu_si256((const __m256i *)source);
-                            __m256i pairs = _mm256_maddubs_epi16(one, _mm256_sign_epi8(x, sign));
-                            products[r] = _mm256_add_epi32(products[r], _mm256_madd_epi16(pairs, _mm256_set1_epi16(1)));
-                        }
-                    }
-                    for (size_t r = 0; r < rows; ++r) {
-                        sums[r] = sum_products(products[r]);
-                    }
-                }
-                for (; !invalid && k < count; ++k) {
+                for (size_t k = 0; k < count; ++k) {
                     int32_t code = (packed[k % 32] >> (6 - 2 * (k / 32))) & 3;
                     if (code == 3) {
                         invalid = true;
@@ -300,6 +322,6 @@ REDWOOD_KERNEL const RedwoodParameterSchema *redwood_x86_auto_ternary_linear_par
 }
 
 REDWOOD_KERNEL const RedwoodCapabilities *redwood_x86_auto_ternary_linear_capabilities(void) {
-    static const RedwoodCapabilities caps = {REDWOOD_KERNEL_ABI_VERSION, REDWOOD_CAP_LIBM | REDWOOD_CAP_X86_AVX2};
+    static const RedwoodCapabilities caps = {REDWOOD_KERNEL_ABI_VERSION, REDWOOD_CAP_LIBM | REDWOOD_CAP_X86_AVX2 | REDWOOD_CAP_X86_FMA};
     return &caps;
 }

@@ -240,6 +240,58 @@ static RedwoodStatus bf16_decode(void *opaque, size_t tile, size_t worker) {
     return task->context->is_cancelled(task->context->cancellation_context) ? REDWOOD_CANCELLED : REDWOOD_OK;
 }
 
+DENSE_FAST static inline __attribute__((always_inline)) RedwoodStatus project_rows(
+    const Task *task, size_t row, size_t rows, size_t first, size_t end,
+    size_t batch, size_t a_base, size_t b_base, uint32_t input_type, uint32_t weight_type) {
+    const Parameters *p = task->p;
+    for (size_t column = first; column < end; column += 2) {
+        size_t second = column + 1 < end ? column + 1 : column;
+        __m256 a0 = _mm256_setzero_ps(), a1 = a0, b0 = a0, b1 = a0, c0 = a0, c1 = a0, d0 = a0, d1 = a0;
+        size_t k = 0;
+        for (; p->k - k >= 8; k += 8) {
+            if ((k & 1023) == 0 && task->context->is_cancelled(task->context->cancellation_context)) {
+                return REDWOOD_CANCELLED;
+            }
+            __m256 w0 = fast_load8(task->weight, b_base + column * p->b_col_stride + k, weight_type);
+            __m256 w1 = fast_load8(task->weight, b_base + second * p->b_col_stride + k, weight_type);
+            __m256 x = fast_load8(task->input, a_base + k, input_type);
+            a0 = _mm256_fmadd_ps(x, w0, a0);
+            a1 = _mm256_fmadd_ps(x, w1, a1);
+            if (rows > 1) {
+                x = fast_load8(task->input, a_base + p->a_row_stride + k, input_type);
+                b0 = _mm256_fmadd_ps(x, w0, b0);
+                b1 = _mm256_fmadd_ps(x, w1, b1);
+            }
+            if (rows > 2) {
+                x = fast_load8(task->input, a_base + 2 * p->a_row_stride + k, input_type);
+                c0 = _mm256_fmadd_ps(x, w0, c0);
+                c1 = _mm256_fmadd_ps(x, w1, c1);
+            }
+            if (rows > 3) {
+                x = fast_load8(task->input, a_base + 3 * p->a_row_stride + k, input_type);
+                d0 = _mm256_fmadd_ps(x, w0, d0);
+                d1 = _mm256_fmadd_ps(x, w1, d1);
+            }
+        }
+        float sums[4][2] = {{sum8(a0), sum8(a1)}, {sum8(b0), sum8(b1)}, {sum8(c0), sum8(c1)}, {sum8(d0), sum8(d1)}};
+        for (; k < p->k; ++k) {
+            for (size_t r = 0; r < rows; ++r) {
+                float x = redwood_load(task->input, a_base + r * p->a_row_stride + k, input_type).f;
+                sums[r][0] += x * redwood_load(task->weight, b_base + column * p->b_col_stride + k, weight_type).f;
+                sums[r][1] += x * redwood_load(task->weight, b_base + second * p->b_col_stride + k, weight_type).f;
+            }
+        }
+        for (size_t r = 0; r < rows; ++r) {
+            size_t index = (batch * p->m + row + r) * p->n;
+            store(task, index + column, column, sums[r][0], 0);
+            if (second != column) {
+                store(task, index + second, second, sums[r][1], 0);
+            }
+        }
+    }
+    return task->context->is_cancelled(task->context->cancellation_context) ? REDWOOD_CANCELLED : REDWOOD_OK;
+}
+
 DENSE_FAST static RedwoodStatus fast_dense_project(void *opaque, size_t tile, size_t worker) {
     (void)worker;
     const Task *task = opaque;
@@ -252,52 +304,18 @@ DENSE_FAST static RedwoodStatus fast_dense_project(void *opaque, size_t tile, si
     size_t first = tile % column_tiles * 32, end = p->n - first < 32 ? p->n : first + 32;
     size_t a_base = redwood_offset(batch, p->rank, p->batch_shape, p->a_batch_strides) + row * p->a_row_stride;
     size_t b_base = redwood_offset(batch, p->rank, p->batch_shape, p->b_batch_strides);
-    for (size_t column = first; column < end; column += 2) {
-        size_t second = column + 1 < end ? column + 1 : column;
-        __m256 a0 = _mm256_setzero_ps(), a1 = a0, b0 = a0, b1 = a0, c0 = a0, c1 = a0, d0 = a0, d1 = a0;
-        size_t k = 0;
-        for (; p->k - k >= 8; k += 8) {
-            if ((k & 1023) == 0 && task->context->is_cancelled(task->context->cancellation_context)) {
-                return REDWOOD_CANCELLED;
-            }
-            __m256 w0 = fast_load8(task->weight, b_base + column * p->b_col_stride + k, p->b_dtype);
-            __m256 w1 = fast_load8(task->weight, b_base + second * p->b_col_stride + k, p->b_dtype);
-            __m256 x = fast_load8(task->input, a_base + k, p->a_dtype);
-            a0 = _mm256_fmadd_ps(x, w0, a0);
-            a1 = _mm256_fmadd_ps(x, w1, a1);
-            if (rows > 1) {
-                x = fast_load8(task->input, a_base + p->a_row_stride + k, p->a_dtype);
-                b0 = _mm256_fmadd_ps(x, w0, b0);
-                b1 = _mm256_fmadd_ps(x, w1, b1);
-            }
-            if (rows > 2) {
-                x = fast_load8(task->input, a_base + 2 * p->a_row_stride + k, p->a_dtype);
-                c0 = _mm256_fmadd_ps(x, w0, c0);
-                c1 = _mm256_fmadd_ps(x, w1, c1);
-            }
-            if (rows > 3) {
-                x = fast_load8(task->input, a_base + 3 * p->a_row_stride + k, p->a_dtype);
-                d0 = _mm256_fmadd_ps(x, w0, d0);
-                d1 = _mm256_fmadd_ps(x, w1, d1);
-            }
+    if (p->a_dtype == REDWOOD_BF16 && p->b_dtype == REDWOOD_FP32) {
+        if (rows == 4) {
+            return project_rows(task, row, 4, first, end, batch, a_base, b_base, REDWOOD_BF16, REDWOOD_FP32);
         }
-        float sums[4][2] = {{sum8(a0), sum8(a1)}, {sum8(b0), sum8(b1)}, {sum8(c0), sum8(c1)}, {sum8(d0), sum8(d1)}};
-        for (; k < p->k; ++k) {
-            for (size_t r = 0; r < rows; ++r) {
-                float x = redwood_load(task->input, a_base + r * p->a_row_stride + k, p->a_dtype).f;
-                sums[r][0] += x * redwood_load(task->weight, b_base + column * p->b_col_stride + k, p->b_dtype).f;
-                sums[r][1] += x * redwood_load(task->weight, b_base + second * p->b_col_stride + k, p->b_dtype).f;
-            }
-        }
-        for (size_t r = 0; r < rows; ++r) {
-            size_t index = (batch * p->m + row + r) * p->n;
-            store(task, index + column, column, sums[r][0], 0);
-            if (second != column) {
-                store(task, index + second, second, sums[r][1], 0);
-            }
+        if (rows == 1) {
+            return project_rows(task, row, 1, first, end, batch, a_base, b_base, REDWOOD_BF16, REDWOOD_FP32);
         }
     }
-    return task->context->is_cancelled(task->context->cancellation_context) ? REDWOOD_CANCELLED : REDWOOD_OK;
+    if (rows == 4 && p->a_dtype == REDWOOD_BF16 && p->b_dtype == REDWOOD_BF16) {
+        return project_rows(task, row, 4, first, end, batch, a_base, b_base, REDWOOD_BF16, REDWOOD_BF16);
+    }
+    return project_rows(task, row, rows, first, end, batch, a_base, b_base, p->a_dtype, p->b_dtype);
 }
 
 #if MODE == 3

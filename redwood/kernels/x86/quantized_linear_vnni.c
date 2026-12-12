@@ -86,9 +86,22 @@ AVX2 static RedwoodStatus row_sum(void *opaque, size_t row, size_t worker) {
     const LinearParameters *p = task->params;
     __m256i sum = _mm256_setzero_si256(), ones = _mm256_set1_epi8(1);
     size_t k = 0;
-    for (; p->width - k >= 32; k += 32) {
-        if ((k & 4095) == 0 && task->context->is_cancelled(task->context->cancellation_context)) return REDWOOD_CANCELLED;
-        sum = _mm256_dpbusd_avx_epi32(sum, ones, _mm256_loadu_si256((const __m256i *)(task->codes + row * p->width + k)));
+    const int8_t *input = task->codes + row * p->width;
+    while (p->width - k >= 32) {
+        if (task->context->is_cancelled(task->context->cancellation_context)) {
+            return REDWOOD_CANCELLED;
+        }
+        size_t end = p->width - k < 4096 ? p->width : k + 4096;
+        __m256i other = _mm256_setzero_si256();
+        for (; end - k >= 64; k += 64) {
+            sum = _mm256_dpbusd_avx_epi32(sum, ones, _mm256_loadu_si256((const __m256i *)(input + k)));
+            other = _mm256_dpbusd_avx_epi32(other, ones, _mm256_loadu_si256((const __m256i *)(input + k + 32)));
+        }
+        sum = _mm256_add_epi32(sum, other);
+        if (end - k >= 32) {
+            sum = _mm256_dpbusd_avx_epi32(sum, ones, _mm256_loadu_si256((const __m256i *)(input + k)));
+            k += 32;
+        }
     }
     int32_t total = sum8(sum);
     for (; k < p->width; ++k) {
@@ -119,13 +132,10 @@ AVX2 static __m256i dot(__m256i sum, __m256i w0, __m256i w1, __m256i w2, __m256i
     return _mm256_dpbusd_avx_epi32(sum, w3, _mm256_loadu_si256((const __m256i *)(input + 96)));
 }
 
-AVX2 static RedwoodStatus prefill(void *opaque, size_t tile, size_t worker) {
-    (void)worker;
-    const LinearTask *task = opaque;
+AVX2 static inline __attribute__((always_inline)) RedwoodStatus prefill_rows(
+    const LinearTask *task, size_t row, size_t column, size_t rows
+) {
     const LinearParameters *p = task->params;
-    size_t tiles = p->outputs / 16 + (p->outputs % 16 != 0);
-    size_t row = (tile / tiles) * 8, column = (tile % tiles) * 16;
-    size_t rows = p->tokens - row < 8 ? p->tokens - row : 8;
     size_t end = p->outputs - column < 16 ? p->outputs : column + 16;
     const int8_t *x0 = task->codes + row * p->width;
     const int8_t *x1 = rows > 1 ? x0 + p->width : x0;
@@ -167,6 +177,18 @@ AVX2 static RedwoodStatus prefill(void *opaque, size_t tile, size_t worker) {
         if (rows > 7) store(task, row + 7, column, s7);
     }
     return REDWOOD_OK;
+}
+
+AVX2 static RedwoodStatus prefill(void *opaque, size_t tile, size_t worker) {
+    (void)worker;
+    const LinearTask *task = opaque;
+    const LinearParameters *p = task->params;
+    size_t tiles = p->outputs / 16 + (p->outputs % 16 != 0);
+    size_t row = (tile / tiles) * 8, column = (tile % tiles) * 16;
+    if (p->tokens - row >= 8) {
+        return prefill_rows(task, row, column, 8);
+    }
+    return prefill_rows(task, row, column, p->tokens - row);
 }
 
 AVX2 static __m256i decode_dot(__m256i sum, __m256i packed, __m256i x0, __m256i x1, __m256i x2, __m256i x3) {

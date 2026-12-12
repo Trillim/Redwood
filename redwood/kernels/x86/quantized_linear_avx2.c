@@ -79,21 +79,36 @@ AVX2 static int32_t sum_ints(__m256i value) {
     return _mm_cvtsi128_si32(_mm_hadd_epi32(sum, sum));
 }
 
+AVX2 static inline __m128i reduce_four(__m256i a, __m256i b, __m256i c, __m256i d) {
+    const __m256i ones = _mm256_set1_epi16(1);
+    __m256i ab = _mm256_hadd_epi32(_mm256_madd_epi16(a, ones), _mm256_madd_epi16(b, ones));
+    __m256i cd = _mm256_hadd_epi32(_mm256_madd_epi16(c, ones), _mm256_madd_epi16(d, ones));
+    __m256i sums = _mm256_hadd_epi32(ab, cd);
+    return _mm_add_epi32(_mm256_castsi256_si128(sums), _mm256_extracti128_si256(sums, 1));
+}
+
 AVX2 static RedwoodStatus activation_sum(const LinearTask *task, size_t row, int64_t *result) {
     const LinearParameters *p = task->params;
     const __m256i ones8 = _mm256_set1_epi8(1);
     const __m256i ones16 = _mm256_set1_epi16(1);
     int64_t sum = 0;
     size_t k = 0;
-    for (; p->width - k >= 32; k += 32) {
-        if ((k & 1023) == 0 && task->context->is_cancelled(task->context->cancellation_context)) {
+    const int8_t *input = task->codes + row * p->width;
+    while (p->width - k >= 32) {
+        if (task->context->is_cancelled(task->context->cancellation_context)) {
             return REDWOOD_CANCELLED;
         }
-        __m256i codes = _mm256_loadu_si256((const __m256i *)(task->codes + row * p->width + k));
-        sum += sum_ints(_mm256_madd_epi16(_mm256_maddubs_epi16(ones8, codes), ones16));
+        size_t end = p->width - k < 4096 ? p->width : k + 4096;
+        __m256i partial = _mm256_setzero_si256();
+        // At most 128 signed byte pairs per lane, including -128.
+        for (; end - k >= 32; k += 32) {
+            __m256i codes = _mm256_loadu_si256((const __m256i *)(input + k));
+            partial = _mm256_add_epi16(partial, _mm256_maddubs_epi16(ones8, codes));
+        }
+        sum += sum_ints(_mm256_madd_epi16(partial, ones16));
     }
     for (; k < p->width; ++k) {
-        sum += task->codes[row * p->width + k];
+        sum += input[k];
     }
     *result = sum;
     return REDWOOD_OK;
@@ -145,7 +160,6 @@ AVX2 static RedwoodStatus decode(void *task_context, size_t task_index, size_t w
     size_t packed_row = p->width / 4;
     const int8_t *input = task->codes;
     float multiplier = task->gamma / task->scales[0];
-    const __m256i ones16 = _mm256_set1_epi16(1);
     int64_t row_sum = task->decode_sum;
     for (size_t column = begin; column < end; column += 4) {
         if (!poll_inner && column != begin && ((column - begin) & 31) == 0 &&
@@ -185,10 +199,11 @@ AVX2 static RedwoodStatus decode(void *task_context, size_t task_index, size_t w
                 dp3 = _mm256_add_epi16(dp3, packed_dot(
                     _mm256_loadu_si256((const __m256i *)(w3 + k / 4)), y0, y1, y2, y3));
             }
-            sum0 += sum_ints(_mm256_madd_epi16(dp0, ones16));
-            sum1 += sum_ints(_mm256_madd_epi16(dp1, ones16));
-            sum2 += sum_ints(_mm256_madd_epi16(dp2, ones16));
-            sum3 += sum_ints(_mm256_madd_epi16(dp3, ones16));
+            __m128i partial = reduce_four(dp0, dp1, dp2, dp3);
+            sum0 += _mm_cvtsi128_si32(partial);
+            sum1 += _mm_extract_epi32(partial, 1);
+            sum2 += _mm_extract_epi32(partial, 2);
+            sum3 += _mm_extract_epi32(partial, 3);
         }
         store(task, column, sum0 - row_sum, multiplier);
         if (lanes > 1) {
@@ -236,7 +251,6 @@ AVX2 static RedwoodStatus project(void *task_context, size_t task_index, size_t 
     const int8_t *x2 = rows > 2 ? x1 + stride : x1;
     const int8_t *x3 = rows > 3 ? x2 + stride : x2;
     const __m256i mask = _mm256_set1_epi8(3);
-    const __m256i ones16 = _mm256_set1_epi16(1);
     int64_t row_sums[4];
     float multipliers[4];
     for (size_t row = 0; row < rows; ++row) {
@@ -283,10 +297,11 @@ AVX2 static RedwoodStatus project(void *task_context, size_t task_index, size_t 
                     dp3 = _mm256_add_epi16(dp3, prefill_dot(c0, c1, c2, c3, x3 + k));
                 }
             }
-            sum0 += sum_ints(_mm256_madd_epi16(dp0, ones16));
-            sum1 += sum_ints(_mm256_madd_epi16(dp1, ones16));
-            sum2 += sum_ints(_mm256_madd_epi16(dp2, ones16));
-            sum3 += sum_ints(_mm256_madd_epi16(dp3, ones16));
+            __m128i partial = reduce_four(dp0, dp1, dp2, dp3);
+            sum0 += _mm_cvtsi128_si32(partial);
+            sum1 += _mm_extract_epi32(partial, 1);
+            sum2 += _mm_extract_epi32(partial, 2);
+            sum3 += _mm_extract_epi32(partial, 3);
         }
         const int64_t sums[4] = {sum0, sum1, sum2, sum3};
         for (size_t lane = 0; lane < rows; ++lane) {

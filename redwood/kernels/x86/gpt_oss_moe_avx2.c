@@ -107,21 +107,24 @@ static inline bool load_activation(const void *data, size_t offset, uint32_t dty
 
 __attribute__((target("avx2"))) static inline __m256i decode_mxfp4(const uint8_t *codes) {
     const __m128i table = _mm_setr_epi8(0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12);
-    const __m128i mask = _mm_set1_epi8(15);
-    __m128i packed = _mm_loadu_si128((const __m128i *)codes);
-    __m128i low = _mm_shuffle_epi8(table, _mm_and_si128(packed, mask));
-    __m128i high = _mm_shuffle_epi8(table, _mm_and_si128(_mm_srli_epi16(packed, 4), mask));
-    return _mm256_set_m128i(_mm_unpackhi_epi8(low, high), _mm_unpacklo_epi8(low, high));
+    __m256i packed = _mm256_broadcastsi128_si256(_mm_loadu_si128((const __m128i *)codes));
+    __m256i nibbles = _mm256_blend_epi32(packed, _mm256_srli_epi16(packed, 4), 0xf0);
+    return _mm256_shuffle_epi8(_mm256_broadcastsi128_si256(table), _mm256_and_si256(nibbles, _mm256_set1_epi8(15)));
 }
 
-__attribute__((target("avx2"))) static inline int32_t dot_mxfp4_q8(__m256i weights, __m256i magnitudes,
-                                                                  const int8_t *x) {
-    __m256i activation = _mm256_loadu_si256((const __m256i *)x);
-    __m256i products = _mm256_maddubs_epi16(magnitudes, _mm256_sign_epi8(activation, weights));
-    __m256i sums = _mm256_madd_epi16(products, _mm256_set1_epi16(1));
-    __m128i sum = _mm_add_epi32(_mm256_castsi256_si128(sums), _mm256_extracti128_si256(sums, 1));
-    sum = _mm_hadd_epi32(sum, sum);
-    return _mm_cvtsi128_si32(_mm_hadd_epi32(sum, sum));
+__attribute__((target("avx2"))) static inline __m256i products(__m256i weights, __m256i activation) {
+    return _mm256_maddubs_epi16(_mm256_abs_epi8(weights), _mm256_sign_epi8(activation, weights));
+}
+
+__attribute__((target("avx2"))) static inline __m128 dot4(
+    __m256i w0, __m256i w1, __m256i w2, __m256i w3, const int8_t *codes
+) {
+    __m256i x = _mm256_loadu_si256((const __m256i *)codes);
+    /* Eight products fit in int16 (8 * 12 * 127). Widen before combining both halves. */
+    __m256i a = _mm256_hadd_epi16(products(w0, x), products(w1, x));
+    __m256i b = _mm256_hadd_epi16(products(w2, x), products(w3, x));
+    __m256i sums = _mm256_madd_epi16(_mm256_hadd_epi16(a, b), _mm256_set1_epi16(1));
+    return _mm_cvtepi32_ps(_mm_add_epi32(_mm256_castsi256_si128(sums), _mm256_extracti128_si256(sums, 1)));
 }
 
 static bool default_floating_point(void) {
@@ -158,7 +161,8 @@ static bool quantize_q8_group(const void *data, size_t offset, uint32_t dtype, R
         float rounded = values[i] * inverse + 12582912.0f;
         uint32_t integer;
         memcpy(&integer, &rounded, sizeof(integer));
-        output->codes[i] = (int8_t)((int32_t)(integer & UINT32_C(0x007fffff)) - INT32_C(0x00400000));
+        /* Match the low and high nibble halves of decode_mxfp4. */
+        output->codes[i / 2 + (i % 2) * 16] = (int8_t)((int32_t)(integer & UINT32_C(0x007fffff)) - INT32_C(0x00400000));
     }
     return true;
 }
@@ -184,30 +188,37 @@ static RedwoodStatus project_int8(
         size_t route = p->a_route_stride == 0 ? 0 : items[row] % p->routes;
         activation[row] = task->quantized + (token * rows_per_token + route) * groups;
     }
-    for (size_t column = first; column < end; ++column) {
+    /* Both projection widths and tile widths are multiples of four. */
+    for (size_t column = first; column < end; column += 4) {
         size_t block = (expert * p->n + column) * groups;
-        float sums[ROUTED_ROWS] = {0}, partials[ROUTED_ROWS] = {0};
+        __m128 sums[ROUTED_ROWS] = {0}, partials[ROUTED_ROWS];
         for (size_t group = 0; group < groups; ++group) {
             if ((group & 31) == 0 && context->is_cancelled(context->cancellation_context)) {
                 return REDWOOD_CANCELLED;
             }
-            __m256i weights = decode_mxfp4(task->weight + (block + group) * 16);
-            __m256i magnitudes = _mm256_abs_epi8(weights);
-            float weight_scale = redwood_mxfp4_scale(task->scales[block + group]) * 0.5f;
+            const uint8_t *codes = task->weight + (block + group) * 16;
+            __m256i w0 = decode_mxfp4(codes);
+            __m256i w1 = decode_mxfp4(codes + 16 * groups);
+            __m256i w2 = decode_mxfp4(codes + 32 * groups);
+            __m256i w3 = decode_mxfp4(codes + 48 * groups);
+            const uint8_t *scales = task->scales + block + group;
+            __m128i exponents = _mm_setr_epi32(scales[0], scales[groups], scales[2 * groups], scales[3 * groups]);
+            __m128 weight_scale = _mm_castsi128_ps(_mm_slli_epi32(_mm_sub_epi32(exponents, _mm_set1_epi32(1)), 23));
             for (size_t row = 0; row < rows; ++row) {
                 const RoutedQ8 *x = activation[row] + group;
-                int32_t dot = dot_mxfp4_q8(weights, magnitudes, x->codes);
-                float scale = weight_scale * x->scale;
+                __m128 dot = dot4(w0, w1, w2, w3, x->codes);
+                __m128 scale = _mm_mul_ps(weight_scale, _mm_set1_ps(x->scale));
+                __m128 scaled = _mm_mul_ps(scale, dot);
                 if ((group & 1) == 0) {
-                    partials[row] = scale * (float)dot;
+                    partials[row] = scaled;
                 } else {
-                    sums[row] += multiply_add(scale, (float)dot, partials[row]);
+                    sums[row] = _mm_add_ps(sums[row], _mm_add_ps(scaled, partials[row]));
                 }
             }
         }
         for (size_t row = 0; row < rows; ++row) {
-            float result = groups % 2 == 0 ? sums[row] : sums[row] + partials[row];
-            memcpy((uint8_t *)task->output + (items[row] * p->n + column) * sizeof(result), &result, sizeof(result));
+            __m128 result = groups % 2 == 0 ? sums[row] : _mm_add_ps(sums[row], partials[row]);
+            _mm_storeu_ps((float *)task->output + items[row] * p->n + column, result);
         }
     }
     return REDWOOD_OK;
