@@ -75,6 +75,42 @@ static RedwoodStatus requirements(const void *parameters, size_t *inputs, size_t
     return REDWOOD_OK;
 }
 
+#define TRANSPOSE_COLUMNS 128
+
+static RedwoodStatus add_transposed(void *opaque, size_t tile, size_t worker) {
+    (void)worker;
+    const Task *task = opaque;
+    if (task->context->is_cancelled(task->context->cancellation_context)) return REDWOOD_CANCELLED;
+    size_t rows = task->p->shape[0], columns = task->p->shape[1];
+    size_t row = tile % (rows / 4) * 4;
+    size_t col = tile / (rows / 4) * TRANSPOSE_COLUMNS;
+    size_t end = columns - col < TRANSPOSE_COLUMNS ? columns : col + TRANSPOSE_COLUMNS;
+    const float *a = task->a, *b = task->b;
+    float *output = task->output;
+    for (; end - col >= 4; col += 4) {
+        const float *x = a + col * rows + row;
+        float32x4x2_t lo = vtrnq_f32(vld1q_f32(x), vld1q_f32(x + rows));
+        float32x4x2_t hi = vtrnq_f32(vld1q_f32(x + 2 * rows), vld1q_f32(x + 3 * rows));
+        float32x4_t block[] = {
+            vcombine_f32(vget_low_f32(lo.val[0]), vget_low_f32(hi.val[0])),
+            vcombine_f32(vget_low_f32(lo.val[1]), vget_low_f32(hi.val[1])),
+            vcombine_f32(vget_high_f32(lo.val[0]), vget_high_f32(hi.val[0])),
+            vcombine_f32(vget_high_f32(lo.val[1]), vget_high_f32(hi.val[1])),
+        };
+        for (size_t r = 0; r < 4; ++r) {
+            size_t i = (row + r) * columns + col;
+            vst1q_f32(output + i, vaddq_f32(block[r], vld1q_f32(b + i)));
+        }
+    }
+    for (; col < end; ++col) {
+        for (size_t r = row; r < row + 4; ++r) {
+            size_t i = r * columns + col;
+            output[i] = a[col * rows + r] + b[i];
+        }
+    }
+    return REDWOOD_OK;
+}
+
 static RedwoodStatus apply(void *opaque, size_t tile, size_t worker) {
     (void)worker;
     const Task *task = opaque;
@@ -142,6 +178,13 @@ REDWOOD_KERNEL RedwoodStatus redwood_neon_add(
     bool flat = (a_contiguous || a_span == 1) && (b_contiguous || b_span == 1);
     Task task = {outputs[0], inputs[0], inputs[1], p, context, flat,
                  a_contiguous ? 1 : 0, b_contiguous ? 1 : 0};
+    if (p->dtype == REDWOOD_FP32 && p->rank == 2 && p->shape[0] % 4 == 0 &&
+        p->a_strides[0] == 1 && p->a_strides[1] == p->shape[0] && b_contiguous &&
+        (((uintptr_t)task.a | (uintptr_t)task.b | (uintptr_t)task.output) & 3) == 0) {
+        size_t columns = p->shape[1];
+        size_t tiles = p->shape[0] / 4 * (columns / TRANSPOSE_COLUMNS + (columns % TRANSPOSE_COLUMNS != 0));
+        return context->thread_pool->run(context->thread_pool->context, tiles, add_transposed, &task);
+    }
     size_t tiles = p->count / 4096 + (p->count % 4096 != 0);
     if (p->count <= 16384) {
         for (size_t tile = 0; tile < tiles; ++tile) {
