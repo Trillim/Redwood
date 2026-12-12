@@ -105,7 +105,7 @@ static inline float4 load_block(
     return float4(codes) - 8.0f;
 }
 
-template<uint type>
+template<uint type, uint lanes_per_output = 32>
 kernel void project_vector(
     device const char *x [[buffer(0)]],
     device const uchar *weight [[buffer(1)]],
@@ -116,43 +116,42 @@ kernel void project_vector(
     uint2 id [[thread_position_in_grid]],
     ushort lane [[thread_index_in_simdgroup]]
 ) {
-    uint column = id.x / 32;
+    uint column = id.x / lanes_per_output;
+    if (column >= p.outputs) return;
+    lane %= lanes_per_output;
     uint row = id.y;
     x += size_t(row) * p.width;
     float result;
-    if (type == MAT_TERNARY) {
-        uint pitch = (p.width + 127) / 128 * 32;
-        auto w = weight + size_t(column) * pitch;
-        int4 sum = 0;
-        uint4 invalid = 0;
-        // Each packed byte holds four values spaced 32 columns apart.
-        for (uint block = lane; block < (p.width / 128) * 8; block += 32) {
-            uint k = (block / 8) * 128 + (block % 8) * 4;
-            uint4 codes = uint4(*reinterpret_cast<device const packed_uchar4 *>(w + block * 4));
-            invalid |= codes & (codes >> 1) & 0x55u;
-            for (uint j = 0; j < 4; ++j) {
-                sum += load_codes(x + k + 32 * j) * (int4((codes >> (6 - j * 2)) & 3) - 1);
-            }
-        }
-        int total = sum.x + sum.y + sum.z + sum.w;
-        for (uint k = p.width / 128 * 128 + lane; k < p.width; k += 32) {
-            int code = (w[(k / 128) * 32 + lane] >> (6 - (k % 128) / 32 * 2)) & 3;
-            invalid.x |= uint(code == 3);
-            total += int(x[k]) * (code - 1);
-        }
-        if (any(invalid != 0)) atomic_store_explicit(error, 1, memory_order_relaxed);
-        result = precise::divide(float(simd_sum(total)) * matrix_scale(weight, p), scales[row]);
-    } else if (type == ROW_INT8) {
+    if (type == ROW_INT8) {
         auto w = reinterpret_cast<device const char *>(weight) + size_t(column) * p.width;
         auto factors = weight + size_t(p.outputs) * p.width;
-        int4 sum = 0;
-        for (uint k = 4 * lane; k + 3 < p.width; k += 128) {
-            sum += load_codes(x + k) * load_codes(w + k);
+        // At most 1024 terms contribute to each lane component, so the
+        // INT8 products and these partial sums fit exactly in FP32.
+        float4 sum = 0;
+        if (p.width % 16 == 0) {
+            for (uint start = 16 * lane; start < p.width; start += 16 * lanes_per_output) {
+                #pragma clang loop unroll(full)
+                for (uint i = 0; i < 4; ++i) {
+                    uint k = start + 4 * i;
+                    sum += float4(load_codes(x + k)) * float4(load_codes(w + k));
+                }
+            }
+        } else {
+            for (uint k = 4 * lane; k + 3 < p.width; k += 4 * lanes_per_output) {
+                sum += float4(load_codes(x + k)) * float4(load_codes(w + k));
+            }
         }
-        int total = sum.x + sum.y + sum.z + sum.w;
+        int total = int(sum.x) + int(sum.y) + int(sum.z) + int(sum.w);
         uint k = (p.width & ~3u) + lane;
         if (k < p.width) total += int(x[k]) * int(w[k]);
-        result = float(simd_sum(total)) * (bf16_scale(factors, column) * precise::divide(1.0f, scales[row]));
+        if (lanes_per_output == 32) {
+            total = simd_sum(total);
+        } else {
+            for (ushort shift = lanes_per_output / 2; shift; shift /= 2) {
+                total += simd_shuffle_xor(total, shift);
+            }
+        }
+        result = float(total) * (bf16_scale(factors, column) * precise::divide(1.0f, scales[row]));
     } else {
         float sum = 0;
         // Decode 32 values per lane so paired nibbles and the group scale are reused.
@@ -163,14 +162,14 @@ kernel void project_vector(
                 uint offset = (part % lanes) * 4;
                 size_t block = size_t(column) * p.groups + part / lanes;
                 uint k = (part / lanes) * group_width<type> + offset;
-                float partial = 0;
+                float4 partial = 0;
                 #pragma clang loop unroll(full)
                 for (uint i = 0; i < 8; ++i) {
                     float4 a = float4(load_codes(x + k + i * stride));
                     float4 b = load_block<type>(weight, p, block, offset + i * stride);
-                    partial += dot(a, b);
+                    partial += a * b;
                 }
-                sum += partial * group_scale<type>(weight, p, block);
+                sum += (partial.x + partial.y + partial.z + partial.w) * group_scale<type>(weight, p, block);
             }
         } else {
             for (uint k = lane * 4; k < p.width; k += 128) {
@@ -192,6 +191,74 @@ kernel void project_vector(
     }
     if (!lane) store_value(out, size_t(row) * p.outputs + column, p.output_dtype, result);
 }
+
+template<uint columns_per_simd, typename CodeVector>
+kernel void project_ternary(
+    device const char *x [[buffer(0)]],
+    device const uchar *weight [[buffer(1)]],
+    device const float *scales [[buffer(2)]],
+    device uchar *out [[buffer(3)]],
+    constant ProjectionLayout &p [[buffer(4)]],
+    device atomic_uint *error [[buffer(5)]],
+    uint2 id [[thread_position_in_grid]],
+    ushort lane [[thread_index_in_simdgroup]]
+) {
+    uint column = (id.x / 32) * columns_per_simd;
+    if (column >= p.outputs) return;
+    uint pitch = ((p.width + 127) / 128) * 32;
+    uint row = id.y;
+    x += size_t(row) * p.width;
+    auto weights = weight + size_t(column) * pitch;
+    CodeVector sums[columns_per_simd] = {};
+    uint invalid = 0;
+    // Share four activation vectors across several packed output rows.
+    uint blocks = (p.width / 128) * 8;
+    for (uint block = lane; block < blocks; block += 32) {
+        uint k = (block / 8) * 128 + (block % 8) * 4;
+        CodeVector activations[4];
+        #pragma clang loop unroll(full)
+        for (uint j = 0; j < 4; ++j) {
+            activations[j] = CodeVector(load_codes(x + k + 32 * j));
+        }
+        #pragma clang loop unroll(full)
+        for (uint c = 0; c < columns_per_simd; ++c) {
+            auto packed = reinterpret_cast<device const packed_uchar4 *>(weights + size_t(c) * pitch);
+            uint bits = as_type<uint>(packed[block]);
+            invalid |= bits & (bits >> 1) & 0x55555555u;
+            #pragma clang loop unroll(full)
+            for (uint j = 0; j < 4; ++j) {
+                uchar4 codes = as_type<uchar4>((bits >> (6 - 2 * j)) & 0x03030303u);
+                sums[c] += activations[j] * (CodeVector(codes) - 1);
+            }
+        }
+    }
+    int tail = 0;
+    if (columns_per_simd == 1) {
+        for (uint k = p.width / 128 * 128 + lane; k < p.width; k += 32) {
+            int code = (weights[(k / 128) * 32 + lane] >> (6 - ((k % 128) / 32) * 2)) & 3;
+            invalid |= uint(code == 3);
+            tail += int(x[k]) * (code - 1);
+        }
+    }
+    if (invalid) atomic_store_explicit(error, 1, memory_order_relaxed);
+
+    // The width bound keeps the short accumulators exact. Widen before summing lanes.
+    float factor = matrix_scale(weight, p);
+    float activation_scale = scales[row];
+    #pragma clang loop unroll(full)
+    for (uint c = 0; c < columns_per_simd; ++c) {
+        CodeVector sum = sums[c];
+        int total = simd_sum(int(sum.x) + int(sum.y) + int(sum.z) + int(sum.w) + tail);
+        if (!lane) {
+            float result = precise::divide(float(total) * factor, activation_scale);
+            store_value(out, size_t(row) * p.outputs + column + c, p.output_dtype, result);
+        }
+    }
+}
+
+template [[host_name("project_ternary_1")]] kernel decltype(project_ternary<1, int4>) project_ternary<1, int4>;
+template [[host_name("project_ternary_2")]] kernel decltype(project_ternary<2, short4>) project_ternary<2, short4>;
+template [[host_name("project_ternary_4")]] kernel decltype(project_ternary<4, short4>) project_ternary<4, short4>;
 
 template<uint type>
 kernel void project_matrix(
@@ -309,7 +376,10 @@ kernel void project_matrix(
     template [[host_name("project_matrix_" #type)]] kernel decltype(project_matrix<type>) project_matrix<type>
 
 SPECIALIZE(ROW_INT8);
-SPECIALIZE(MAT_TERNARY);
+template [[host_name("project_vector_row_pair")]]
+kernel decltype(project_vector<ROW_INT8, 16>) project_vector<ROW_INT8, 16>;
+template [[host_name("project_matrix_MAT_TERNARY")]]
+kernel decltype(project_matrix<MAT_TERNARY>) project_matrix<MAT_TERNARY>;
 SPECIALIZE(GRP_INT8);
 SPECIALIZE(GRP_INT4);
 SPECIALIZE(GRP_INT5);
@@ -363,7 +433,8 @@ REDWOOD_KERNEL RedwoodStatus redwood_metal_quantized_linear(
     };
     #define ENTRY(type) [REDWOOD_##type] = {"project_vector_" #type, "project_matrix_" #type}
     static const char *const entry[][2] = {
-        ENTRY(ROW_INT8), ENTRY(MAT_TERNARY), ENTRY(GRP_INT8), ENTRY(GRP_INT4), ENTRY(GRP_INT5),
+        ENTRY(ROW_INT8), [REDWOOD_MAT_TERNARY] = {"project_ternary_1", "project_matrix_MAT_TERNARY"},
+        ENTRY(GRP_INT8), ENTRY(GRP_INT4), ENTRY(GRP_INT5),
         ENTRY(DUBGRP_INT6), ENTRY(GRP_BINARY), ENTRY(GRP_TERNARY), ENTRY(MXFP4)
     };
     #undef ENTRY
@@ -372,6 +443,21 @@ REDWOOD_KERNEL RedwoodStatus redwood_metal_quantized_linear(
             {((p->outputs + 31) / 32) * 128, (p->tokens + 31) / 32, 1}, {128, 1, 1}
         };
         return REDWOOD_METAL_DISPATCH(context, redwood_metal_quantized_linear, entry[type][1], bindings, grid);
+    }
+    if (type == REDWOOD_ROW_INT8 && p->width <= 2048 && p->outputs >= 4096) {
+        const RedwoodMetalGrid grid = {
+            {((p->outputs + 7) / 8) * 128, p->tokens, 1}, {128, 1, 1}
+        };
+        return REDWOOD_METAL_DISPATCH(context, redwood_metal_quantized_linear, "project_vector_row_pair", bindings, grid);
+    }
+    if (type == REDWOOD_MAT_TERNARY && p->width % 128 == 0 && p->width <= 8192 &&
+        p->outputs % 2 == 0) {
+        size_t columns = p->outputs >= 2048 && p->outputs % 4 == 0 ? 4 : 2;
+        const RedwoodMetalGrid grid = {
+            {((p->outputs / columns + 3) / 4) * 128, p->tokens, 1}, {128, 1, 1}
+        };
+        const char *name = columns == 4 ? "project_ternary_4" : "project_ternary_2";
+        return REDWOOD_METAL_DISPATCH(context, redwood_metal_quantized_linear, name, bindings, grid);
     }
     const RedwoodMetalGrid grid = {{p->outputs * 32, p->tokens, 1}, {128, 1, 1}};
     return REDWOOD_METAL_DISPATCH(context, redwood_metal_quantized_linear, entry[type][0], bindings, grid);
