@@ -445,29 +445,62 @@ static RedwoodStatus decode_bfdot(const Task *t, size_t a_base, size_t b_base,
                                   size_t output, size_t first, size_t last) {
     const Parameters *p = t->p;
     const uint16_t *a = (const uint16_t *)t->a + a_base;
-    for (size_t column = first; column < last; ++column) {
+    for (size_t column = first; column < last; column += 2) {
         const uint16_t *b = (const uint16_t *)t->b + b_base + column * p->b_col_stride;
-        float32x4_t sums[8] = {0};
+        const uint16_t *next = column + 1 < last ? b + p->b_col_stride : b;
+        float32x4_t sums[2][8] = {0};
         for (size_t k = 0; k < p->k; k += 64) {
             if ((k & 8191) == 0 && t->context->is_cancelled(t->context->cancellation_context)) {
                 return REDWOOD_CANCELLED;
             }
             for (size_t i = 0; i < 8; ++i) {
-                bfloat16x8_t x = vreinterpretq_bf16_u16(vld1q_u16(a + k + 8 * i));
-                bfloat16x8_t w = vreinterpretq_bf16_u16(vld1q_u16(b + k + 8 * i));
-                sums[i] = vbfdotq_f32(sums[i], x, w);
+                size_t offset = k + 8 * i;
+                bfloat16x8_t x = vreinterpretq_bf16_u16(vld1q_u16(a + offset));
+                bfloat16x8_t w0 = vreinterpretq_bf16_u16(vld1q_u16(b + offset));
+                bfloat16x8_t w1 = vreinterpretq_bf16_u16(vld1q_u16(next + offset));
+                sums[0][i] = vbfdotq_f32(sums[0][i], x, w0);
+                sums[1][i] = vbfdotq_f32(sums[1][i], x, w1);
             }
         }
-        for (size_t n = 4; n != 0; n /= 2) {
-            for (size_t i = 0; i < n; ++i) {
-                sums[i] = vaddq_f32(sums[i], sums[i + n]);
+        for (size_t c = 0; c < 2 && column + c < last; ++c) {
+            for (size_t n = 4; n != 0; n /= 2) {
+                for (size_t i = 0; i < n; ++i) {
+                    sums[c][i] = vaddq_f32(sums[c][i], sums[c][i + n]);
+                }
             }
+            store(t, output + column + c, vaddvq_f32(sums[c][0]));
         }
-        store(t, output + column, vaddvq_f32(sums[0]));
     }
     return REDWOOD_OK;
 }
 #endif
+
+/* Stream one weight row at a time when paired rows displace a wide FP32 activation. */
+static RedwoodStatus decode_wide(const Task *t, size_t a_base, size_t b_base,
+                                size_t output, size_t first, size_t last) {
+    const Parameters *p = t->p;
+    const float *a = (const float *)t->a + a_base;
+    for (size_t column = first; column < last; ++column) {
+        const uint16_t *b = (const uint16_t *)t->b + b_base + column * p->b_col_stride;
+        float32x4_t sums[8] = {0};
+        for (size_t k = 0; k < p->k; k += 32) {
+            if ((k & 8191) == 0 && t->context->is_cancelled(t->context->cancellation_context)) {
+                return REDWOOD_CANCELLED;
+            }
+            for (size_t i = 0; i < 8; ++i) {
+                float32x4_t x = vld1q_f32(a + k + i * 4);
+                float32x4_t w = vreinterpretq_f32_u32(vshll_n_u16(vld1_u16(b + k + i * 4), 16));
+                sums[i] = vfmaq_f32(sums[i], x, w);
+            }
+        }
+        for (size_t i = 0; i < 4; ++i) {
+            sums[i] = vaddq_f32(sums[i], sums[i + 4]);
+        }
+        float32x4_t total = vaddq_f32(vaddq_f32(sums[0], sums[1]), vaddq_f32(sums[2], sums[3]));
+        store(t, output + column, vaddvq_f32(total));
+    }
+    return REDWOOD_OK;
+}
 
 static inline __attribute__((always_inline)) RedwoodStatus decode_typed_tile(const Task *t, size_t a_base, size_t b_base,
                                  size_t output, size_t first, size_t last, uint32_t a_dtype, uint32_t b_dtype) {
@@ -530,6 +563,9 @@ static RedwoodStatus decode_tile(const Task *t, size_t a_base, size_t b_base,
         return decode_typed_tile(t, a_base, b_base, output, first, last, REDWOOD_BF16, REDWOOD_FP32);
     }
     if (p->a_dtype == REDWOOD_FP32 && p->b_dtype == REDWOOD_BF16) {
+        if (p->k > 4096 && p->k % 32 == 0 && t->context->thread_pool->worker_count == 1) {
+            return decode_wide(t, a_base, b_base, output, first, last);
+        }
         return decode_typed_tile(t, a_base, b_base, output, first, last, REDWOOD_FP32, REDWOOD_BF16);
     }
     if (p->a_dtype == REDWOOD_FP32 && p->b_dtype == REDWOOD_FP32) {
