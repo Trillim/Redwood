@@ -345,6 +345,25 @@ static void tile_panel(const uint8_t *x, size_t stride, const uint8_t *weights, 
     _tile_release();
 }
 
+// AMX flushes subnormals. Keep exceptional values on the vector reduction path.
+VECTOR static bool tile_inputs(const uint8_t *data, size_t rows, size_t stride, size_t width,
+                               const RedwoodKernelContext *context) {
+    __m256i rejected = _mm256_setzero_si256();
+    for (size_t row = 0; row < rows; ++row) {
+        if (row && !(row % 32) && context->is_cancelled(context->cancellation_context)) return false;
+        const uint8_t *x = data + row * stride;
+        for (size_t i = 0; i < width; i += 16) {
+            __m256i bits = _mm256_loadu_si256((const __m256i *)(x + i * 2));
+            __m256i mag = _mm256_and_si256(bits, _mm256_set1_epi16(0x7fff));
+            // Adding 128 wraps exponent 255 to negative. Ignore both signed zeros.
+            __m256i biased = _mm256_add_epi16(mag, _mm256_set1_epi16(128));
+            __m256i bad = _mm256_cmpgt_epi16(_mm256_set1_epi16(256), biased);
+            rejected = _mm256_or_si256(rejected, _mm256_and_si256(bad, mag));
+        }
+    }
+    return _mm256_testz_si256(rejected, rejected);
+}
+
 VECTOR static RedwoodStatus tile_prefill(void *opaque, size_t lane, size_t worker) {
     (void)worker;
     const Task *task = opaque;
@@ -360,7 +379,8 @@ VECTOR static RedwoodStatus tile_prefill(void *opaque, size_t lane, size_t worke
         size_t n = end - j < BLOCK_N ? end - j : BLOCK_N;
         for (size_t row = 0; row < p->rows; row += BLOCK_M) {
             size_t m = p->rows - row < BLOCK_M ? p->rows - row : BLOCK_M;
-            for (size_t d = 0; d < p->width; d += TILE_K) {
+            size_t d = 0;
+            for (; d < p->width; d += TILE_K) {
                 if (task->context->is_cancelled(task->context->cancellation_context)) return REDWOOD_CANCELLED;
                 size_t k = p->width - d < TILE_K ? p->width - d : TILE_K;
                 for (size_t col = 0; col < n; col += 16) {
@@ -371,9 +391,20 @@ VECTOR static RedwoodStatus tile_prefill(void *opaque, size_t lane, size_t worke
                         transpose_pairs(w + t * 2 + p->width * 16, p->width * 2, dst + t * 32 + 32);
                     }
                 }
-                tile_panel(task->input + (row * p->width + d) * 2, p->width * 2, b, c, m, n, k, d, last + d * 2);
+                const uint8_t *x = task->input + (row * p->width + d) * 2;
+                if (!tile_inputs(b, 1, 0, n * k, task->context)) {
+                    for (size_t i = row; i < row + m; ++i) {
+                        for (size_t col = j; col < j + n; col += 8) {
+                            RedwoodStatus status = direct_columns(task, i, col, 8, j + n);
+                            if (status != REDWOOD_OK) return status;
+                        }
+                    }
+                    break;
+                }
+                tile_panel(x, p->width * 2, b, c, m, n, k, d, last + d * 2);
             }
             if (task->context->is_cancelled(task->context->cancellation_context)) return REDWOOD_CANCELLED;
+            if (d < p->width) continue;
             size_t count = m % 32;
             store_block(task, c, row, j, m - count, n);
             if (count) {
@@ -445,7 +476,8 @@ REDWOOD_KERNEL RedwoodStatus redwood_x86_linear_bf16_blas_avx2(
         .column_tiles = ceil_div(p->columns, DIRECT_N), .p = p, .context = context
     };
 #ifdef HAVE_AMX_BF16
-    if (scratch_size && p->width % 32 == 0 && p->columns % 32 == 0 && tiles_available()) {
+    if (scratch_size && p->width % 32 == 0 && p->columns % 32 == 0 && tiles_available() &&
+        tile_inputs(task.input, p->rows, p->width * 2, p->width, context)) {
         task.lanes = pool->worker_count && pool->worker_count < MAX_LANES ? pool->worker_count : MAX_LANES;
         if (task.lanes > p->columns / 32) task.lanes = p->columns / 32;
         return pool->run(pool->context, task.lanes, tile_prefill, &task);

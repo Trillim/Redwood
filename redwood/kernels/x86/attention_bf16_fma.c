@@ -102,7 +102,8 @@ static RedwoodStatus redwood_attention_requirements(const void *parameters, size
         !payload(p->q_rows, p->q_columns, &inputs[0]) || !payload(p->k_rows, p->k_columns, &inputs[1]) ||
         !payload(p->v_rows, p->v_columns, &inputs[2]))
         return REDWOOD_ERROR;
-    size_t tasks = p->kv_heads * query_tiles(p);
+    // Bound rounding before grouping. Smaller runtime KV head counts can require more tiles.
+    size_t tasks = (p->heads * p->queries + (QUERY_TILE - 1) * p->kv_heads) / QUERY_TILE;
     tasks = tasks < MAX_TASKS ? tasks : MAX_TASKS;
     if (p->length > SIZE_MAX / sizeof(float) / QUERY_TILE / tasks) {
         return REDWOOD_ERROR;

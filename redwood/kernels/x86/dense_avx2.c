@@ -61,7 +61,8 @@ typedef struct {
 } MixedTask;
 
 static size_t mixed_lanes(const RedwoodMatmulParameters *p) {
-    if (p->m < 32 || p->k < 256 || p->k % 64 || p->n % 32 ||
+    // Reserve for smaller, aligned runtime dimensions even if the bounds are unaligned.
+    if (p->m < 32 || p->k < 256 ||
         p->a_dtype != REDWOOD_FP32 || p->b_dtype != REDWOOD_BF16 || p->out_dtype != REDWOOD_FP32)
         return 0;
     return p->n / 32 < MAX_LANES ? p->n / 32 : MAX_LANES;
@@ -474,7 +475,7 @@ static void mixed_panel(const uint16_t *a, const uint8_t *b, float *out, size_t 
                 _tile_loadd(3, c + 16 * AN + 16, AN * 4);
             }
             for (size_t t = 0; t < length; t += 32) {
-                const uint8_t *w = b + j * AK * 2 + t * 64;
+                const uint8_t *w = b + j * length * 2 + t * 64;
                 _tile_loadd(6, w, 128);
                 _tile_loadd(7, w + 64, 128);
                 for (size_t part = 0; part < 3; ++part) {
@@ -496,6 +497,20 @@ static void mixed_panel(const uint16_t *a, const uint8_t *b, float *out, size_t 
     _tile_release();
 }
 
+// AMX flushes subnormals. Keep exceptional values on the vector reduction path.
+WIDE static bool tile_inputs(const uint8_t *data, size_t width) {
+    __m256i rejected = _mm256_setzero_si256();
+    for (size_t i = 0; i < width; i += 16) {
+        __m256i bits = _mm256_loadu_si256((const __m256i *)(data + i * 2));
+        __m256i mag = _mm256_and_si256(bits, _mm256_set1_epi16(0x7fff));
+        // Adding 128 wraps exponent 255 to negative. Ignore both signed zeros.
+        __m256i biased = _mm256_add_epi16(mag, _mm256_set1_epi16(128));
+        __m256i bad = _mm256_cmpgt_epi16(_mm256_set1_epi16(256), biased);
+        rejected = _mm256_or_si256(rejected, _mm256_and_si256(bad, mag));
+    }
+    return _mm256_testz_si256(rejected, rejected);
+}
+
 FAST static RedwoodStatus mixed_block(const Task *task, MixedPanel *panel, size_t row, size_t col, size_t n) {
     const RedwoodMatmulParameters *p = task->p;
     size_t m = p->m - row < AM ? p->m - row : AM;
@@ -506,19 +521,19 @@ FAST static RedwoodStatus mixed_block(const Task *task, MixedPanel *panel, size_
         if (task->context->is_cancelled(task->context->cancellation_context)) return REDWOOD_CANCELLED;
         const float *x = (const float *)task->input + row * p->a_row_stride + d;
         size_t length = p->k - d < AK ? p->k - d : AK;
-        if (!pack_fp32(x, m, p->a_row_stride, length, a)) {
+        for (size_t j = 0; j < n; j += 8) {
+            const uint8_t *w = (const uint8_t *)task->weight + ((j + col) * p->b_col_stride + d) * 2;
+            uint8_t *dst = b + j / 32 * 32 * length * 2 + (j % 32) * 4;
+            for (size_t k = 0; k < length; k += 16)
+                transpose_pairs(w + k * 2, p->b_col_stride * 2, dst + k * 64);
+        }
+        if (!tile_inputs(b, n * length) || !pack_fp32(x, m, p->a_row_stride, length, a)) {
             for (size_t i = 0; i < m; i += 4) {
                 size_t count = m - i < 4 ? m - i : 4;
                 RedwoodStatus status = project_rows(task, row + i, count, col, col + n, REDWOOD_FP32, REDWOOD_BF16);
                 if (status != REDWOOD_OK) return status;
             }
             return REDWOOD_OK;
-        }
-        for (size_t j = 0; j < n; j += 8) {
-            const uint8_t *w = (const uint8_t *)task->weight + ((j + col) * p->b_col_stride + d) * 2;
-            uint8_t *dst = b + j / 32 * 32 * AK * 2 + (j % 32) * 4;
-            for (size_t k = 0; k < length; k += 16)
-                transpose_pairs(w + k * 2, p->b_col_stride * 2, dst + k * 64);
         }
         mixed_panel(a, b, c, m, n, d, length);
     }
@@ -656,7 +671,7 @@ REDWOOD_KERNEL RedwoodStatus redwood_x86_dense_avx2(void *const *outputs, const 
         if (p->m > 1 && p->n >= 3 && p->k >= 8 && p->k % 8 == 0 &&
             p->a_dtype == REDWOOD_FP32 && p->b_dtype == REDWOOD_BF16 && p->out_dtype == REDWOOD_FP32) {
             size_t lanes = mixed_lanes(p);
-            if (scratch && lanes) {
+            if (scratch && lanes && p->k % 64 == 0 && p->n % 32 == 0) {
                 const RedwoodThreadPool *pool = context->thread_pool;
                 if (pool->worker_count && pool->worker_count < lanes) lanes = pool->worker_count;
                 MixedTask work = {&task, scratch, lanes};
