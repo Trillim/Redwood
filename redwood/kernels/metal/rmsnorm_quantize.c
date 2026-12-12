@@ -17,11 +17,10 @@ typedef struct {
 
 #if defined(__METAL_VERSION__)
 
-enum { FP16 = 9, BF16, FP32 };
+enum { BF16 = 10, FP32 };
 
 static inline float load(device const ushort *data, size_t index, uint dtype) {
     if (dtype == FP32) return reinterpret_cast<device const float *>(data)[index];
-    if (dtype == FP16) return float(as_type<half>(data[index]));
     return as_type<float>(uint(data[index]) << 16);
 }
 
@@ -33,7 +32,7 @@ static inline ushort to_bf16(float x) {
 
 static inline float rounded(float x, uint dtype) {
     if (dtype == BF16) return as_type<float>(uint(to_bf16(x)) << 16);
-    return dtype == FP16 ? float(half(x)) : x;
+    return x;
 }
 
 static inline float normalize(
@@ -43,6 +42,30 @@ static inline float normalize(
     float x = load(input, start + i, p.input_dtype);
     float w = load(weight, i, p.weight_dtype) + p.weight_offset;
     return rounded((x * inverse) * w, p.output_dtype);
+}
+
+template <uint dtype>
+static inline float partial_sum(device const ushort *input, size_t start, size_t full, uint tid) {
+    float partial = 0.0f;
+    // Issue independent loads before the dependent FMA chain.
+    constexpr uint batch = 64;
+    size_t i = 0;
+    for (; i + 8 * batch <= full; i += 8 * batch) {
+        float values[batch];
+        #pragma unroll
+        for (uint j = 0; j < batch; ++j) {
+            values[j] = load(input, start + i + tid + j * 8, dtype);
+        }
+        #pragma unroll
+        for (uint j = 0; j < batch; ++j) {
+            partial = fma(values[j], values[j], partial);
+        }
+    }
+    for (i += tid; i < full; i += 8) {
+        float x = load(input, start + i, dtype);
+        partial = fma(x, x, partial);
+    }
+    return partial;
 }
 
 kernel void normalize_and_quantize(
@@ -57,18 +80,17 @@ kernel void normalize_and_quantize(
 ) {
     #pragma clang fp reassociate(off) contract(off)
     threadgroup float inverse;
-    threadgroup float maxima[8];
+    threadgroup float maxima[16];
     size_t start = group.y * p.width;
 
-    // Preserve the scalar kernel's eight accumulators before rounding integer codes.
+    // Match redwood_scalar_rmsnorm_quantize's eight accumulators and ordered tail.
     if (tid < 32) {
         size_t full = p.width & ~size_t(7);
         float partial = 0.0f;
         if (tid < 8) {
-            for (size_t i = tid; i < full; i += 8) {
-                float x = load(input, start + i, p.input_dtype);
-                partial = fma(x, x, partial);
-            }
+            partial = p.input_dtype == BF16
+                ? partial_sum<BF16>(input, start, full, tid)
+                : partial_sum<FP32>(input, start, full, tid);
         }
         float sum = 0.0f;
         for (uint i = 0; i < 8; ++i) sum += simd_broadcast(partial, i);
@@ -84,7 +106,7 @@ kernel void normalize_and_quantize(
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
     float maximum = 1e-5f;
-    for (size_t i = tid; i < p.width; i += 256) {
+    for (size_t i = tid; i < p.width; i += 512) {
         float value = normalize(input, weight, start, i, inverse, p);
         if ((as_type<uint>(value) & 0x7f800000u) == 0x7f800000u) {
             atomic_store_explicit(error, 1, memory_order_relaxed);
@@ -94,9 +116,9 @@ kernel void normalize_and_quantize(
     maximum = simd_max(maximum);
     if (tid % 32 == 0) maxima[tid / 32] = maximum;
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    float scale = precise::divide(127.0f, simd_max(maxima[tid % 8]));
+    float scale = precise::divide(127.0f, simd_max(maxima[tid % 16]));
     if (!tid) scales[group.y] = scale;
-    for (size_t i = tid; i < p.width; i += 256) {
+    for (size_t i = tid; i < p.width; i += 512) {
         float value = normalize(input, weight, start, i, inverse, p) * scale;
         codes[start + i] = char(rint(clamp(value, -127.0f, 127.0f)));
     }
@@ -134,7 +156,7 @@ REDWOOD_KERNEL RedwoodStatus redwood_metal_rmsnorm_quantize(
     const RedwoodMetalBinding bindings[] = {
         {inputs[0], 0}, {inputs[1], 0}, {outputs[0], 0}, {outputs[1], 0}, {p, sizeof(*p)}, {NULL, 0}
     };
-    const RedwoodMetalGrid grid = {{256, p->rows, 1}, {256, 1, 1}};
+    const RedwoodMetalGrid grid = {{512, p->rows, 1}, {512, 1, 1}};
     return REDWOOD_METAL_DISPATCH(context, redwood_metal_rmsnorm_quantize, "normalize_and_quantize", bindings, grid);
 }
 
