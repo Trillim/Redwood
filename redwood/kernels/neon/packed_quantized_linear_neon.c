@@ -399,7 +399,7 @@ enum { MAX_DECODE_WIDTH = 8192 };
 DOTPROD __attribute__((always_inline))
 static inline RedwoodStatus project_dotprod_columns(const Task *task, size_t row, size_t rows,
                                                 size_t first, size_t end, uint32_t dtype,
-                                                const int16_t *activation_sums) {
+                                                const int32_t *activation_sums) {
     const Parameters *p = task->p;
     const bool ternary = dtype == REDWOOD_GRP_TERNARY;
     const bool q6 = dtype == REDWOOD_DUBGRP_INT6;
@@ -609,7 +609,7 @@ enum { MAX_SUM_GROUPS = 256 };
 
 DOTPROD
 static inline __attribute__((always_inline)) RedwoodStatus decode_nibbles(
-    const Task *task, size_t row, size_t first, size_t end, const int16_t *int4_bias
+    const Task *task, size_t row, size_t first, size_t end, const int32_t *int4_bias
 ) {
     const size_t groups = task->groups;
     const int8_t *input = task->input + row * task->p->width;
@@ -620,6 +620,15 @@ static inline __attribute__((always_inline)) RedwoodStatus decode_nibbles(
         }
         float32x4_t total = vdupq_n_f32(0);
         for (size_t g = 0; g < groups; g += 4) {
+            // Follow the four interleaved column reads with a single linear stream 4 KiB ahead.
+            if (int4_bias && (end - column - 4) * groups >= 256) {
+                size_t next = column * groups + 4 * g + 256;
+                __builtin_prefetch(task->values + next * 16);
+                __builtin_prefetch(task->values + next * 16 + 128);
+                if ((g & 15) == 0) {
+                    __builtin_prefetch(task->scales + next * 2);
+                }
+            }
             // Load four adjacent BF16 scales per column and transpose to preserve group order.
             uint16x4_t bits[4];
             uint8x16_t high[4];
@@ -643,6 +652,7 @@ static inline __attribute__((always_inline)) RedwoodStatus decode_nibbles(
             for (size_t j = 0; j < 4; ++j) {
                 const int8_t *x = input + (g + j) * GROUP32_WIDTH;
                 int8x16_t x0 = vld1q_s8(x), x1 = vld1q_s8(x + 16);
+                int32x4_t seed = vdupq_n_s32(int4_bias ? int4_bias[g + j] : 0);
                 int32x4_t dots[4];
                 for (size_t c = 0; c < 4; ++c) {
                     size_t block = (column + c) * groups + g + j;
@@ -657,13 +667,10 @@ static inline __attribute__((always_inline)) RedwoodStatus decode_nibbles(
                         lower = vsliq_n_u8(values, vtstq_u8(a, flags), 4);
                         upper = vsliq_n_u8(upper, vtstq_u8(b, flags), 4);
                     }
-                    int32x4_t dot = dot_product(vdupq_n_s32(0), x0, vreinterpretq_s8_u8(lower));
+                    int32x4_t dot = dot_product(seed, x0, vreinterpretq_s8_u8(lower));
                     dots[c] = dot_product(dot, x1, vreinterpretq_s8_u8(upper));
                 }
                 int32x4_t sums = vpaddq_s32(vpaddq_s32(dots[0], dots[1]), vpaddq_s32(dots[2], dots[3]));
-                if (int4_bias) {
-                    sums = vsubq_s32(sums, vdupq_n_s32(int4_bias[g + j]));
-                }
                 float32x4_t scale = vreinterpretq_f32_u32(vshll_n_u16(scales[j], 16));
                 total = vfmaq_f32(total, vcvtq_f32_s32(sums), scale);
             }
@@ -675,11 +682,14 @@ static inline __attribute__((always_inline)) RedwoodStatus decode_nibbles(
 
 DOTPROD
 static RedwoodStatus project_lowbit_decode(const Task *task, size_t row, size_t first, size_t end) {
-    int16_t sums[MAX_SUM_GROUPS];
+    int32_t sums[MAX_SUM_GROUPS];
     const int8_t *input = task->input + row * task->p->width;
     const bool int4 = task->p->weight_dtype == REDWOOD_GRP_INT4;
     const size_t width = int4 ? GROUP32_WIDTH : LOWBIT_WIDTH;
     const size_t groups = task->p->width / width;
+    const bool tiled = int4 && groups % 4 == 0 && (end - first) % 4 == 0;
+    // The four SDOT lanes each contribute a quarter of the INT4 zero-point correction.
+    const int multiplier = tiled ? -2 : int4 ? 8 : 1;
     for (size_t g = 0; g < groups; ++g) {
         if ((g & 15) == 0 && task->context->is_cancelled(task->context->cancellation_context)) {
             return REDWOOD_CANCELLED;
@@ -688,11 +698,10 @@ static RedwoodStatus project_lowbit_decode(const Task *task, size_t row, size_t 
         for (size_t k = 0; k < width; k += 16) {
             sum = vpadalq_s8(sum, vld1q_s8(input + g * width + k));
         }
-        // Subtract the INT4 zero point once per group instead of once per weight.
-        sums[g] = vaddvq_s16(sum) * (int4 ? 8 : 1);
+        sums[g] = vaddvq_s16(sum) * multiplier;
     }
     if (int4) {
-        if (groups % 4 == 0 && (end - first) % 4 == 0) {
+        if (tiled) {
             return decode_nibbles(task, row, first, end, sums);
         }
         return project_dotprod_columns(task, row, 1, first, end, REDWOOD_GRP_INT4, sums);
@@ -1224,11 +1233,13 @@ REDWOOD_KERNEL RedwoodStatus redwood_neon_packed_quantized_linear(
     const uint8_t *high = scales + blocks * layout->scales;
     const int8_t *subscales = (const int8_t *)(high + blocks * layout->high);
     size_t columns = p->outputs / workers;
-    if (p->tokens == 1 && workers > 1 && (p->weight_dtype == REDWOOD_GRP_INT4 ||
-        p->weight_dtype == REDWOOD_GRP_INT5 || p->weight_dtype == REDWOOD_DUBGRP_INT6)) {
+    if (p->tokens == 1 && p->weight_dtype == REDWOOD_GRP_INT4) {
+        // One contiguous range per worker amortizes activation sums and keeps the stream intact.
+        columns = (columns + (p->outputs % workers != 0) + 3) / 4 * 4;
+    } else if (p->tokens == 1 && workers > 1 &&
+               (p->weight_dtype == REDWOOD_GRP_INT5 || p->weight_dtype == REDWOOD_DUBGRP_INT6)) {
         // Round up to pairs of four-column tiles to avoid extra tasks for short rows.
-        size_t tasks = p->weight_dtype == REDWOOD_GRP_INT4 && p->width <= 1024 ? 2 : 4;
-        columns = (columns / tasks + 7) / 8 * 8;
+        columns = (columns / 4 + 7) / 8 * 8;
     } else {
         columns = columns / (4 * PACKED_COLUMNS) * PACKED_COLUMNS;
     }
@@ -1254,8 +1265,8 @@ REDWOOD_KERNEL RedwoodStatus redwood_neon_packed_quantized_linear(
             if (workers == 1) {
                 task.columns = p->outputs;
                 task.column_tiles = 1;
-            } else if (workers >= 8 && !lowbit && p->tokens >= 128) {
-                // Schedule each eight-column I8MM tile independently to balance larger pools.
+            } else if (p->weight_dtype == REDWOOD_GRP_INT4 || (workers >= 8 && !lowbit && p->tokens >= 128)) {
+                // Schedule each eight-column I8MM tile independently to balance uneven partitions.
                 task.columns = 8;
                 task.column_tiles = p->outputs / 8 + (p->outputs % 8 != 0);
             }
