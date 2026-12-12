@@ -1,6 +1,5 @@
 #include "common.h"
 #include <math.h>
-#include <float.h>
 #include <arm_neon.h>
 
 #if defined(__APPLE__) && defined(__aarch64__)
@@ -52,9 +51,8 @@ static inline float32x4_t load4(const void *data, size_t index, uint32_t dtype) 
 }
 
 static inline int32x4_t round4(float32x4_t values, float32x4_t scale) {
-    float32x4_t scaled = vmulq_f32(values, scale);
-    scaled = vminq_f32(vmaxq_f32(scaled, vdupq_n_f32(-127.0f)), vdupq_n_f32(127.0f));
-    return vcvtnq_s32_f32(scaled);
+    /* The per-row scale bounds the rounded magnitude by 127. */
+    return vcvtnq_s32_f32(vmulq_f32(values, scale));
 }
 
 static RedwoodStatus quantize(void *opaque, size_t row, size_t worker) {
@@ -63,18 +61,36 @@ static RedwoodStatus quantize(void *opaque, size_t row, size_t worker) {
     const QuantizeParameters *p = task->parameters;
     size_t start = row * p->width;
     size_t column = 0;
-    float32x4_t maximum4 = vdupq_n_f32(1e-5f);
-    for (; p->width - column >= 4; column += 4) {
-        if ((column & 1023) == 0 && task->context->is_cancelled(task->context->cancellation_context)) {
-            return REDWOOD_CANCELLED;
+    float maximum = 1e-5f;
+    if (p->input_dtype == REDWOOD_BF16 || p->input_dtype == REDWOOD_FP16) {
+        /* Positive half and bfloat encodings have unsigned integer order. */
+        uint16x8_t peak = vdupq_n_u16(0);
+        const uint16_t *bits = (const uint16_t *)task->input + start;
+        for (; p->width - column >= 8; column += 8) {
+            if ((column & 1023) == 0 && task->context->is_cancelled(task->context->cancellation_context)) {
+                return REDWOOD_CANCELLED;
+            }
+            peak = vmaxq_u16(peak, vandq_u16(vld1q_u16(bits + column), vdupq_n_u16(0x7fff)));
         }
-        float32x4_t magnitude = vabsq_f32(load4(task->input, start + column, p->input_dtype));
-        if (vminvq_u32(vcleq_f32(magnitude, vdupq_n_f32(FLT_MAX))) != UINT32_MAX) {
+        uint16_t largest = vmaxvq_u16(peak);
+        float value = redwood_load(&largest, 0, p->input_dtype).f;
+        if (!isfinite(value)) {
             return REDWOOD_ERROR;
         }
-        maximum4 = vmaxq_f32(maximum4, magnitude);
+        maximum = fmaxf(maximum, value);
+    } else {
+        float32x4_t peak = vdupq_n_f32(maximum);
+        for (; p->width - column >= 4; column += 4) {
+            if ((column & 1023) == 0 && task->context->is_cancelled(task->context->cancellation_context)) {
+                return REDWOOD_CANCELLED;
+            }
+            peak = vmaxq_f32(peak, vabsq_f32(load4(task->input, start + column, p->input_dtype)));
+        }
+        maximum = vmaxvq_f32(peak);
+        if (!isfinite(maximum)) {
+            return REDWOOD_ERROR;
+        }
     }
-    float maximum = vmaxvq_f32(maximum4);
     for (; column < p->width; ++column) {
         float value = redwood_load(task->input, start + column, p->input_dtype).f;
         if (!isfinite(value)) {

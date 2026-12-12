@@ -483,6 +483,14 @@ static void load_blas(void) {
     }
 }
 
+static uint16x4_t to_bf16(float32x4_t values) {
+    uint32x4_t bits = vreinterpretq_u32_f32(values);
+    uint32x4_t odd = vandq_u32(vshrq_n_u32(bits, 16), vdupq_n_u32(1));
+    uint32x4_t rounded = vaddq_u32(vaddq_u32(bits, vdupq_n_u32(0x7fff)), odd);
+    uint32x4_t quiet = vorrq_u32(bits, vdupq_n_u32(0x400000));
+    return vshrn_n_u32(vbslq_u32(vceqq_f32(values, values), rounded, quiet), 16);
+}
+
 static RedwoodStatus prefill(const Task *task, float *restrict input) {
     const Parameters *p = task->p;
     size_t step = panel_rows(p);
@@ -504,8 +512,12 @@ static RedwoodStatus prefill(const Task *task, float *restrict input) {
                     float scale = weight_scale(task, col + c, k);
                     const int8_t *w = task->weight + (col + c) * p->width + k;
                     float *dst = weights + c * p->width + k;
-                    for (size_t j = 0; j < 32; ++j) {
-                        dst[j] = w[j] * scale;
+                    for (size_t j = 0; j < 32; j += 8) {
+                        int16x8_t values = vmovl_s8(vld1_s8(w + j));
+                        float32x4_t lo = vcvtq_f32_s32(vmovl_s16(vget_low_s16(values)));
+                        float32x4_t hi = vcvtq_f32_s32(vmovl_high_s16(values));
+                        vst1q_f32(dst + j, vmulq_n_f32(lo, scale));
+                        vst1q_f32(dst + j + 4, vmulq_n_f32(hi, scale));
                     }
                 }
             }
@@ -514,16 +526,23 @@ static RedwoodStatus prefill(const Task *task, float *restrict input) {
             for (size_t r = 0; r < rows; ++r) {
                 float scale = 1.0f / task->scales[row + r];
                 size_t offset = (row + r) * p->outputs + col;
-                if (p->output_dtype == REDWOOD_FP32) {
+                size_t c = 0;
+                if (p->output_dtype == REDWOOD_BF16) {
+                    uint8_t *dst = (uint8_t *)task->output + offset * sizeof(uint16_t);
+                    for (; c + 4 <= cols; c += 4) {
+                        float32x4_t values = vmulq_n_f32(vld1q_f32(totals + r * cols + c), scale);
+                        uint16x4_t encoded = to_bf16(values);
+                        memcpy(dst + c * sizeof(uint16_t), &encoded, sizeof(encoded));
+                    }
+                } else if (p->output_dtype == REDWOOD_FP32) {
                     uint8_t *dst = (uint8_t *)task->output + offset * sizeof(float);
-                    for (size_t c = 0; c < cols; ++c) {
-                        float value = totals[r * cols + c] * scale;
-                        memcpy(dst + c * sizeof(float), &value, sizeof(value));
+                    for (; c + 4 <= cols; c += 4) {
+                        float32x4_t values = vmulq_n_f32(vld1q_f32(totals + r * cols + c), scale);
+                        memcpy(dst + c * sizeof(float), &values, sizeof(values));
                     }
-                } else {
-                    for (size_t c = 0; c < cols; ++c) {
-                        store(task, row + r, col + c, totals[r * cols + c]);
-                    }
+                }
+                for (; c < cols; ++c) {
+                    store(task, row + r, col + c, totals[r * cols + c]);
                 }
             }
         }

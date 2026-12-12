@@ -3,6 +3,8 @@
 #include <stdatomic.h>
 #if defined(__APPLE__)
 #include <sys/sysctl.h>
+#include <dlfcn.h>
+#include <pthread.h>
 #elif defined(__linux__)
 #include <sys/auxv.h>
 #endif
@@ -90,6 +92,20 @@ static unsigned features(void) {
     return value;
 }
 
+#if defined(__APPLE__)
+enum { PANEL_ROWS = 512, PANEL_COLUMNS = 512, PANEL_DEPTH = 1024 };
+
+static size_t prefill_bytes(const Parameters *p) {
+    if (p->tokens < 64 || p->outputs < 128 || p->width < 128) {
+        return 0;
+    }
+    size_t rows = p->tokens < PANEL_ROWS ? p->tokens : PANEL_ROWS;
+    size_t cols = p->outputs < PANEL_COLUMNS ? p->outputs : PANEL_COLUMNS;
+    size_t depth = p->width < PANEL_DEPTH ? p->width : PANEL_DEPTH;
+    return ((rows + cols) * depth + 2 * rows * cols) * sizeof(float);
+}
+#endif
+
 static RedwoodStatus requirements(const void *parameters, size_t *inputs, size_t *outputs, size_t *scratch) {
     const Parameters *p = parameters;
     inputs[0] = inputs[1] = inputs[2] = outputs[0] = *scratch = 0;
@@ -104,6 +120,9 @@ static RedwoodStatus requirements(const void *parameters, size_t *inputs, size_t
     inputs[1] = p->outputs * (p->width + 2);
     inputs[2] = p->tokens * sizeof(float);
     outputs[0] = p->tokens * p->outputs * bytes;
+#if defined(__APPLE__)
+    *scratch = prefill_bytes(p);
+#endif
     return REDWOOD_OK;
 }
 
@@ -668,6 +687,79 @@ I8MM static RedwoodStatus project_i8mm(void *opaque, size_t tile, size_t worker)
     return REDWOOD_OK;
 }
 
+#if defined(__APPLE__)
+static void (*sgemm)(int, int, int, int, int, int, float, const float *, int,
+                     const float *, int, float, float *, int);
+static unsigned (*get_threading)(void);
+static int (*set_threading)(unsigned);
+
+static void load_blas(void) {
+    void *library = dlopen("/System/Library/Frameworks/Accelerate.framework/Accelerate",
+                           RTLD_LOCAL | RTLD_LAZY);
+    if (library) {
+        void *multiply = dlsym(library, "cblas_sgemm$NEWLAPACK");
+        void *get = dlsym(library, "BLASGetThreading");
+        void *set = dlsym(library, "BLASSetThreading");
+        if (multiply && get && set) {
+            memcpy(&sgemm, &multiply, sizeof(sgemm));
+            memcpy(&get_threading, &get, sizeof(get_threading));
+            memcpy(&set_threading, &set, sizeof(set_threading));
+        } else {
+            dlclose(library);
+        }
+    }
+}
+
+static void expand_panel(float *dst, const int8_t *src, size_t rows, size_t width, size_t stride) {
+    for (size_t r = 0; r < rows; ++r) {
+        for (size_t k = 0; k < width; k += 8) {
+            int16x8_t v = vmovl_s8(vld1_s8(src + r * stride + k));
+            vst1q_f32(dst + r * width + k, vcvtq_f32_s32(vmovl_s16(vget_low_s16(v))));
+            vst1q_f32(dst + r * width + k + 4, vcvtq_f32_s32(vmovl_high_s16(v)));
+        }
+    }
+}
+
+static RedwoodStatus prefill(const Task *task, float *input) {
+    const Parameters *p = task->p;
+    size_t height = p->tokens < PANEL_ROWS ? p->tokens : PANEL_ROWS;
+    size_t width = p->outputs < PANEL_COLUMNS ? p->outputs : PANEL_COLUMNS;
+    size_t depth = p->width < PANEL_DEPTH ? p->width : PANEL_DEPTH;
+    float *weights = input + height * depth;
+    float *partial = weights + width * depth;
+    int32_t *sums = (int32_t *)(partial + height * width);
+    for (size_t row = 0; row < p->tokens; row += height) {
+        size_t rows = p->tokens - row < height ? p->tokens - row : height;
+        for (size_t col = 0; col < p->outputs; col += width) {
+            size_t cols = p->outputs - col < width ? p->outputs - col : width;
+            /* Each FP32 product sum is exact for at most 1024 signed INT8 pairs.
+               Accumulate longer dots in INT32 before applying either scale. */
+            for (size_t k = 0; k < p->width; k += depth) {
+                if (task->context->is_cancelled(task->context->cancellation_context)) {
+                    return REDWOOD_CANCELLED;
+                }
+                size_t count = p->width - k < depth ? p->width - k : depth;
+                if (!col || depth < p->width) {
+                    expand_panel(input, task->input + row * p->width + k, rows, count, p->width);
+                }
+                expand_panel(weights, task->weight + col * p->width + k, cols, count, p->width);
+                sgemm(101, 111, 112, (int)rows, (int)cols, (int)count, 1.0f,
+                      input, (int)count, weights, (int)count, 0.0f, partial, (int)cols);
+                for (size_t i = 0; i < rows * cols; ++i) {
+                    sums[i] = (k ? sums[i] : 0) + (int32_t)partial[i];
+                }
+            }
+            for (size_t r = 0; r < rows; ++r) {
+                for (size_t c = 0; c < cols; ++c) {
+                    store(task, row + r, col + c, sums[r * cols + c]);
+                }
+            }
+        }
+    }
+    return REDWOOD_OK;
+}
+#endif
+
 REDWOOD_KERNEL RedwoodStatus redwood_neon_row_int8(
     void *const *outputs, const void *const *inputs, void *scratch,
     const void *parameters, const RedwoodKernelContext *context
@@ -691,6 +783,22 @@ REDWOOD_KERNEL RedwoodStatus redwood_neon_row_int8(
         columns = 16;
     }
     Task task = {outputs[0], inputs[0], inputs[1], inputs[2], p, columns, context};
+#if defined(__APPLE__)
+    if (workers == 1 && scratch && p->width % 8 == 0 && prefill_bytes(p)) {
+        static pthread_once_t once = PTHREAD_ONCE_INIT;
+        pthread_once(&once, load_blas);
+        if (sgemm) {
+            unsigned previous = get_threading();
+            if (previous == 1 || set_threading(1) == 0) {
+                RedwoodStatus status = prefill(&task, scratch);
+                if (previous != 1) {
+                    set_threading(previous);
+                }
+                return status;
+            }
+        }
+    }
+#endif
     size_t row_tile = 4;
     size_t tiles = p->outputs / columns + (p->outputs % columns != 0);
     unsigned available = features();
@@ -737,7 +845,7 @@ REDWOOD_KERNEL const RedwoodParameterSchema *redwood_neon_row_int8_parameters(vo
     static const size_t inputs[] = {1, 1, 4}, outputs[] = {1};
     static const RedwoodParameterSchema schema = {
         sizeof(Parameters), REDWOOD_ALIGNOF(Parameters), 4, fields, 3, 1,
-        requirements, NULL, inputs, outputs, 1
+        requirements, NULL, inputs, outputs, REDWOOD_ALIGNOF(float)
     };
     return &schema;
 }
