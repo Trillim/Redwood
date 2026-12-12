@@ -49,24 +49,34 @@ static inline void store4(void *data, size_t index, uint32_t dtype, float32x4_t 
     vst1_u16((uint16_t *)data + index, vmovn_u32(rounded));
 }
 
-static inline float32x4_t exp_negative(float32x4_t x) {
-    /* The erf correction is too small to change 1.0f below this exponent. */
-    x = vmaxq_f32(x, vdupq_n_f32(-32.0f));
-    float32x4_t n = vrndmq_f32(vfmaq_f32(vdupq_n_f32(0.5f), x, vdupq_n_f32(1.4426950408889634f)));
-    float32x4_t r = vfmsq_f32(x, n, vdupq_n_f32(0.693359375f));
-    r = vfmaq_f32(r, n, vdupq_n_f32(0.00021219444005469058f));
-    /* Range reduction bounds |r| by ln(2)/2 for the degree-seven polynomial. */
-    float32x4_t value = vdupq_n_f32(1.0f / 5040.0f);
-    value = vfmaq_f32(vdupq_n_f32(1.0f / 720.0f), value, r);
-    value = vfmaq_f32(vdupq_n_f32(1.0f / 120.0f), value, r);
-    value = vfmaq_f32(vdupq_n_f32(1.0f / 24.0f), value, r);
-    value = vfmaq_f32(vdupq_n_f32(1.0f / 6.0f), value, r);
-    value = vfmaq_f32(vdupq_n_f32(0.5f), value, r);
-    value = vfmaq_f32(vdupq_n_f32(1.0f), value, r);
-    value = vfmaq_f32(vdupq_n_f32(1.0f), value, r);
-    int32x4_t exponent = vcvtq_s32_f32(n);
-    int32x4_t scale = vshlq_n_s32(vaddq_s32(exponent, vdupq_n_s32(127)), 23);
-    return vmulq_f32(value, vreinterpretq_f32_s32(scale));
+static inline float32x4_t erf_scaled(float32x4_t x) {
+    /* Fit -log2(w) / z with w = erfc(z / sqrt(2)) on 29,999 evenly spaced points
+       in (0, 6], weighting residuals by w * z^0.8. Above 6, erf rounds to one. */
+    float32x4_t z = vminq_f32(vabsq_f32(x), vdupq_n_f32(6.0f));
+    float32x4_t p = vdupq_n_f32(-5.2531981482e-07f);
+    p = vfmaq_f32(vdupq_n_f32(9.7160392145e-06f), p, z);
+    p = vfmaq_f32(vdupq_n_f32(-7.5757813607e-05f), p, z);
+    p = vfmaq_f32(vdupq_n_f32(2.8639250817e-04f), p, z);
+    p = vfmaq_f32(vdupq_n_f32(-1.7958528813e-05f), p, z);
+    p = vfmaq_f32(vdupq_n_f32(-6.9287319801e-03f), p, z);
+    p = vfmaq_f32(vdupq_n_f32(5.2433769809e-02f), p, z);
+    p = vfmaq_f32(vdupq_n_f32(4.5922163116e-01f), p, z);
+    p = vfmaq_f32(vdupq_n_f32(1.1511042589e+00f), p, z);
+    float32x4_t power = vnegq_f32(vmulq_f32(z, p));
+    float32x4_t n = vrndnq_f32(power);
+    float32x4_t r = vsubq_f32(power, n);
+    /* Chebyshev interpolation of 2^r on [-0.5, 0.5]. */
+    float32x4_t fraction = vdupq_n_f32(1.5461444738e-04f);
+    fraction = vfmaq_f32(vdupq_n_f32(1.3400428178e-03f), fraction, r);
+    fraction = vfmaq_f32(vdupq_n_f32(9.6180566784e-03f), fraction, r);
+    fraction = vfmaq_f32(vdupq_n_f32(5.5503272267e-02f), fraction, r);
+    fraction = vfmaq_f32(vdupq_n_f32(2.4022650922e-01f), fraction, r);
+    fraction = vfmaq_f32(vdupq_n_f32(6.9314720670e-01f), fraction, r);
+    fraction = vfmaq_f32(vdupq_n_f32(1.0000000000e+00f), fraction, r);
+    int32x4_t scale = vshlq_n_s32(vaddq_s32(vcvtq_s32_f32(n), vdupq_n_s32(127)), 23);
+    float32x4_t value = vfmsq_f32(vdupq_n_f32(1), fraction, vreinterpretq_f32_s32(scale));
+    uint32x4_t sign = vandq_u32(vreinterpretq_u32_f32(x), vdupq_n_u32(0x80000000));
+    return vreinterpretq_f32_u32(veorq_u32(vreinterpretq_u32_f32(value), sign));
 }
 
 static RedwoodStatus requirements(const void *parameters, size_t *inputs, size_t *outputs, size_t *scratch) {
@@ -80,6 +90,38 @@ static RedwoodStatus requirements(const void *parameters, size_t *inputs, size_t
     outputs[0] = p->count * redwood_itemsize(p->output_dtype);
     return REDWOOD_OK;
 }
+
+/* Cover magnitudes [2^-12, 16) for both signs. Uncommon values use the same scalar expression. */
+#define BF16_FIRST 0x3980
+#define BF16_RANGE 2048
+
+static inline uint16_t gelu_bf16(uint16_t bits) {
+    float x = redwood_bf16(bits);
+    return redwood_to_bf16(0.5f * x * (1.0f + erff(x * 0.7071067811865476f)));
+}
+
+static RedwoodStatus apply_bf16(const Task *t) {
+    uint16_t table[2 * BF16_RANGE];
+    for (size_t i = 0; i < BF16_RANGE; ++i) {
+        table[i] = gelu_bf16(BF16_FIRST + i);
+        table[i + BF16_RANGE] = gelu_bf16(BF16_FIRST + i + 0x8000);
+    }
+    const uint16_t *input = t->input;
+    uint16_t *output = t->output;
+    size_t count = t->p->count;
+    for (size_t start = 0; start < count; start += 4096) {
+        if (t->context->is_cancelled(t->context->cancellation_context)) return REDWOOD_CANCELLED;
+        size_t end = count - start < 4096 ? count : start + 4096;
+        for (size_t i = start; i < end; ++i) {
+            uint16_t bits = input[i];
+            unsigned index = (bits & 0x7fffU) - BF16_FIRST;
+            unsigned sign = (bits >> 15) * BF16_RANGE;
+            output[i] = index < BF16_RANGE ? table[index + sign] : gelu_bf16(bits);
+        }
+    }
+    return REDWOOD_OK;
+}
+
 static RedwoodStatus apply(void *opaque, size_t tile, size_t worker) {
     (void)worker;
     const Task *t = opaque;
@@ -124,23 +166,10 @@ static RedwoodStatus apply(void *opaque, size_t tile, size_t worker) {
     }
     for (; end - i >= 4; i += 4) {
         float32x4_t x = load4(t->input, i, p->input_dtype);
-        uint32x4_t sign = vandq_u32(vreinterpretq_u32_f32(x), vdupq_n_u32(0x80000000));
-        float32x4_t z = vmulq_n_f32(vabsq_f32(x), 0.7071067811865476f);
-        float32x4_t u = vdivq_f32(vdupq_n_f32(1), vfmaq_f32(vdupq_n_f32(1), z, vdupq_n_f32(0.3275911f)));
-        /* Erf approximation has absolute error below 1.5e-7 before FP32 rounding. */
-        float32x4_t value = vdupq_n_f32(1.061405429f);
-        value = vfmaq_f32(vdupq_n_f32(-1.453152027f), value, u);
-        value = vfmaq_f32(vdupq_n_f32(1.421413741f), value, u);
-        value = vfmaq_f32(vdupq_n_f32(-0.284496736f), value, u);
-        value = vfmaq_f32(vdupq_n_f32(0.254829592f), value, u);
-        float32x4_t exponent = exp_negative(vnegq_f32(vmulq_f32(z, z)));
-        value = vfmsq_f32(vdupq_n_f32(1), vmulq_f32(value, u), exponent);
-        value = vreinterpretq_f32_u32(veorq_u32(vreinterpretq_u32_f32(value), sign));
-        value = vaddq_f32(vdupq_n_f32(1), value);
-        store4(t->output, i, p->output_dtype, vmulq_f32(vmulq_n_f32(x, 0.5f), value));
+        float32x4_t value = vaddq_f32(vdupq_n_f32(1), erf_scaled(x));
+        store4(t->output, i, REDWOOD_FP32, vmulq_f32(vmulq_n_f32(x, 0.5f), value));
     }
     for (; i < end; ++i) {
-
         float x = redwood_load(t->input, i, p->input_dtype).f;
         RedwoodValue value = {.f = 0.5f * x * (1.0f + erff(x * 0.7071067811865476f))};
         redwood_store(t->output, i, p->output_dtype, value);
@@ -157,6 +186,12 @@ REDWOOD_KERNEL RedwoodStatus redwood_neon_gelu(void *const *outputs, const void 
     (void)scratch;
     const Parameters *p = parameters;
     Task task = {outputs[0], inputs[0], p, context};
+    if (p->input_dtype == REDWOOD_BF16 && p->output_dtype == REDWOOD_BF16 &&
+        p->count >= 65536 && context->thread_pool->worker_count == 1 &&
+        (((uintptr_t)inputs[0] | (uintptr_t)outputs[0]) & 1) == 0) {
+        if (context->is_cancelled(context->cancellation_context)) return REDWOOD_CANCELLED;
+        return apply_bf16(&task);
+    }
     size_t tiles = p->count / 4096 + (p->count % 4096 != 0);
     size_t serial_limit = p->output_dtype == REDWOOD_FP32 ? 16384 : 4096;
     if (p->count <= serial_limit) {

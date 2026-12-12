@@ -125,8 +125,14 @@ static RedwoodStatus normalize(void *opaque, size_t row, size_t worker) {
     const Parameters *p = t->p;
     if (t->context->is_cancelled(t->context->cancellation_context)) return REDWOOD_CANCELLED;
     size_t offset = row * p->width;
+    /* Vectorize loads and squares, keeping both reductions in scalar order. */
     float mean = 0.0f;
     size_t i = 0;
+    for (; p->width - i >= 4; i += 4) {
+        if ((i & 1023) == 0 && t->context->is_cancelled(t->context->cancellation_context)) return REDWOOD_CANCELLED;
+        float32x4_t v = load4(t->input, offset + i, p->input_dtype);
+        for (size_t j = 0; j < 4; ++j) mean += v[j];
+    }
     for (; i < p->width; ++i) {
         if ((i & 1023) == 0 && t->context->is_cancelled(t->context->cancellation_context)) return REDWOOD_CANCELLED;
         mean += redwood_load(t->input, offset + i, p->input_dtype).f;
@@ -139,6 +145,12 @@ static RedwoodStatus normalize(void *opaque, size_t row, size_t worker) {
     float variance = 0.0f;
     i = 0;
     if (p->output_dtype != REDWOOD_FP32) {
+        for (; p->width - i >= 4; i += 4) {
+            if ((i & 1023) == 0 && t->context->is_cancelled(t->context->cancellation_context)) return REDWOOD_CANCELLED;
+            float32x4_t v = vsubq_f32(load4(t->input, offset + i, p->input_dtype), center);
+            float32x4_t squared = vmulq_f32(v, v);
+            for (size_t j = 0; j < 4; ++j) variance += squared[j];
+        }
         for (; i < p->width; ++i) {
             if ((i & 1023) == 0 && t->context->is_cancelled(t->context->cancellation_context)) return REDWOOD_CANCELLED;
             float value = redwood_load(t->input, offset + i, p->input_dtype).f - mean;
