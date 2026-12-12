@@ -28,7 +28,7 @@ The names and shapes above assume an LLM declaring `tokens` and `reset`. Another
 Runtime(directory, *, threads=None)
 ```
 
-`directory` is a compiled model directory. `threads` overrides its execution thread count. Opening the runtime verifies the bundle and prepares native resources. Use a context manager to release them.
+`directory` is a compiled model directory. `threads` overrides the CPU worker's thread count. Opening the runtime verifies the bundle and prepares native resources. Use a context manager to release them.
 
 ### `inputs` and `outputs`
 
@@ -94,6 +94,6 @@ Create a fresh session after failed native execution. See [sessions and cancella
 
 ## Backend boundary
 
-Runtime controls private CPU backend code that allocates memory, owns the thread pool and executes the manifest. Users select the backend during compilation and the thread count during execution.
+The compiled manifest selects the CPU or Metal worker. The CPU worker owns its thread pool. The Metal worker owns its GPU buffers, command queue and compute pipelines. Omit `threads` when opening a Metal model.
 
 A bundle requires compatible instructions, software capabilities and native ABI. See [files and versions](files-and-versions.md).

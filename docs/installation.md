@@ -14,7 +14,7 @@ uv run redwood version
 
 For pip environments, use `pip install redwood-trillim`, then `redwood version`.
 
-The first `redwood` command sets up the bundled CPU worker, kernels and benchmark helper, and moves skills into your project's `.agents/skills/`. No compiler is needed for inference or tuning. Python imports and CLI commands use `redwood`.
+The first `redwood` command sets up the bundled workers, kernels and benchmark helpers, and moves skills into your project's `.agents/skills/`. No compiler is needed for inference or tuning. Python imports and CLI commands use `redwood`.
 
 ## Build from source
 
@@ -31,6 +31,19 @@ uv run redwood version
 
 The build tasks install the native components in your Redwood data directory.
 
+## Metal on Apple silicon
+
+The macOS arm64 wheel includes both CPU and Metal workers. Choose Metal with `redwood compile model.rdl --backend metal`.
+
+To build the Metal components from source, install Apple's Metal Toolchain and run the following commands in the checkout.
+
+```sh
+uv run task build-metal
+uv run task kernels --backend metal
+```
+
+The Metal build uses Clang and finds `metal` and `metallib` through `xcrun`. Set `REDWOOD_METAL_TOOLCHAIN` to the directory containing both tools to use a separate installation. Running models with prebuilt kernels requires no compiler.
+
 ## Toolchains
 
 For source builds and custom kernels, Redwood tries available toolchains, starting with Zig, followed by GCC and Clang. Windows also has MinGW candidates. You can explicitly select C and C++ compilers with `CC` and `CXX`.
@@ -41,7 +54,7 @@ For source builds and custom kernels, Redwood tries available toolchains, starti
 | macOS | Install a compatible toolchain; Apple platforms can use Accelerate for BLAS kernels |
 | Windows | Use a compatible Zig or MinGW toolchain |
 
-Build `scalar` or the current machine's `x86` or `neon` backend.
+For CPU builds, choose `scalar` or the current machine's `x86` or `neon` backend.
 
 Some kernels require OpenBLAS or Accelerate. The compiler considers each kernel when its hardware and software requirements are available.
 

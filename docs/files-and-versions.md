@@ -14,8 +14,10 @@ $REDWOOD_HOME/
       <backend>/
     backends/
       cpu/
+      metal/
     bench/
-      native.so
+      cpu.so
+      metal.so
     compiled/
       <model-name>/
 ```
@@ -30,11 +32,13 @@ These filenames are managed by Redwood even on platforms with a different usual 
 
 A compiled model carries its selected kernel libraries. Recompile it to use kernels from an updated store.
 
-## CPU worker
+## Workers
 
 The CPU worker lives under `<version>/backends/cpu/`, named `worker` or `worker.exe`. Wheels supply it on the first CLI command. From a source checkout, build it with `uv run task build-cpu`.
 
-The compiler uses `<version>/bench/native.so` for kernel benchmarking. Wheels supply this helper too.
+The macOS arm64 wheel also includes `<version>/backends/metal/worker`. Build it from source with `uv run task build-metal`.
+
+The compiler uses `<version>/bench/cpu.so` for CPU benchmarking and scalar reference checks. The macOS arm64 wheel also provides `<version>/bench/metal.so` for GPU benchmarking.
 
 ## Compiled models
 

@@ -20,10 +20,12 @@ Supply each checkpoint as a named `NAME=PATH` argument.
 | `model.rdl` | Program describing the model's computation | Required |
 | `NAME=PATH` | A checkpoint or processing-asset binding | As required by the RDL |
 | `--output PATH` | New compiled model directory | Versioned `compiled/` directory |
-| `--backend scalar\|x86\|neon` | Target CPU backend | Host backend |
+| `--backend scalar\|x86\|neon\|metal` | Target backend | Host backend |
 | `--depth none\|low\|high` | Kernel search effort | `none` |
 | `--threads N` | Tuning threads and default execution threads | CPU count reported to Python |
 | `--max-input-size N` | Default bound for variable input dimensions | `4096` |
+
+The [Metal backend](installation.md#metal-on-apple-silicon) targets Apple silicon. Omit `--threads` for Metal during compilation and execution. The GPU manages its own threads.
 
 Compilation validates checkpoint paths early. Ctrl+C stops compilation and removes incomplete output. See [compiler](compiler.md) for bounds, search levels and artifacts.
 
@@ -51,7 +53,7 @@ The CLI uses [Model](model.md), including its processors. Your application suppl
 ## `redwood kernels`
 
 ```sh
-redwood kernels [--backend scalar|x86|neon] FILE.c [FILE.c ...]
+redwood kernels [--backend scalar|x86|neon|metal] FILE.c [FILE.c ...]
 ```
 
 Compile the supplied kernels and relink the custom library while retaining other custom kernels. At least one source file is required. Recompiling a custom symbol replaces that implementation; built-in symbols cannot be replaced through this command.

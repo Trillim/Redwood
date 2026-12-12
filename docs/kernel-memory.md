@@ -50,7 +50,7 @@ Follow the cache update policy declared in RDL and stay within its fixed capacit
 
 ## Thread pool
 
-The context supplies a backend-owned `RedwoodThreadPool`. Submit work through its `run` function:
+The CPU context supplies a backend-owned `RedwoodThreadPool`. Submit work through its `run` function:
 
 ```c
 context->thread_pool->run(
@@ -67,10 +67,18 @@ The call waits until its tasks stop. Stack-owned task data can therefore remain 
 
 For a BLAS path, coordinate library threading with Redwood's pool to avoid oversubscribing the CPU.
 
+## Metal dispatch
+
+The worker registers the model's arena, caches, weights and constants once. It registers each request's inputs before execution. Pass pointers into this storage as [Metal bindings](kernels.md#metal-kernels). The backend copies inline constants when encoding a dispatch, so a layout struct can live on the stack.
+
+A successful dispatch can return while GPU work is pending. Treat tensor, cache and scratch pointers as addresses for shader bindings. Reading or writing their contents in C can race with an earlier dispatch. Prepare inline constants from parameters or local values.
+
+The worker preserves dispatch order, waits before host access and finishes pending work before delivering tokens or results. On cancellation it discards unsubmitted work and waits for submitted work to finish before releasing storage.
+
 ## Cancellation and failure
 
 Check `context->is_cancelled(context->cancellation_context)` at entry and between bounded work chunks. Keep checks outside tight arithmetic loops when practical. External calls need bounded work too; cancellation is observed at the next check.
 
 Return `REDWOOD_CANCELLED` when stopped, `REDWOOD_ERROR` on failure and `REDWOOD_OK` on success. Propagate failures and cancellation from worker tasks.
 
-All workers must stop using invocation buffers before the kernel returns any status. The runtime treats a failed or cancelled session as unusable, since its outputs or caches may already be partly written.
+CPU tasks must stop using invocation buffers before the kernel returns any status. The runtime treats a failed or cancelled session as unusable, since its outputs or caches may already be partly written.

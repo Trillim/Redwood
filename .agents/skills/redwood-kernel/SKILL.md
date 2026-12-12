@@ -1,11 +1,11 @@
 ---
 name: redwood-kernel
-description: Implement or optimize a C kernel for Redwood
+description: Implement or optimize Redwood CPU kernels in C and Metal kernels in C and Metal Shading Language.
 ---
 
 # Redwood Kernel
 
-Implement or optimize a standalone C kernel for one backend.
+Implement one standalone kernel for a single backend.
 
 ## File structure
 
@@ -40,12 +40,21 @@ Use capability constants from `common.h`, including any required SIMD instructio
 - Cache storage comes through input/output bindings; respect its position, capacity and layout
 - Do **NOT** retain invocation pointers after returning
 
-## Execution
+## CPU execution
 
 - Use the thread pool supplied in the context; do **NOT** spawn threads and avoid writing races
 - Check cancellation at entry and between chunks, outside hot arithmetic loops
 - Wait for all workers to stop accessing invocation memory before returning
 - Return `REDWOOD_OK`, `REDWOOD_CANCELLED` or `REDWOOD_ERROR` as appropriate
+
+## Metal execution
+
+- Put Metal Shading Language under `#if defined(__METAL_VERSION__)` and C under `#else` in the same `.c` file. Define shared layout structs above the conditional using fields with matching sizes and alignment.
+- Declare `REDWOOD_METAL_LIBRARY(name)` at file scope on the C side. Use the exported kernel name for `name` and require `REDWOOD_CAP_METAL`.
+- Only shaders may read or write tensor, cache and scratch contents. C can inspect parameters, calculate offsets, choose shaders and prepare dispatches.
+- Use a local `RedwoodMetalBinding` array in shader `[[buffer(i)]]` order. Bind a tensor or scratch pointer with zero constant bytes. For inline parameters use the address and byte size, up to 4096 bytes per binding.
+- Set `RedwoodMetalGrid` to the total thread counts and threadgroup dimensions. Use `{0, 1, 1}` for automatic group width in a one-dimensional dispatch.
+- Call `REDWOOD_METAL_DISPATCH(context, name, "shader_entry", bindings, grid)`. Propagate any non-OK status immediately. The backend owns synchronization and copies inline parameters during dispatch.
 
 ## Compilation
 

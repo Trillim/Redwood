@@ -38,9 +38,31 @@ REDWOOD_KERNEL RedwoodStatus redwood_scalar_example(
 
 Inputs and outputs are pointer arrays in the declared order. Parameters tell this implementation how to interpret them. Cache storage also comes through these bindings.
 
-The context supplies cancellation and a backend-owned thread pool. Use supplied memory, avoid heap allocations and return only after workers stop accessing invocation data.
+The context supplies cancellation and either a CPU thread pool or a Metal dispatch function. Use supplied memory and avoid heap allocations. Follow the [buffer lifetime rules](kernel-memory.md) for your backend.
 
 Return `REDWOOD_OK`, `REDWOOD_CANCELLED` or `REDWOOD_ERROR`. Poll cancellation at entry and between bounded chunks of work, outside the innermost arithmetic loop where possible.
+
+## Metal kernels
+
+Keep the shader and host code in one `.c` file. Put the shader under `#if defined(__METAL_VERSION__)` and the C implementation under `#else`. Both compilers can read a shared layout struct above the conditional. The build embeds the compiled shader library in the host object.
+
+Include `common.h` on the C side, declare `REDWOOD_METAL_LIBRARY(my_add)` at file scope and require `REDWOOD_CAP_METAL` in the capabilities function. The C function reads parameters, computes offsets and chooses the shader. Only the shader may read or write tensor, cache and scratch contents.
+
+For example, a host function named `my_add` can dispatch a shader named `add` with two inputs, one output and a layout struct.
+
+```c
+const RedwoodMetalBinding bindings[] = {
+    {inputs[0], 0}, {inputs[1], 0}, {outputs[0], 0}, {&layout, sizeof(layout)}
+};
+const RedwoodMetalGrid grid = {{count, 1, 1}, {0, 1, 1}};
+return REDWOOD_METAL_DISPATCH(context, my_add, "add", bindings, grid);
+```
+
+Each position in the bindings array corresponds to the shader's `[[buffer(i)]]`. Use zero bytes for a tensor or scratch pointer. A positive size copies up to 4096 bytes of constants during dispatch. The grid gives the number of threads along each axis and the threadgroup dimensions. The worker chooses the group width when it is zero.
+
+For multiple dispatches, check each return value and propagate errors or cancellation immediately. The worker handles [ordering and synchronization](kernel-memory.md#metal-dispatch).
+
+Build a custom kernel with `redwood kernels --backend metal my_add.c`. See [Metal setup](installation.md#metal-on-apple-silicon) for the required tools.
 
 ## Match the actual computation
 
