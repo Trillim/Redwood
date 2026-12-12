@@ -90,6 +90,8 @@ static const Layout *packed_layout(uint32_t dtype) {
     return dtype >= REDWOOD_GRP_INT4 && dtype <= REDWOOD_MXFP4 ? &layouts[dtype - REDWOOD_GRP_INT4] : NULL;
 }
 
+enum { PREFILL_ROWS = 256, PREFILL_WIDTH = 4096 };
+
 static RedwoodStatus requirements(const void *parameters, size_t *inputs, size_t *outputs, size_t *scratch) {
     const Parameters *p = parameters;
     inputs[0] = inputs[1] = inputs[2] = outputs[0] = *scratch = 0;
@@ -109,6 +111,11 @@ static RedwoodStatus requirements(const void *parameters, size_t *inputs, size_t
     inputs[1] = p->outputs * groups * record;
     inputs[2] = p->tokens * sizeof(float);
     outputs[0] = p->tokens * p->outputs * bytes;
+    if (p->tokens >= 16 && p->outputs >= 8) {
+        size_t rows = p->tokens < PREFILL_ROWS ? p->tokens : PREFILL_ROWS;
+        size_t width = p->width < PREFILL_WIDTH ? p->width : PREFILL_WIDTH;
+        *scratch = rows * width;
+    }
     return REDWOOD_OK;
 }
 
@@ -356,6 +363,37 @@ static bool has_dotprod(void) {
     return support == 2;
 }
 
+DOTPROD static inline int32x4_t dot_int6(const Block *block, const int8_t *input) {
+    int32x4_t sum = vdupq_n_s32(0);
+    int8x16_t subscales = vld1q_s8(block->subscales);
+    for (size_t half = 0; half < 2; ++half) {
+        uint8x16_t upper[2] = {
+            vld1q_u8(block->high + half * 32), vld1q_u8(block->high + half * 32 + 16),
+        };
+        int16x8_t scales = vmovl_s8(half ? vget_high_s8(subscales) : vget_low_s8(subscales));
+        for (size_t part = 0; part < 2; ++part) {
+            int32x4_t dots[4];
+            for (size_t j = 0; j < 4; ++j) {
+                size_t lane = part * 2 + j / 2;
+                uint8x16_t lo = vld1q_u8(block->values + half * 64 + part * 32 + (j % 2) * 16);
+                uint8x16_t hi = vshlq_u8(upper[j % 2], vdupq_n_s8(4 - (int)lane * 2));
+                lo = j < 2 ? vandq_u8(lo, vdupq_n_u8(15)) : vshrq_n_u8(lo, 4);
+                uint8x16_t code = vorrq_u8(lo, vandq_u8(hi, vdupq_n_u8(48)));
+                int8x16_t w = vreinterpretq_s8_u8(vsubq_u8(code, vdupq_n_u8(32)));
+                int8x16_t x = vld1q_s8(input + half * 128 + part * 64 + j * 16);
+                dots[j] = dot_product(vdupq_n_s32(0), x, w);
+            }
+            // Reduce four independent 16-value subgroups before scaling.
+            int32x4_t total = vpaddq_s32(vpaddq_s32(dots[0], dots[1]), vpaddq_s32(dots[2], dots[3]));
+            int16x4_t scale = part ? vget_high_s16(scales) : vget_low_s16(scales);
+            sum = vmlaq_s32(sum, total, vmovl_s16(scale));
+        }
+    }
+    return sum;
+}
+
+enum { MAX_DECODE_WIDTH = 8192 };
+
 DOTPROD __attribute__((always_inline))
 static inline RedwoodStatus project_dotprod_columns(const Task *task, size_t row, size_t rows,
                                                 size_t first, size_t end, uint32_t dtype,
@@ -369,15 +407,33 @@ static inline RedwoodStatus project_dotprod_columns(const Task *task, size_t row
     const size_t block_bytes = q6 ? 128 : ternary ? 32 : 16;
     const bool lowbit_tail = !direct_decode && p->width % LOWBIT_WIDTH != 0;
     const size_t full_groups = task->groups - lowbit_tail;
+    const size_t chunks = q6 && rows == 1 ? 0 : group_width / 16;
     const uint8x16_t sign_mask = {128, 64, 32, 16, 8, 4, 2, 1, 128, 64, 32, 16, 8, 4, 2, 1};
     const uint8x16_t first_pair = {0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1};
     const uint8x16_t one = vdupq_n_u8(1);
+    const size_t cancel_interval = rows == 1 ? 2048 / group_width : (q6 ? 1 : group32 ? 8 : 2);
+    const bool binary = dtype == REDWOOD_GRP_BINARY && activation_sums && p->width <= MAX_DECODE_WIDTH;
+    int8x16_t planes[MAX_DECODE_WIDTH / 16];
+    if (binary) {
+        // Group activations by bit position so every SDOT can use a whole packed block.
+        for (size_t g = 0; g < full_groups; ++g) {
+            if ((g & 15) == 0 && task->context->is_cancelled(task->context->cancellation_context)) {
+                return REDWOOD_CANCELLED;
+            }
+            const int8_t *x = task->input + row * p->width + g * LOWBIT_WIDTH;
+            int8x16x4_t a = vld4q_s8(x), b = vld4q_s8(x + 64);
+            for (size_t i = 0; i < 4; ++i) {
+                planes[g * 8 + i] = vuzp1q_s8(a.val[i], b.val[i]);
+                planes[g * 8 + i + 4] = vuzp2q_s8(a.val[i], b.val[i]);
+            }
+        }
+    }
     size_t column = first;
     for (; end - column >= LOWBIT_COLUMNS; column += LOWBIT_COLUMNS) {
         float32x4_t totals[PACKED_ROWS] = {0};
         uint8x16_t invalid = vdupq_n_u8(0);
         for (size_t g = 0; g < full_groups; ++g) {
-            if ((g & (q6 ? 0 : group32 ? 7 : 1)) == 0 && task->context->is_cancelled(task->context->cancellation_context)) {
+            if ((g & (cancel_interval - 1)) == 0 && task->context->is_cancelled(task->context->cancellation_context)) {
                 return REDWOOD_CANCELLED;
             }
             uint8x16_t packed[2][LOWBIT_COLUMNS];
@@ -388,7 +444,11 @@ static inline RedwoodStatus project_dotprod_columns(const Task *task, size_t row
                 size_t block = (column + c) * task->groups + g;
                 const uint8_t *values = task->values + block * block_bytes;
                 if (dtype == REDWOOD_MXFP4) {
-                    mxfp4_scales[c] = redwood_mxfp4_scale(task->scales[block]) * 0.5f;
+                    if (rows == 1) {
+                        scale_bits[c] = task->scales[block];
+                    } else {
+                        mxfp4_scales[c] = redwood_mxfp4_scale(task->scales[block]) * 0.5f;
+                    }
                 } else {
                     memcpy(&scale_bits[c], task->scales + block * 2, sizeof(scale_bits[c]));
                 }
@@ -412,19 +472,50 @@ static inline RedwoodStatus project_dotprod_columns(const Task *task, size_t row
 
             int32x4_t dots[PACKED_ROWS][LOWBIT_COLUMNS] = {0};
             const int8_t *input = task->input + row * p->width + g * group_width;
+            if (q6 && rows == 1) {
+                for (size_t c = 0; c < LOWBIT_COLUMNS; ++c) {
+                    dots[0][c] = dot_int6(&blocks[c], input);
+                }
+            }
 #if defined(__clang__)
 #pragma clang loop unroll(full)
 #elif defined(__GNUC__)
 #pragma GCC unroll 8
 #endif
-            for (size_t chunk = 0; chunk < group_width / 16; ++chunk) {
+            for (size_t chunk = 0; chunk < chunks; ++chunk) {
                 int8x16_t activations[PACKED_ROWS];
                 for (size_t r = 0; r < rows; ++r) {
-                    activations[r] = vld1q_s8(input + r * p->width + chunk * 16);
+                    if (binary) {
+                        activations[r] = planes[g * 8 + chunk];
+                    } else if (dtype == REDWOOD_MXFP4 && rows == 1) {
+                        activations[r] = vld2q_s8(input).val[chunk];
+                    } else {
+                        activations[r] = vld1q_s8(input + r * p->width + chunk * 16);
+                    }
                 }
                 for (size_t c = 0; c < LOWBIT_COLUMNS; ++c) {
                     int8x16_t weights;
-                    if (direct_decode) {
+                    if (binary) {
+                        weights = vreinterpretq_s8_u8(vtstq_u8(packed[0][c], vdupq_n_u8(128 >> chunk)));
+                    } else if (rows == 1 && group32) {
+                        uint8x16_t bytes = vld1q_u8(blocks[c].values);
+                        uint8x16_t codes = chunk ? vshrq_n_u8(bytes, 4) : vandq_u8(bytes, vdupq_n_u8(15));
+                        if (dtype == REDWOOD_MXFP4) {
+                            const int8x16_t palette = {0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12};
+                            weights = vqtbl1q_s8(palette, codes);
+                        } else if (dtype == REDWOOD_GRP_INT5) {
+                            const uint8x16_t mask = {1, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 64, 128};
+                            uint32_t high;
+                            memcpy(&high, blocks[c].high, sizeof(high));
+                            uint8x16_t indices = vaddq_u8(first_pair, vdupq_n_u8(chunk * 2));
+                            uint8x16_t bits = vqtbl1q_u8(vreinterpretq_u8_u32(vdupq_n_u32(high)), indices);
+                            // A clear high bit means the low nibble represents a negative value.
+                            uint8x16_t sign = vorrq_u8(vtstq_u8(bits, mask), vdupq_n_u8(15));
+                            weights = vreinterpretq_s8_u8(vornq_u8(codes, sign));
+                        } else {
+                            weights = vreinterpretq_s8_u8(activation_sums ? codes : vsubq_u8(codes, vdupq_n_u8(8)));
+                        }
+                    } else if (direct_decode) {
                         weights = decode(&blocks[c], chunk * 16);
                     } else if (ternary) {
                         int8x16_t shift = vdupq_n_s8((int)(chunk / 2) * 2 - 6);
@@ -447,14 +538,24 @@ static inline RedwoodStatus project_dotprod_columns(const Task *task, size_t row
                     }
                 }
             }
-            const float32x4_t scales = dtype == REDWOOD_MXFP4 ? vld1q_f32(mxfp4_scales)
-                : vreinterpretq_f32_u32(vshll_n_u16(vld1_u16(scale_bits), 16));
+            float32x4_t scales;
+            if (dtype != REDWOOD_MXFP4) {
+                scales = vreinterpretq_f32_u32(vshll_n_u16(vld1_u16(scale_bits), 16));
+            } else if (rows == 1) {
+                // E8M0 has one subnormal scale and reserves exponent 255 for NaN.
+                uint32x4_t e = vmovl_u16(vld1_u16(scale_bits));
+                uint32x4_t bits = vmaxq_u32(vshlq_n_u32(e, 23), vdupq_n_u32(0x00400000));
+                bits = vbslq_u32(vceqq_u32(e, vdupq_n_u32(255)), vdupq_n_u32(0x7fc00000), bits);
+                scales = vmulq_n_f32(vreinterpretq_f32_u32(bits), 0.5f);
+            } else {
+                scales = vld1q_f32(mxfp4_scales);
+            }
             for (size_t r = 0; r < rows; ++r) {
                 int32x4_t first_pair_sum = vpaddq_s32(dots[r][0], dots[r][1]);
                 int32x4_t second_pair_sum = vpaddq_s32(dots[r][2], dots[r][3]);
                 int32x4_t sums = vpaddq_s32(first_pair_sum, second_pair_sum);
                 if (activation_sums) {
-                    if (!ternary) {
+                    if (dtype == REDWOOD_GRP_BINARY) {
                         sums = vshlq_n_s32(vnegq_s32(sums), 1);
                     }
                     sums = vsubq_s32(sums, vdupq_n_s32(activation_sums[g]));
@@ -502,22 +603,28 @@ static inline RedwoodStatus project_dotprod_dtype(const Task *task, size_t row, 
     }
 }
 
-enum { MAX_SUM_GROUPS = 128 };
+enum { MAX_SUM_GROUPS = 256 };
 
 DOTPROD
 static RedwoodStatus project_lowbit_decode(const Task *task, size_t row, size_t first, size_t end) {
     int16_t sums[MAX_SUM_GROUPS];
     const int8_t *input = task->input + row * task->p->width;
-    const size_t groups = task->p->width / LOWBIT_WIDTH;
+    const bool int4 = task->p->weight_dtype == REDWOOD_GRP_INT4;
+    const size_t width = int4 ? GROUP32_WIDTH : LOWBIT_WIDTH;
+    const size_t groups = task->p->width / width;
     for (size_t g = 0; g < groups; ++g) {
         if ((g & 15) == 0 && task->context->is_cancelled(task->context->cancellation_context)) {
             return REDWOOD_CANCELLED;
         }
         int16x8_t sum = vdupq_n_s16(0);
-        for (size_t k = 0; k < LOWBIT_WIDTH; k += 16) {
-            sum = vpadalq_s8(sum, vld1q_s8(input + g * LOWBIT_WIDTH + k));
+        for (size_t k = 0; k < width; k += 16) {
+            sum = vpadalq_s8(sum, vld1q_s8(input + g * width + k));
         }
-        sums[g] = vaddvq_s16(sum);
+        // Subtract the INT4 zero point once per group instead of once per weight.
+        sums[g] = vaddvq_s16(sum) * (int4 ? 8 : 1);
+    }
+    if (int4) {
+        return project_dotprod_columns(task, row, 1, first, end, REDWOOD_GRP_INT4, sums);
     }
     if (task->p->weight_dtype == REDWOOD_GRP_BINARY) {
         return project_dotprod_columns(task, row, 1, first, end, REDWOOD_GRP_BINARY, sums);
@@ -532,7 +639,7 @@ static RedwoodStatus project_dotprod_rows(const Task *task, size_t row, size_t r
     }
     if (rows == 1) {
         const uint32_t dtype = task->p->weight_dtype;
-        if ((dtype == REDWOOD_GRP_BINARY || dtype == REDWOOD_GRP_TERNARY) &&
+        if ((dtype == REDWOOD_GRP_BINARY || dtype == REDWOOD_GRP_TERNARY || dtype == REDWOOD_GRP_INT4) &&
             task->groups <= MAX_SUM_GROUPS && end - first >= LOWBIT_COLUMNS * 2) {
             return project_lowbit_decode(task, row, first, end);
         }
@@ -833,6 +940,131 @@ static RedwoodStatus project_i8mm(void *opaque, size_t tile, size_t worker) {
     }
 }
 
+enum { ROW_PAIRS = 2, COLUMN_PAIRS = 4 };
+
+static inline float prefill_scale(const Task *task, size_t index, const Block *block) {
+    if (block->dtype == REDWOOD_GRP_TERNARY) {
+        uint8x16_t a = vld1q_u8(block->values);
+        uint8x16_t b = vld1q_u8(block->values + 16);
+        uint8x16_t invalid = vorrq_u8(vandq_u8(a, vshrq_n_u8(a, 1)), vandq_u8(b, vshrq_n_u8(b, 1)));
+        if (vmaxvq_u8(vandq_u8(invalid, vdupq_n_u8(0x55)))) {
+            return NAN;
+        }
+    }
+    return weight_scale(task, index);
+}
+
+I8MM __attribute__((always_inline))
+static inline void prefill_group(const Task *task, const int8x16_t *input, size_t rows, size_t column,
+                                 size_t group, size_t width, float32x4_t *totals) {
+    int8x16_t weights[Q6_WIDTH / 8][COLUMN_PAIRS];
+    int32x4_t subscales[Q6_WIDTH / 16][COLUMN_PAIRS];
+    float32x4_t scales[COLUMN_PAIRS];
+    const Layout *layout = task->layout;
+    for (size_t c = 0; c < COLUMN_PAIRS; ++c) {
+        size_t a = (column + 2 * c) * task->groups + group;
+        size_t b = a + task->groups;
+        Block left = {task->values + a * layout->values, task->high + a * layout->high,
+                      task->subscales + a * layout->subscales, task->p->weight_dtype};
+        Block right = {task->values + b * layout->values, task->high + b * layout->high,
+                       task->subscales + b * layout->subscales, task->p->weight_dtype};
+        float32x2_t pair = {prefill_scale(task, a, &left), prefill_scale(task, b, &right)};
+        scales[c] = vcombine_f32(pair, pair);
+        for (size_t k = 0; k < width / 16; ++k) {
+            int8x16_t x = decode(&left, k * 16);
+            int8x16_t y = decode(&right, k * 16);
+            weights[2 * k][c] = zip_low_s8(x, y);
+            weights[2 * k + 1][c] = zip_high_s8(x, y);
+            if (width == Q6_WIDTH) {
+                int32x2_t s = {left.subscales[k], right.subscales[k]};
+                subscales[k][c] = vcombine_s32(s, s);
+            }
+        }
+    }
+    for (size_t r = 0; r < rows; r += 2 * ROW_PAIRS) {
+        int32x4_t dots[ROW_PAIRS][COLUMN_PAIRS] = {0};
+        for (size_t k = 0; k < width / 16; ++k) {
+            for (size_t i = 0; i < ROW_PAIRS; ++i) {
+                for (size_t c = 0; c < COLUMN_PAIRS; ++c) {
+                    int32x4_t dot = width == Q6_WIDTH ? vdupq_n_s32(0) : dots[i][c];
+                    dot = matrix_product(dot, input[i], weights[2 * k][c]);
+                    dot = matrix_product(dot, input[ROW_PAIRS + i], weights[2 * k + 1][c]);
+                    dots[i][c] = width == Q6_WIDTH ? vmlaq_s32(dots[i][c], dot, subscales[k][c]) : dot;
+                }
+            }
+            input += 2 * ROW_PAIRS;
+        }
+        for (size_t i = 0; i < ROW_PAIRS; ++i) {
+            for (size_t c = 0; c < COLUMN_PAIRS; ++c) {
+                totals[c] = vfmaq_f32(totals[c], vcvtq_f32_s32(dots[i][c]), scales[c]);
+            }
+            totals += COLUMN_PAIRS;
+        }
+    }
+}
+
+I8MM
+static RedwoodStatus prefill(const Task *task, int8x16_t *scratch) {
+    const Parameters *p = task->p;
+    size_t width = task->layout->width;
+    size_t row = 0;
+    for (; p->tokens - row >= 2 * ROW_PAIRS;) {
+        size_t rows = p->tokens - row < PREFILL_ROWS ? p->tokens - row : PREFILL_ROWS;
+        rows -= rows % (2 * ROW_PAIRS);
+        // Group-major panels let every row reuse the same decoded weight group.
+        int8x16_t *packed = scratch;
+        for (size_t g = 0; g < task->groups; ++g) {
+            if (task->context->is_cancelled(task->context->cancellation_context)) {
+                return REDWOOD_CANCELLED;
+            }
+            for (size_t r = 0; r < rows; r += 2 * ROW_PAIRS) {
+                for (size_t k = 0; k < width; k += 16) {
+                    for (size_t i = 0; i < ROW_PAIRS; ++i) {
+                        const int8_t *a = task->input + (row + r + 2 * i) * p->width + g * width + k;
+                        int8x16_t x = vld1q_s8(a), y = vld1q_s8(a + p->width);
+                        packed[i] = zip_low_s8(x, y);
+                        packed[ROW_PAIRS + i] = zip_high_s8(x, y);
+                    }
+                    packed += 2 * ROW_PAIRS;
+                }
+            }
+        }
+        size_t column = 0;
+        for (; p->outputs - column >= 2 * COLUMN_PAIRS; column += 2 * COLUMN_PAIRS) {
+            float32x4_t totals[PREFILL_ROWS / 2 * COLUMN_PAIRS] = {0};
+            for (size_t g = 0; g < task->groups; ++g) {
+                if (task->context->is_cancelled(task->context->cancellation_context)) {
+                    return REDWOOD_CANCELLED;
+                }
+                const int8x16_t *input = scratch + g * rows * width / 16;
+                if (width == Q6_WIDTH) {
+                    prefill_group(task, input, rows, column, g, Q6_WIDTH, totals);
+                } else if (width == LOWBIT_WIDTH) {
+                    prefill_group(task, input, rows, column, g, LOWBIT_WIDTH, totals);
+                } else {
+                    prefill_group(task, input, rows, column, g, GROUP32_WIDTH, totals);
+                }
+            }
+            for (size_t r = 0; r < rows; r += 2) {
+                for (size_t c = 0; c < COLUMN_PAIRS; c += 2) {
+                    float32x4_t a = totals[r / 2 * COLUMN_PAIRS + c];
+                    float32x4_t b = totals[r / 2 * COLUMN_PAIRS + c + 1];
+                    store_tile(task, row + r, column + 2 * c, zip_low_f32(a, b));
+                    store_tile(task, row + r + 1, column + 2 * c, zip_high_f32(a, b));
+                }
+            }
+        }
+        if (column < p->outputs) {
+            RedwoodStatus status = project_i8mm_edges(task, row, rows, column, p->outputs);
+            if (status != REDWOOD_OK) {
+                return status;
+            }
+        }
+        row += rows;
+    }
+    return project_i8mm_edges(task, row, p->tokens - row, 0, p->outputs);
+}
+
 #endif
 
 REDWOOD_KERNEL RedwoodStatus redwood_neon_packed_quantized_linear(
@@ -877,6 +1109,11 @@ REDWOOD_KERNEL RedwoodStatus redwood_neon_packed_quantized_linear(
     const bool lowbit = p->weight_dtype == REDWOOD_GRP_BINARY || p->weight_dtype == REDWOOD_GRP_TERNARY;
     const bool supported_width = lowbit ? p->width >= LOWBIT_WIDTH : p->width % layout->width == 0;
     if (supported_width && (group32 || lowbit || p->weight_dtype == REDWOOD_DUBGRP_INT6) && has_dotprod()) {
+        if (workers == 1 && scratch && p->tokens >= 16 && p->outputs >= 8 &&
+            p->width <= PREFILL_WIDTH && p->width % layout->width == 0 &&
+            has_i8mm()) {
+            return prefill(&task, scratch);
+        }
         project_task = project_dotprod;
         bool prefer_i8mm = p->tokens >= I8MM_ROWS;
 #if defined(__APPLE__)
@@ -918,7 +1155,7 @@ REDWOOD_KERNEL const RedwoodParameterSchema *redwood_neon_packed_quantized_linea
     };
     static const size_t inputs[] = {1, 1, 4}, outputs[] = {1};
     static const RedwoodParameterSchema schema = {
-        sizeof(Parameters), REDWOOD_ALIGNOF(Parameters), 5, fields, 3, 1, requirements, NULL, inputs, outputs, 1,
+        sizeof(Parameters), REDWOOD_ALIGNOF(Parameters), 5, fields, 3, 1, requirements, NULL, inputs, outputs, 16,
     };
     return &schema;
 }
