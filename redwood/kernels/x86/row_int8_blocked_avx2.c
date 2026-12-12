@@ -54,9 +54,6 @@ SIMD static RedwoodStatus project(void *opaque, size_t task_index, size_t worker
             __m256i x = _mm256_loadu_si256((const __m256i *)(input + k));
             __m256i magnitude = _mm256_abs_epi8(x);
             const int8_t *block = weight + k * 32;
-            if (k + 64 < p->width) {
-                for (size_t i = 0; i < 1024; i += 64) _mm_prefetch(block + 2048 + i, _MM_HINT_T0);
-            }
             for (size_t i = 0; i < 32; ++i) {
                 __m256i w = _mm256_loadu_si256((const __m256i *)(block + i * 32));
                 __m256i signed_weight = _mm256_sign_epi8(w, x);

@@ -182,6 +182,9 @@ FAST static RedwoodStatus project(void *opaque, size_t tile, size_t worker) {
     if (rows == 4 && p->a_dtype == REDWOOD_BF16 && p->b_dtype == REDWOOD_BF16) {
         return project_rows(t, row, 4, first, end, REDWOOD_BF16, REDWOOD_BF16);
     }
+    if (rows == 4 && p->a_dtype == REDWOOD_FP32 && p->b_dtype == REDWOOD_BF16) {
+        return project_rows(t, row, 4, first, end, REDWOOD_FP32, REDWOOD_BF16);
+    }
     return project_rows(t, row, rows, first, end, p->a_dtype, p->b_dtype);
 }
 static RedwoodStatus portable(void *opaque, size_t tile, size_t worker) {
