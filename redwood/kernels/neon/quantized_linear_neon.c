@@ -1023,9 +1023,6 @@ REDWOOD_KERNEL RedwoodStatus redwood_neon_quantized_linear(
     const bool matrix = (cpu_features & 6) == 6 && p->tokens >= MATRIX_ROWS && p->width >= TERNARY_WIDTH;
     size_t column_step = decode || matrix ? FAST_COLUMNS : 2;
     columns = columns / column_step * column_step;
-    if (decode && workers >= 8 && columns > 64) {
-        columns = 64;
-    }
     if (columns < 16) {
         columns = 16;
     }

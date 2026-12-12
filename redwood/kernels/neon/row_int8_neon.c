@@ -786,7 +786,8 @@ REDWOOD_KERNEL RedwoodStatus redwood_neon_row_int8(
         return REDWOOD_ERROR;
     }
     size_t task_factor = p->tokens >= 8 ? 1 : 2;
-    if (p->tokens == 1 && workers > 1 && p->outputs / workers >= 512) {
+    // Target at least 256 weight rows per task when subdividing large projections.
+    if (p->tokens == 1 && workers > 1 && p->outputs / workers >= 2048) {
         task_factor = 8;
     }
     size_t columns = p->outputs / workers / task_factor;
