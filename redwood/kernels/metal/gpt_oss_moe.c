@@ -1,4 +1,4 @@
-enum { MAX_EXPERTS = 256, MAX_ROUTES = 16, TILE = 32, PANEL_ROWS = 4096 };
+enum { MAX_EXPERTS = 256, MAX_ROUTES = 16, TILE = 32, PANEL_ROWS = 4096, ROUTER_THREADS = 256 };
 
 typedef struct {
     unsigned int rows, width, hidden, experts, routes;
@@ -39,42 +39,55 @@ static inline float2 quantize(float value) {
     return float2(rint(value * refined_divide(1.0f, step)), scale);
 }
 
-kernel void route(
+// Reduce each expert projection across a threadgroup, dividing the input
+// quantization between the same groups.
+kernel void logits(
     device const ushort *x [[buffer(0)]],
     device const ushort *router [[buffer(1)]],
     device const ushort *bias [[buffer(2)]],
-    device Route *selected [[buffer(3)]],
+    device float *values [[buffer(3)]],
     device float *quantized [[buffer(4)]],
     device atomic_uint *tile_count [[buffer(5)]],
     constant Layout &p [[buffer(6)]],
-    uint token [[threadgroup_position_in_grid]],
+    uint2 group [[threadgroup_position_in_grid]],
     uint tid [[thread_index_in_threadgroup]],
     uint lane [[thread_index_in_simdgroup]],
     uint simd [[simdgroup_index_in_threadgroup]]
 ) {
-    threadgroup float logits[MAX_EXPERTS];
+    uint token = group.y, expert = group.x;
     x += token * p.width;
-    if (tid == 0 && token == 0) atomic_store_explicit(tile_count, 0u, memory_order_relaxed);
-    for (uint i = tid; i < p.width; i += 1024) {
+    if (tid == 0 && token == 0 && expert == 0) atomic_store_explicit(tile_count, 0u, memory_order_relaxed);
+    for (uint i = expert * ROUTER_THREADS + tid; i < p.width; i += p.experts * ROUTER_THREADS) {
         uint at = token * p.width + i;
         float2 q = quantize(bf16(x[i]));
         quantized[at] = q.x;
         if (lane == 0) quantized[p.rows * p.width + at / 32] = q.y;
     }
-    for (uint expert = simd; expert < p.experts; expert += 32) {
-        device const ushort *w = router + expert * p.width;
-        float sum = 0;
-        for (uint i = lane * 4; i < p.width; i += 128) {
-            auto a = *reinterpret_cast<device const packed_ushort4 *>(x + i);
-            auto b = *reinterpret_cast<device const packed_ushort4 *>(w + i);
-            sum += dot(as_type<float4>(uint4(a) << 16), as_type<float4>(uint4(b) << 16));
-        }
-        sum = simd_sum(sum);
-        if (lane == 0) logits[expert] = rounded(rounded(sum) + bf16(bias[expert]));
+
+    threadgroup float partial[ROUTER_THREADS / 32];
+    device const ushort *w = router + expert * p.width;
+    float sum = 0;
+    for (uint i = tid * 4; i < p.width; i += ROUTER_THREADS * 4) {
+        auto a = *reinterpret_cast<device const packed_ushort4 *>(x + i);
+        auto b = *reinterpret_cast<device const packed_ushort4 *>(w + i);
+        sum += dot(as_type<float4>(uint4(a) << 16), as_type<float4>(uint4(b) << 16));
     }
+    sum = simd_sum(sum);
+    if (lane == 0) partial[simd] = sum;
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if (simd != 0) return;
+    sum = simd_sum(lane < ROUTER_THREADS / 32 ? partial[lane] : 0);
+    if (lane == 0) values[token * p.experts + expert] = rounded(rounded(sum) + bf16(bias[expert]));
+}
 
+kernel void choose(
+    device Route *selected [[buffer(0)]],
+    device const float *values [[buffer(1)]],
+    constant Layout &p [[buffer(2)]],
+    uint token [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]]
+) {
+    auto logits = values + token * p.experts;
     selected += token * p.routes;
     float maximum = 0, mass = 0;
     float score = 0;
@@ -141,13 +154,22 @@ static inline float scale(uchar exponent, ushort2 codes, device atomic_uint *err
     return as_type<float>(exponent ? uint(exponent) << 23 : 0x00400000u);
 }
 
-constant float palette[] = {
-    0, 0.5f, 1, 1.5f, 2, 3, 4, 6, 0, -0.5f, -1, -1.5f, -2, -3, -4, -6
+struct Decoded {
+    float4 lo;
+    float4 hi;
 };
 
-static inline float4 unpack(ushort bits) {
-    return float4(palette[bits & 15], palette[(bits >> 4) & 15],
-                  palette[(bits >> 8) & 15], palette[bits >> 12]);
+static inline Decoded unpack(ushort2 pair) {
+    // Align the E2M1 magnitude with the low exponent bits and the high
+    // mantissa bit in FP16. Moving the signs separately yields the exact
+    // E2M1 values scaled by 2^-14, including subnormals for magnitude 0.5.
+    uint bits = as_type<uint>(pair);
+    uint2 words = uint2(bits << 4, bits);
+    uint2 first = ((words & 0x00700070u) << 5) | ((words & 0x00800080u) << 8);
+    uint2 last = ((words & 0x70007000u) >> 3) | (words & 0x80008000u);
+    float4 ab = float4(as_type<half4>(first).xzyw);
+    float4 cd = float4(as_type<half4>(last).xzyw);
+    return {float4(ab.xy, cd.xy) * 0x1p14f, float4(ab.zw, cd.zw) * 0x1p14f};
 }
 
 // Keep the reduction residual when rounding exp to FP32 before quantization.
@@ -189,15 +211,19 @@ static inline void project(
     x += (gate ? slot / p.routes : slot) * k;
     device const uchar *scales = reinterpret_cast<device const uchar *>(w + size_t(p.experts) * n * (k / 4));
     size_t block = (size_t(expert) * n + column) * (k / 32);
+    w += block * 8;
+    scales += block;
     float2 sum = 0;
     for (uint i = lane * 8; i < k; i += 256) {
         float4 lo = *reinterpret_cast<device const float4 *>(x + i);
         float4 hi = *reinterpret_cast<device const float4 *>(x + i + 4);
         float step = gate ? steps[i / 32] : 1;
         for (uint c = 0; c < 2; ++c) {
-            size_t b = block + c * (k / 32) + i / 32;
-            ushort2 pair = *reinterpret_cast<device const packed_ushort2 *>(w + b * 8 + (i % 32) / 4);
-            sum[c] += (dot(lo, unpack(pair.x)) + dot(hi, unpack(pair.y))) * (scale(scales[b], pair, error) * step);
+            uint b = c * (k / 32) + i / 32;
+            ushort2 pair = *reinterpret_cast<device const packed_ushort2 *>(w + c * (k / 4) + i / 4);
+            auto weights = unpack(pair);
+            float value = dot(lo, weights.lo) + dot(hi, weights.hi);
+            sum[c] += value * (scale(scales[b], pair, error) * step);
         }
     }
     sum = simd_sum(sum);
@@ -236,13 +262,13 @@ static inline void project_tiled(
     device const uint *order, device const uint2 *tiles, device const uint *counter,
     threadgroup float *a, threadgroup float *b, uint2 group, uint tid, uint simd, uint lane
 ) {
-    if (group.y >= *counter) return;
-    uint2 tile = tiles[group.y];
+    if (group.x >= *counter) return;
+    uint2 tile = tiles[group.x];
     uint expert = tile.x / p.rows;
     order += tile.x;
     uint n = gate ? p.hidden * 2 : p.width;
     uint k = gate ? p.width : p.hidden;
-    uint col = group.x * TILE;
+    uint col = group.y * TILE;
     device const uchar *scales = reinterpret_cast<device const uchar *>(w + size_t(p.experts) * n * (k / 4));
     size_t block = (size_t(expert) * n + col + tid / 4) * (k / 32);
     device const float *steps = x + p.rows * k;
@@ -273,8 +299,9 @@ static inline void project_tiled(
         threadgroup_barrier(mem_flags::mem_threadgroup);
         *reinterpret_cast<threadgroup float4 *>(a + local) = lo;
         *reinterpret_cast<threadgroup float4 *>(a + local + 4) = hi;
-        *reinterpret_cast<threadgroup float4 *>(b + local) = unpack(packed.x) * factor;
-        *reinterpret_cast<threadgroup float4 *>(b + local + 4) = unpack(packed.y) * factor;
+        auto weights = unpack(packed);
+        *reinterpret_cast<threadgroup float4 *>(b + local) = weights.lo * factor;
+        *reinterpret_cast<threadgroup float4 *>(b + local + 4) = weights.hi * factor;
         threadgroup_barrier(mem_flags::mem_threadgroup);
         for (uint d = 0; d < TILE; d += 8) {
             simdgroup_float8x8 left[2], right[2];
@@ -419,12 +446,18 @@ REDWOOD_KERNEL RedwoodStatus redwood_metal_gpt_oss_moe(
     for (size_t start = 0; start < p->rows; start += rows) {
         layout.rows = p->rows - start < rows ? p->rows - start : rows;
         size_t count = layout.rows * p->routes;
+        // Reuse the expert index table for logits until we bucket the routes.
         const RedwoodMetalBinding routing[] = {
             {(const uint16_t *)inputs[0] + start * p->width, 0}, {inputs[1], 0}, {inputs[2], 0},
-            {routes, 0}, {x, 0}, {counter, 0}, {&layout, sizeof(layout)}
+            {order, 0}, {x, 0}, {counter, 0}, {&layout, sizeof(layout)}
         };
-        RedwoodMetalGrid grid = {{layout.rows * 1024, 1, 1}, {1024, 1, 1}};
-        RedwoodStatus status = REDWOOD_METAL_DISPATCH(context, redwood_metal_gpt_oss_moe, "route", routing, grid);
+        RedwoodMetalGrid grid = {{p->experts * ROUTER_THREADS, layout.rows, 1}, {ROUTER_THREADS, 1, 1}};
+        RedwoodStatus status = REDWOOD_METAL_DISPATCH(context, redwood_metal_gpt_oss_moe, "logits", routing, grid);
+        if (status != REDWOOD_OK) return status;
+
+        const RedwoodMetalBinding choice[] = {{routes, 0}, {order, 0}, {&layout, sizeof(layout)}};
+        grid = (RedwoodMetalGrid){{layout.rows * 32, 1, 1}, {32, 1, 1}};
+        status = REDWOOD_METAL_DISPATCH(context, redwood_metal_gpt_oss_moe, "choose", choice, grid);
         if (status != REDWOOD_OK) return status;
 
         bool tiled = count >= p->experts * 8;
@@ -450,7 +483,7 @@ REDWOOD_KERNEL RedwoodStatus redwood_metal_gpt_oss_moe(
                     bindings[0], bindings[1], bindings[2], bindings[3], bindings[4], bindings[5], bindings[6],
                     {order, 0}, {tiles, 0}, {counter, 0}
                 };
-                grid = (RedwoodMetalGrid){{n / TILE * 128, count / TILE + p->experts, 1}, {128, 1, 1}};
+                grid = (RedwoodMetalGrid){{(count / TILE + p->experts) * 128, n / TILE, 1}, {128, 1, 1}};
                 entry = stage ? "down_tiled" : "gate_tiled";
                 status = REDWOOD_METAL_DISPATCH(context, redwood_metal_gpt_oss_moe, entry, matrix, grid);
             } else {
