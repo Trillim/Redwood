@@ -353,8 +353,17 @@ DOTPROD static RedwoodStatus project_decode(void *opaque, size_t tile, size_t wo
                 }
             }
         }
-        for (size_t c = 0; c < count; ++c) {
-            store(task, 0, column + c, vaddvq_s32(sums[c]));
+        if (count == 4 && p->output_dtype == REDWOOD_FP32) {
+            int32x4_t dots = vpaddq_s32(vpaddq_s32(sums[0], sums[1]), vpaddq_s32(sums[2], sums[3]));
+            uint16x4_t bits;
+            memcpy(&bits, task->weight + p->outputs * p->width + column * 2, sizeof(bits));
+            float32x4_t scales = vreinterpretq_f32_u32(vshll_n_u16(bits, 16));
+            float32x4_t values = vmulq_f32(vcvtq_f32_s32(dots), vmulq_n_f32(scales, 1.0f / task->scales[0]));
+            memcpy((uint8_t *)task->output + column * sizeof(float), &values, sizeof(values));
+        } else {
+            for (size_t c = 0; c < count; ++c) {
+                store(task, 0, column + c, vaddvq_s32(sums[c]));
+            }
         }
     }
     return REDWOOD_OK;
@@ -777,6 +786,9 @@ REDWOOD_KERNEL RedwoodStatus redwood_neon_row_int8(
         return REDWOOD_ERROR;
     }
     size_t task_factor = p->tokens >= 8 ? 1 : 2;
+    if (p->tokens == 1 && workers > 1 && p->outputs / workers >= 512) {
+        task_factor = 8;
+    }
     size_t columns = p->outputs / workers / task_factor;
     columns = columns / 8 * 8;
     if (columns < 16) {
