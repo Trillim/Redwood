@@ -1,3 +1,15 @@
+#if defined(__linux__) && defined(__x86_64__) && (defined(__clang__) ? __clang_major__ >= 14 : __GNUC__ >= 12)
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE
+#endif
+#include <asm/prctl.h>
+#include <cpuid.h>
+#include <sys/syscall.h>
+#include <unistd.h>
+#if defined(ARCH_REQ_XCOMP_PERM) && defined(ARCH_GET_XCOMP_PERM)
+#define HAVE_AMX_BF16 1
+#endif
+#endif
 #include "common.h"
 #include <cpuid.h>
 #include <immintrin.h>
@@ -294,6 +306,157 @@ static RedwoodStatus portable(void *opaque, size_t tile, size_t worker) {
     }
     return REDWOOD_OK;
 }
+
+#ifdef HAVE_AMX_BF16
+// Tile data is an opt-in extended register state on Linux.
+static bool tiles_available(void) {
+    unsigned a, b, c, d;
+    const unsigned features = (1u << 24) | (1u << 22);
+    if (!__get_cpuid_count(7, 0, &a, &b, &c, &d) || (d & features) != features) return false;
+    if (!__get_cpuid(1, &a, &b, &c, &d) || !(c & bit_OSXSAVE)) return false;
+    unsigned long state;
+    if (syscall(SYS_arch_prctl, ARCH_GET_XCOMP_PERM, &state) != 0) return false;
+    return (state & (1ul << 18)) || syscall(SYS_arch_prctl, ARCH_REQ_XCOMP_PERM, 18) == 0;
+}
+
+// A tile row holds the same adjacent pair of BF16 weights from each output column.
+WIDE static void transpose_pairs(const uint8_t *w, size_t stride, uint8_t *dest) {
+    __m256i a[8], b[8];
+    for (size_t i = 0; i < 8; ++i)
+        a[i] = _mm256_loadu_si256((const __m256i *)(w + i * stride));
+    for (size_t i = 0; i < 8; i += 2) {
+        b[i] = _mm256_unpacklo_epi32(a[i], a[i + 1]);
+        b[i + 1] = _mm256_unpackhi_epi32(a[i], a[i + 1]);
+    }
+    for (size_t i = 0; i < 8; i += 4) {
+        a[i] = _mm256_unpacklo_epi64(b[i], b[i + 2]);
+        a[i + 1] = _mm256_unpackhi_epi64(b[i], b[i + 2]);
+        a[i + 2] = _mm256_unpacklo_epi64(b[i + 1], b[i + 3]);
+        a[i + 3] = _mm256_unpackhi_epi64(b[i + 1], b[i + 3]);
+    }
+    for (size_t i = 0; i < 4; ++i) {
+        _mm256_storeu_si256((__m256i *)(dest + i * 128), _mm256_permute2x128_si256(a[i], a[i + 4], 0x20));
+        _mm256_storeu_si256((__m256i *)(dest + (i + 4) * 128), _mm256_permute2x128_si256(a[i], a[i + 4], 0x31));
+    }
+}
+
+enum { AM = 64, AN = 128, AK = 64 };
+
+WIDE static inline __m128i high_bits(__m256 x) {
+    __m256i v = _mm256_srli_epi32(_mm256_castps_si256(x), 16);
+    return _mm_packus_epi32(_mm256_castsi256_si128(v), _mm256_extracti128_si256(v, 1));
+}
+
+// Truncate the leading byte of significand at a time. Three BF16 parts retain all 24 FP32 bits.
+WIDE static bool pack_fp32(const float *x, size_t rows, size_t stride, uint16_t *a) {
+    const __m256 mask = _mm256_castsi256_ps(_mm256_set1_epi32(-65536));
+    __m256i rejected = _mm256_setzero_si256();
+    for (size_t row = 0; row < rows; ++row) {
+        for (size_t k = 0; k < AK; k += 8) {
+            __m256 v = _mm256_loadu_ps(x + row * stride + k);
+            // Exponents below -103 can leave a subnormal low part, which AMX flushes.
+            __m256i bits = _mm256_and_si256(_mm256_castps_si256(v), _mm256_set1_epi32(0x7fffffff));
+            __m256i small = _mm256_cmpgt_epi32(_mm256_set1_epi32(24 << 23), bits);
+            __m256i special = _mm256_cmpgt_epi32(bits, _mm256_set1_epi32(0x7f7fffff));
+            small = _mm256_andnot_si256(_mm256_cmpeq_epi32(bits, _mm256_setzero_si256()), small);
+            rejected = _mm256_or_si256(rejected, _mm256_or_si256(small, special));
+            uint16_t *target = a + row * AK + k;
+            for (size_t part = 0; part < 3; ++part) {
+                _mm_storeu_si128((__m128i *)(target + part * AM * AK), high_bits(v));
+                v = _mm256_sub_ps(v, _mm256_and_ps(v, mask));
+            }
+        }
+    }
+    if (!_mm256_testz_si256(rejected, rejected)) return false;
+    if (rows % 32) {
+        for (size_t p = 0; p < 3; ++p)
+            memset(a + p * AM * AK + rows * AK, 0, (32 - rows % 32) * AK * 2);
+    }
+    return true;
+}
+
+__attribute__((target("amx-tile,amx-bf16")))
+static void mixed_panel(const uint16_t *a, const uint8_t *b, float *out, size_t rows, size_t n, size_t depth) {
+    static const struct {
+        uint8_t palette, reserved[15];
+        uint16_t columns[16];
+        uint8_t rows[16];
+    } config = {1, {0}, {64, 64, 64, 64, 64, 64, 64, 64}, {16, 16, 16, 16, 16, 16, 16, 16}};
+    // Keep four result tiles live while reusing each weight pair across all three parts.
+    _tile_loadconfig(&config);
+    for (size_t i = 0; i < rows; i += 32) {
+        for (size_t j = 0; j < n; j += 32) {
+            float *c = out + i * AN + j;
+            if (!depth) {
+                _tile_zero(0);
+                _tile_zero(1);
+                _tile_zero(2);
+                _tile_zero(3);
+            } else {
+                _tile_loadd(0, c, AN * 4);
+                _tile_loadd(1, c + 16, AN * 4);
+                _tile_loadd(2, c + 16 * AN, AN * 4);
+                _tile_loadd(3, c + 16 * AN + 16, AN * 4);
+            }
+            for (size_t t = 0; t < AK; t += 32) {
+                const uint8_t *w = b + j * AK * 2 + t * 64;
+                _tile_loadd(6, w, 128);
+                _tile_loadd(7, w + 64, 128);
+                for (size_t part = 0; part < 3; ++part) {
+                    const uint16_t *x = a + (part * AM + i) * AK + t;
+                    _tile_loadd(4, x, AK * 2);
+                    _tile_loadd(5, x + 16 * AK, AK * 2);
+                    _tile_dpbf16ps(0, 4, 6);
+                    _tile_dpbf16ps(1, 4, 7);
+                    _tile_dpbf16ps(2, 5, 6);
+                    _tile_dpbf16ps(3, 5, 7);
+                }
+            }
+            _tile_stored(0, c, AN * 4);
+            _tile_stored(1, c + 16, AN * 4);
+            _tile_stored(2, c + 16 * AN, AN * 4);
+            _tile_stored(3, c + 16 * AN + 16, AN * 4);
+        }
+    }
+    _tile_release();
+}
+
+FAST static RedwoodStatus mixed_prefill(void *opaque, size_t tile, size_t worker) {
+    (void)worker;
+    const Task *task = opaque;
+    const RedwoodMatmulParameters *p = task->p;
+    size_t tiles = (p->m + AM - 1) / AM;
+    size_t col = tile / tiles * AN, row = tile % tiles * AM;
+    size_t m = p->m - row < AM ? p->m - row : AM;
+    size_t n = p->n - col < AN ? p->n - col : AN;
+    _Alignas(64) float c[AM * AN];
+    _Alignas(64) uint8_t b[AN * AK * 2];
+    _Alignas(64) uint16_t a[3 * AM * AK];
+    for (size_t d = 0; d < p->k; d += AK) {
+        if (task->context->is_cancelled(task->context->cancellation_context)) return REDWOOD_CANCELLED;
+        const float *x = (const float *)task->input + row * p->a_row_stride + d;
+        if (!pack_fp32(x, m, p->a_row_stride, a)) {
+            for (size_t i = 0; i < m; i += 4) {
+                size_t count = m - i < 4 ? m - i : 4;
+                RedwoodStatus status = project_rows(task, row + i, count, col, col + n, REDWOOD_FP32, REDWOOD_BF16);
+                if (status != REDWOOD_OK) return status;
+            }
+            return REDWOOD_OK;
+        }
+        for (size_t j = 0; j < n; j += 8) {
+            const uint8_t *w = (const uint8_t *)task->weight + ((j + col) * p->b_col_stride + d) * 2;
+            uint8_t *dst = b + j / 32 * 32 * AK * 2 + (j % 32) * 4;
+            for (size_t k = 0; k < AK; k += 16)
+                transpose_pairs(w + k * 2, p->b_col_stride * 2, dst + k * 64);
+        }
+        mixed_panel(a, b, c, m, n, d);
+    }
+    for (size_t i = 0; i < m; ++i)
+        memcpy((float *)task->output + (row + i) * p->n + col, c + i * AN, n * 4);
+    return REDWOOD_OK;
+}
+#endif
+
 REDWOOD_KERNEL RedwoodStatus redwood_x86_dense_avx2(void *const *outputs, const void *const *inputs, void *scratch,
                                                     const void *parameters, const RedwoodKernelContext *context) {
     (void)scratch;
@@ -315,6 +478,12 @@ REDWOOD_KERNEL RedwoodStatus redwood_x86_dense_avx2(void *const *outputs, const 
         size_t rows = p->m / 4 + (p->m % 4 != 0), tiles = p->n / 64 + (p->n % 64 != 0);
         if (p->m > 1 && p->n >= 3 && p->k >= 8 && p->k % 8 == 0 &&
             p->a_dtype == REDWOOD_FP32 && p->b_dtype == REDWOOD_BF16 && p->out_dtype == REDWOOD_FP32) {
+#ifdef HAVE_AMX_BF16
+            if (p->m >= 32 && p->k >= 256 && p->k % AK == 0 && p->n % 32 == 0 && tiles_available()) {
+                size_t count = ((p->m + AM - 1) / AM) * ((p->n + AN - 1) / AN);
+                return context->thread_pool->run(context->thread_pool->context, count, mixed_prefill, &task);
+            }
+#endif
             tiles = p->n / PREFILL_COLUMNS + (p->n % PREFILL_COLUMNS != 0);
             return context->thread_pool->run(context->thread_pool->context, rows * tiles, prefill, &task);
         }
