@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import ctypes as c
+import json
 import os
 import platform
 import re
@@ -139,9 +140,52 @@ def _kernel_symbol(source: Path, assembly: bytes, *, leading_underscore: bool) -
     return roots[0]
 
 
+def _embed_metal(source: Path, name: str, assembly: Path) -> None:
+    tools = os.environ.get("REDWOOD_METAL_TOOLCHAIN")
+    shader = assembly.with_suffix(".metal")
+    air = assembly.with_suffix(".air")
+    library = assembly.with_suffix(".metallib")
+    shutil.copyfile(source, shader)
+    sdk = subprocess.check_output(["xcrun", "--show-sdk-path"], text=True).strip()
+    compiler = (
+        [str(Path(tools) / "metal")] if tools else ["xcrun", "-sdk", "macosx", "metal"]
+    )
+    linker = (
+        [str(Path(tools) / "metallib")]
+        if tools
+        else ["xcrun", "-sdk", "macosx", "metallib"]
+    )
+    _run(
+        [
+            *compiler,
+            "-std=metal3.0",
+            "-mmacosx-version-min=13.0",
+            "-isysroot",
+            sdk,
+            "-O3",
+            "-c",
+            str(shader),
+            "-o",
+            str(air),
+        ]
+    )
+    _run([*linker, str(air), "-o", str(library)])
+    # Append the library to the host assembly so each kernel still produces one object.
+    path = json.dumps(str(library.resolve()), ensure_ascii=False)
+    start, end = f"_{name}_metal_start", f"_{name}_metal_end"
+    with assembly.open("a") as stream:
+        stream.write(
+            f"\n.section __TEXT,__const\n.p2align 4\n"
+            f".private_extern {start}\n{start}:\n"
+            f".incbin {path}\n"
+            f".private_extern {end}\n{end}:\n"
+        )
+
+
 def _build(request: _KernelRequest, *, progress: Callable[[str], None]) -> None:
     backend = request.backend or _host_backend()
-    destination = _build_backend(backend, request.sources, _compilers(), progress)
+    compilers = (("clang",),) if backend == "metal" else _compilers()
+    destination = _build_backend(backend, request.sources, compilers, progress)
     progress(f"Built {backend} custom kernels in {destination}")
 
 
@@ -153,13 +197,13 @@ def _build_builtin(
         if backend is not None
         else tuple(dict.fromkeys(("scalar", _host_backend())))
     )
-    compilers = _compilers()
+    compilers = (("clang",),) if backend == "metal" else _compilers()
     for selected_backend in backends:
         sources = tuple(
             sorted((_KERNEL_ROOT / selected_backend).rglob("*.c"))
             + (
                 sorted((_KERNEL_ROOT / "scalar").rglob("*.c"))
-                if selected_backend != "scalar"
+                if selected_backend not in ("scalar", "metal")
                 else []
             )
         )
@@ -177,7 +221,10 @@ def _build_backend(
     *,
     builtin: bool = False,
 ) -> Path:
-    if backend != "scalar" and backend != _host_backend():
+    if backend == "metal":
+        if sys.platform != "darwin" or _host_backend() != "neon":
+            raise ValueError("Metal kernels require an Apple Silicon Mac")
+    elif backend != "scalar" and backend != _host_backend():
         raise ValueError(
             f"cannot build {backend} kernels on a {platform.machine()} host"
         )
@@ -272,6 +319,8 @@ def _build_backend(
                         )
                     if name in updated:
                         raise ValueError(f"duplicate kernel symbol: {name}")
+                    if backend == "metal":
+                        _embed_metal(source, name, assembly)
                     objects.mkdir(exist_ok=True)
                     output = objects / f".{name}.new.o"
                     updated.add(name)

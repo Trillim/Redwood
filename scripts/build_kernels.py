@@ -12,7 +12,7 @@ def main() -> None:
     from redwood.compiler.kernels.kernel_dataclasses import _Backend
 
     parser = ArgumentParser(description="Build built-in kernels from this checkout")
-    parser.add_argument("--backend", choices=("scalar", "x86", "neon"))
+    parser.add_argument("--backend", choices=("scalar", "x86", "neon", "metal"))
     arguments = parser.parse_args()
     try:
         _build_builtin(cast(_Backend | None, arguments.backend), progress=print)

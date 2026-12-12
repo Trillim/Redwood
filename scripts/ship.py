@@ -19,6 +19,7 @@ from redwood.compiler.kernels.build import (
     _FLAGS,
     _KERNEL_ROOT,
     _backend_sources,
+    _embed_metal,
     _kernel_symbol,
     _run,
 )
@@ -65,6 +66,8 @@ def compile_kernel(
         timeout=COMPILE_TIMEOUT,
     )
     symbol = _kernel_symbol(source, assembly.read_bytes(), leading_underscore=macos)
+    if backend == "metal":
+        _embed_metal(source, symbol, assembly)
     _run(
         [*compiler, "-c", str(assembly), "-o", str(output)],
         workspace=workspace,
@@ -132,9 +135,20 @@ def main() -> None:
                         str(sdk / "System/Library/Frameworks"),
                     ]
                 )
-            for selected in ("scalar", backend):
+            apple_silicon = name == "macos-arm64"
+            kernels = ["scalar", backend]
+            workers = ["cpu"]
+            if apple_silicon:
+                kernels.append("metal")
+                workers.append("metal")
+            for selected in kernels:
+                cc = (
+                    ["clang", "-target", "arm64-apple-macos13.0"]
+                    if selected == "metal"
+                    else compiler
+                )
                 sources = sorted((_KERNEL_ROOT / selected).glob("*.c"))
-                if selected != "scalar":
+                if selected not in ("scalar", "metal"):
                     sources.extend(sorted((_KERNEL_ROOT / "scalar").glob("*.c")))
                 with ThreadPoolExecutor(max_workers=jobs) as pool:
                     results = list(
@@ -142,7 +156,7 @@ def main() -> None:
                             partial(
                                 compile_kernel,
                                 backend=selected,
-                                compiler=compiler,
+                                compiler=cc,
                                 workspace=workspace,
                                 macos=macos,
                             ),
@@ -163,7 +177,7 @@ def main() -> None:
                 directory.mkdir(parents=True)
                 _run(
                     [
-                        *compiler,
+                        *cc,
                         "-s",
                         "-dynamiclib" if macos else "-shared",
                         f"@{response}",
@@ -177,53 +191,69 @@ def main() -> None:
                 )
                 (directory / "index.json").write_text(index.model_dump_json() + "\n")
                 print(f"  Built {len(index.symbols)} {selected} kernels", flush=True)
-            worker = native / "backends/cpu" / ("worker.exe" if windows else "worker")
-            worker.parent.mkdir(parents=True)
-            harness = native / "bench/cpu.so"
-            harness.parent.mkdir(parents=True)
-            _run(
-                [
-                    zig,
-                    "c++",
-                    *compiler[2:],
-                    "-O3",
-                    "-s",
-                    "-std=c++20",
-                    "-Wall",
-                    "-Wextra",
-                    "-Werror",
-                    "-Wpedantic",
-                    "-ffp-contract=off",
-                    "-municode" if windows else "-pthread",
-                    "-I",
-                    str(_KERNEL_ROOT),
-                    *_backend_sources("cpu"),
-                    *(["-ldl"] if "linux" in target else []),
-                    "-o",
-                    str(worker),
-                ],
-                workspace=workspace,
-                timeout=LINK_TIMEOUT,
-            )
-            _run(
-                [
-                    zig,
-                    "c++",
-                    *compiler[2:],
-                    *(flag for flag in _FLAGS if flag != "-std=c11"),
-                    "-s",
-                    "-std=c++20",
-                    *([] if windows else ["-pthread"]),
-                    "-dynamiclib" if macos else "-shared",
-                    "-I",
-                    str(_KERNEL_ROOT),
-                    *_backend_sources("cpu", harness=True),
-                    "-o",
-                    str(harness),
-                ],
-                workspace=workspace,
-                timeout=LINK_TIMEOUT,
-            )
+            for kind in workers:
+                cxx = [zig, "c++", *compiler[2:]]
+                if kind == "metal":
+                    cxx = [
+                        zig,
+                        "c++",
+                        "-target",
+                        target,
+                        "-mcpu=baseline",
+                        "--sysroot",
+                        str(sdk),
+                        "-L",
+                        "/usr/lib",
+                        "-isystem",
+                        str(sdk / "usr/include"),
+                        "-F",
+                        "/System/Library/Frameworks",
+                    ]
+                worker = (
+                    native / "backends" / kind / ("worker.exe" if windows else "worker")
+                )
+                worker.parent.mkdir(parents=True)
+                harness = native / "bench" / f"{kind}.so"
+                harness.parent.mkdir(parents=True, exist_ok=True)
+                _run(
+                    [
+                        *cxx,
+                        "-O3",
+                        "-s",
+                        "-std=c++20",
+                        "-Wall",
+                        "-Wextra",
+                        "-Werror",
+                        "-Wpedantic",
+                        "-ffp-contract=off",
+                        "-municode" if windows else "-pthread",
+                        "-I",
+                        str(_KERNEL_ROOT),
+                        *_backend_sources(kind),
+                        *(["-ldl"] if "linux" in target else []),
+                        "-o",
+                        str(worker),
+                    ],
+                    workspace=workspace,
+                    timeout=LINK_TIMEOUT,
+                )
+                _run(
+                    [
+                        *cxx,
+                        *(flag for flag in _FLAGS if flag != "-std=c11"),
+                        "-s",
+                        "-std=c++20",
+                        *([] if windows else ["-pthread"]),
+                        "-dynamiclib" if macos else "-shared",
+                        "-I",
+                        str(_KERNEL_ROOT),
+                        *_backend_sources(kind, harness=True),
+                        "-o",
+                        str(harness),
+                    ],
+                    workspace=workspace,
+                    timeout=LINK_TIMEOUT,
+                )
             for path in native.rglob("*"):
                 if path.suffix in {".lib", ".pdb"}:
                     path.unlink()
