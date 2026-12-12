@@ -35,23 +35,23 @@ _CANCEL_GRACE = 0.1
 _CLOSE_GRACE = 0.2
 
 _execution = RLock()
-_active: ReferenceType[_CPU] | None = None
-_sessions: WeakSet[_CPU] = WeakSet()
+_active: ReferenceType[_Worker] | None = None
+_sessions: WeakSet[_Worker] = WeakSet()
 _handlers: dict[int, int | Callable[[int, FrameType | None], object] | None] = {}
 
 
-def _worker_path() -> Path:
-    override = os.environ.get("REDWOOD_CPU_WORKER")
+def _worker_path(worker: str) -> Path:
+    override = os.environ.get(f"REDWOOD_{worker.upper()}_WORKER")
     name = "worker.exe" if sys.platform == "win32" else "worker"
     path = (
         Path(override).expanduser().resolve()
         if override
-        else _VERSION_ROOT / "backends/cpu" / name
+        else _VERSION_ROOT / "backends" / worker / name
     )
     if not path.is_file():
         raise FileNotFoundError(
-            f"CPU worker executable not found: {path}. "
-            "Run 'redwood version' to initialize the installed wheel or"
+            f"{worker} worker executable not found: {path}. "
+            "Run 'redwood version' to initialize the installed wheel or "
             "force reinstall the package if the executables are deleted."
         )
     return path
@@ -71,7 +71,7 @@ def _relay_signal(signum: int, frame: FrameType | None) -> None:
         signal.raise_signal(signum)
 
 
-def _register_signals(session: _CPU) -> None:
+def _register_signals(session: _Worker) -> None:
     _sessions.add(session)
     if current_thread() is not main_thread():
         return
@@ -82,7 +82,7 @@ def _register_signals(session: _CPU) -> None:
             signal.signal(signum, _relay_signal)
 
 
-def _unregister_signals(session: _CPU) -> None:
+def _unregister_signals(session: _Worker) -> None:
     _sessions.discard(session)
     if _sessions or current_thread() is not main_thread():
         return
@@ -112,7 +112,7 @@ def _close_worker(process: subprocess.Popen[bytes]) -> None:
         process.stdout.close()
 
 
-class _CPU:
+class _Worker:
     def __init__(
         self,
         directory: Path,
@@ -121,6 +121,8 @@ class _CPU:
     ) -> None:
         if sys.byteorder != "little":
             raise ValueError("compiled models require a little-endian host")
+        if manifest.backend == "metal" and threads is not None:
+            raise ValueError("Metal manages its own threads")
         threads = manifest.threads if threads is None else threads
         if not 1 <= threads <= 65536:
             raise ValueError("threads must be between 1 and 65536")
@@ -136,6 +138,8 @@ class _CPU:
         if manifest.backend == "neon" and machine not in {"aarch64", "arm64"}:
             raise ValueError("ARM backend requires an ARM64 device")
         capabilities = _available_capabilities(manifest.backend)
+        if manifest.backend == "metal" and not capabilities:
+            raise ValueError("Metal requires an Apple Silicon Mac with an available GPU")
 
         self.manifest = manifest
         self.last_stats: dict[str, JsonValue] = {}
@@ -153,7 +157,7 @@ class _CPU:
         self._sending = False
         self._cancelled = False
         self._stopping = False
-        executable = _worker_path()
+        executable = _worker_path("metal" if manifest.backend == "metal" else "cpu")
         creation_flags = 0
         if sys.platform == "win32":
             creation_flags = subprocess.CREATE_NEW_PROCESS_GROUP
@@ -222,7 +226,7 @@ class _CPU:
                 watchdog.cancel()
                 watchdog.join()
             if expired.is_set():
-                raise ExecutionError("CPU worker startup timed out")
+                raise ExecutionError("worker startup timed out")
             if (
                 not response.ready
                 or response.event is not None
@@ -233,7 +237,7 @@ class _CPU:
             self._process.kill()
             self._finish()
             if expired.is_set() and isinstance(error, ExecutionError):
-                raise ExecutionError("CPU worker startup timed out") from error
+                raise ExecutionError("worker startup timed out") from error
             raise
 
     def _write(self, data: bytes | memoryview[int]) -> None:
@@ -243,7 +247,7 @@ class _CPU:
             try:
                 count = self._stdin.write(remaining)
             except OSError as error:
-                raise self._pipe_error("cannot write to CPU worker") from error
+                raise self._pipe_error("cannot write to worker") from error
             if not count:
                 raise self._pipe_error("C++ runtime did not accept request bytes")
             remaining = remaining[count:]
@@ -254,7 +258,7 @@ class _CPU:
             try:
                 count = self._stdout.readinto(remaining)
             except OSError as error:
-                raise self._pipe_error("cannot read from CPU worker") from error
+                raise self._pipe_error("cannot read from worker") from error
             if not count:
                 raise self._pipe_error("C++ runtime closed its output pipe")
             remaining = remaining[count:]
@@ -426,7 +430,7 @@ class _CPU:
                 or token is None
                 or not bounds.min <= token <= bounds.max
             ):
-                raise ExecutionError("invalid token frame from CPU worker")
+                raise ExecutionError("invalid token frame from worker")
             self._check_cancelled()
             tokens.append(token)
             on_token(TokenEvent("tokens", index, token))
@@ -434,7 +438,7 @@ class _CPU:
         outputs = self._read_outputs(response)
         if not np.array_equal(outputs["tokens"], np.asarray(tokens, dtype=dtype)):
             raise ExecutionError(
-                "CPU worker token stream disagrees with the final output"
+                "worker token stream disagrees with the final output"
             )
         return response, outputs
 

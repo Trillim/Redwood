@@ -49,10 +49,10 @@ def test_worker_launch_uses_prebuilt_executable(
     monkeypatch.delenv("REDWOOD_CPU_WORKER", raising=False)
     monkeypatch.setattr(platform, "machine", lambda: "x86_64")
     monkeypatch.setattr(executor, "_available_capabilities", lambda backend: software)
-    monkeypatch.setattr(executor, "_worker_path", lambda: tmp_path / "worker")
+    monkeypatch.setattr(executor, "_worker_path", lambda worker: tmp_path / "worker")
     monkeypatch.setattr(subprocess, "Popen", observe_launch)
     with pytest.raises(LaunchObserved):
-        executor._CPU(tmp_path, manifest, threads=None)
+        executor._Worker(tmp_path, manifest, threads=None)
 
 
 @pytest.mark.skipif(os.name != "posix", reason="requires POSIX pipes")
@@ -178,7 +178,7 @@ def test_runtime_rejects_worker_protocol_errors_and_reaps_child(
     )
     path.chmod(0o755)
     monkeypatch.delenv("REDWOOD_CPU_WORKER", raising=False)
-    monkeypatch.setattr(backend, "_worker_path", lambda: path)
+    monkeypatch.setattr(backend, "_worker_path", lambda worker: path)
 
     if startup:
         with pytest.raises(ExecutionError, match=message):

@@ -4,7 +4,7 @@ import os
 import stat
 from pathlib import Path
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, ValidationInfo, field_validator
 
 from .bench.bench_dataclasses import _BenchmarkLevel
 from .kernels.build import _host_backend
@@ -20,7 +20,19 @@ class _CompileRequest(BaseModel):
     backend: _Backend = Field(default_factory=_host_backend)
     max_input_size: int = Field(default=4096, gt=0)
     depth: _BenchmarkLevel = "none"
-    threads: int = Field(default_factory=lambda: os.cpu_count() or 1, ge=1)
+    threads: int = Field(
+        default_factory=lambda data: (
+            1 if data["backend"] == "metal" else os.cpu_count() or 1
+        ),
+        ge=1,
+    )
+
+    @field_validator("threads")
+    @classmethod
+    def _validate_threads(cls, value: int, info: ValidationInfo) -> int:
+        if info.data.get("backend") == "metal":
+            raise ValueError("Metal manages its own threads")
+        return value
 
     @field_validator("checkpoints")
     @classmethod

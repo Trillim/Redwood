@@ -19,7 +19,7 @@ class Runtime:
     """Run a compiled model with persistent caches and independently owned outputs."""
 
     def __init__(self, directory: str | Path, *, threads: int | None = None) -> None:
-        from .executor import _CPU
+        from .executor import _Worker
 
         self._lock = RLock()
         self._closed = False
@@ -29,7 +29,7 @@ class Runtime:
             directory=Path(directory).expanduser().resolve(), threads=threads
         )
         manifest = _verify(request.directory)
-        self._backend = _CPU(request.directory, manifest, request.threads)
+        self._backend = _Worker(request.directory, manifest, request.threads)
 
     @property
     def inputs(self) -> Mapping[str, TensorSpec]:
