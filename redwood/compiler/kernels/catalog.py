@@ -31,6 +31,19 @@ _LIBRARIES: dict[tuple[Path, int, int, int], c.CDLL] = {}
 
 def _hardware_capabilities(backend: _Backend) -> int:
     machine = platform.machine().lower()
+    if backend == "metal":
+        if sys.platform != "darwin" or machine not in {"aarch64", "arm64"}:
+            return 0
+        metal = c.CDLL("/System/Library/Frameworks/Metal.framework/Metal")
+        create = metal.MTLCreateSystemDefaultDevice
+        create.argtypes, create.restype = [], c.c_void_p
+        device = create()
+        if not device:
+            return 0
+        release = c.CDLL("/usr/lib/libobjc.A.dylib").objc_release
+        release.argtypes, release.restype = [c.c_void_p], None
+        release(device)
+        return _CAPABILITY_FLAGS["metal"]["metal"]
     if (
         backend == "scalar"
         or (backend == "neon" and machine not in {"aarch64", "arm64"})

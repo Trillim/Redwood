@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import argparse
 import os
 import subprocess
 import sys
@@ -9,10 +10,16 @@ from tempfile import TemporaryDirectory
 
 def main() -> None:
     root = Path(__file__).resolve().parents[1] / "redwood"
+    parser = argparse.ArgumentParser()
+    parser.add_argument("backend", choices=("cpu", "metal"))
+    backend = parser.parse_args().backend
     sys.path.insert(0, str(root.parent))
     from redwood import _VERSION_ROOT
-    from redwood.compiler.kernels.build import _backend_sources
+    from redwood.compiler.kernels.build import _backend_sources, _host_backend
     from redwood.compiler.toolchain import _compilers
+
+    if backend == "metal" and (sys.platform != "darwin" or _host_backend() != "neon"):
+        raise SystemExit("Metal requires an Apple Silicon Mac")
 
     flags = [
         "-O3",
@@ -26,16 +33,16 @@ def main() -> None:
     ]
     libraries = ["-ldl"] if sys.platform == "linux" else []
     name = "worker.exe" if sys.platform == "win32" else "worker"
-    output = _VERSION_ROOT / "backends/cpu" / name
+    output = _VERSION_ROOT / "backends" / backend / name
     output.parent.mkdir(parents=True, exist_ok=True)
     failures: list[str] = []
     try:
-        compilers = _compilers(cxx=True)
+        compilers = (("clang++",),) if backend == "metal" else _compilers(cxx=True)
     except RuntimeError as error:
         raise SystemExit(str(error)) from None
     status = 1
     for compiler in compilers:
-        print(f"Building CPU worker with {' '.join(compiler)}", flush=True)
+        print(f"Building {backend} worker with {' '.join(compiler)}", flush=True)
         try:
             with TemporaryDirectory(prefix=".build-", dir=output.parent) as temporary:
                 executable = Path(temporary) / name
@@ -53,7 +60,7 @@ def main() -> None:
                         *flags,
                         "-I",
                         str(root / "kernels"),
-                        *_backend_sources("cpu"),
+                        *_backend_sources(backend),
                         *libraries,
                         "-o",
                         str(executable),
@@ -70,7 +77,7 @@ def main() -> None:
                 else 1
             )
             continue
-        print(f"Built CPU worker: {output}")
+        print(f"Built {backend} worker: {output}")
         return
     print("all C++ compilers failed:\n" + "\n".join(failures), file=sys.stderr)
     raise SystemExit(status)

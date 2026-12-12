@@ -39,6 +39,7 @@ _SOFTWARE_CAPABILITIES = {
 }
 _CAPABILITY_FLAGS: dict[_Backend, dict[str, int]] = {
     "scalar": {**_SOFTWARE_CAPABILITIES},
+    "metal": {"metal": 1 << 8},
     "x86": {
         **_SOFTWARE_CAPABILITIES,
         "avx2": 1 << 0,
