@@ -1,6 +1,7 @@
 #if defined(__METAL_VERSION__)
 #include <metal_stdlib>
 using namespace metal;
+#pragma clang fp reassociate(off) contract(off)
 #else
 #include "common.h"
 #endif
@@ -43,7 +44,10 @@ static inline void store(device ushort *data, size_t index, float x, uint dtype)
 static inline float sigmoid(float x, uint dtype) {
     float e = rounded(exp(-abs(x)), dtype);
     float denominator = rounded(e + 1.0f, dtype);
-    return x >= 0.0f ? 1.0f / denominator : rounded(e / denominator, dtype);
+    // Preserve the FP32 quotient before the RDL casts the product.
+    bool positive = x >= 0.0f;
+    float value = precise::divide(positive ? 1.0f : e, denominator);
+    return positive ? value : rounded(value, dtype);
 }
 
 kernel void apply(
