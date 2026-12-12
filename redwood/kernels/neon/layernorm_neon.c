@@ -76,11 +76,14 @@ static inline uint16x4x4_t columns4(const uint16_t *x, size_t width) {
                            vreinterpret_u16_u32(even.val[1]), vreinterpret_u16_u32(odd.val[1])}};
 }
 
+static RedwoodStatus normalize(void *opaque, size_t row, size_t worker);
+
 /* Reduce independent rows together to keep the scalar BF16 rounding order. */
 static RedwoodStatus normalize_bf16(void *opaque, size_t tile, size_t worker) {
-    (void)worker;
     const Task *t = opaque;
     const Parameters *p = t->p;
+    size_t groups = p->rows / 4;
+    if (tile >= groups) return normalize(opaque, 4 * groups + (tile - groups), worker);
     size_t width = p->width;
     size_t offset = tile * 4 * width;
     const uint16_t *x = (const uint16_t *)t->input + offset;
@@ -197,8 +200,9 @@ REDWOOD_KERNEL RedwoodStatus redwood_neon_layernorm(void *const *outputs, const 
     const Parameters *p = parameters;
     Task task = {outputs[0], inputs[0], inputs[1], inputs[2], p, context};
     if (p->input_dtype == REDWOOD_BF16 && p->output_dtype == REDWOOD_BF16 &&
-        p->width % 4 == 0 && p->rows % 4 == 0) {
-        return context->thread_pool->run(context->thread_pool->context, p->rows / 4, normalize_bf16, &task);
+        p->width % 4 == 0 && p->rows >= 4) {
+        size_t tiles = p->rows / 4 + p->rows % 4;
+        return context->thread_pool->run(context->thread_pool->context, tiles, normalize_bf16, &task);
     }
     return p->rows == 1 ? normalize(&task, 0, 0)
                         : context->thread_pool->run(context->thread_pool->context, p->rows, normalize, &task);

@@ -273,28 +273,27 @@ static RedwoodStatus initialize_output(const Task *task, size_t first, size_t ro
 }
 
 #ifdef __APPLE__
-/* Compute every tap together. Each output block overlaps its predecessor
-   by one stride, including the block carried between adjacent tiles. */
-static RedwoodStatus upsample(const Task *task) {
+/* Keep the overlapping tail on the same worker as its next input block. */
+static RedwoodStatus upsample(const Task *task, size_t lane, size_t lanes) {
     const Parameters *p = task->p;
     size_t length = p->input_shape[0], stride = p->stride[0], width = p->kernel[0];
     size_t columns = p->outputs * width;
-    for (size_t i = 0; i < columns * p->channels; i += 4096) {
-        if (task->context->is_cancelled(task->context->cancellation_context)) {
-            return REDWOOD_CANCELLED;
-        }
-        size_t count = columns * p->channels - i;
-        if (count > 4096) {
-            count = 4096;
-        }
-        for (size_t j = 0; j < count; ++j) {
-            task->packed[i + j] = load(task->weight, i + j, REDWOOD_BF16);
-        }
-    }
-    for (size_t output = 0; output < p->outputs; output += ROW_TILE) {
-        size_t rows = p->outputs - output < ROW_TILE ? p->outputs - output : ROW_TILE;
+    size_t capacity = task->lanes * ROW_TILE * POSITION_TILE / lanes;
+    float *partial = task->partials + lane * capacity;
+    size_t tile = lanes == 1 ? ROW_TILE : 8;
+    for (size_t output = lane * tile; output < p->outputs; output += tile * lanes) {
+        size_t rows = p->outputs - output < tile ? p->outputs - output : tile;
         size_t panel = rows * width;
-        size_t positions = task->lanes * ROW_TILE * POSITION_TILE / panel;
+        for (size_t channel = 0; channel < p->channels; ++channel) {
+            if ((channel & 15) == 0 && task->context->is_cancelled(task->context->cancellation_context)) {
+                return REDWOOD_CANCELLED;
+            }
+            size_t index = channel * columns + output * width;
+            for (size_t j = 0; j < panel; ++j) {
+                task->packed[index + j] = load(task->weight, index + j, REDWOOD_BF16);
+            }
+        }
+        size_t positions = capacity / panel;
         if (positions > POSITION_TILE) {
             positions = POSITION_TILE;
         }
@@ -305,11 +304,11 @@ static RedwoodStatus upsample(const Task *task) {
             size_t n = length - first < positions ? length - first : positions;
             sgemm(101, 112, 111, (int)n, (int)panel, (int)p->channels, 1.0f,
                   task->input + first, (int)length, task->packed + output * width, (int)columns,
-                  0.0f, task->partials, (int)panel);
+                  0.0f, partial, (int)panel);
             for (size_t row = 0; row < rows; ++row) {
                 float bias = load(task->bias, output + row, p->bias_dtype);
                 float *target = task->output + (output + row) * p->output_shape[0] + first * stride;
-                const float *source = task->partials + row * width;
+                const float *source = partial + row * width;
                 for (size_t j = 0; j < stride; ++j) {
                     target[j] = (source[j] + (first ? target[j] : 0)) + bias;
                 }
@@ -327,6 +326,20 @@ static RedwoodStatus upsample(const Task *task) {
         }
     }
     return REDWOOD_OK;
+}
+
+static RedwoodStatus upsample_lane(void *opaque, size_t lane, size_t worker) {
+    (void)worker;
+    const Task *task = opaque;
+    unsigned previous = get_threading();
+    if (previous != 1 && set_threading(1) != 0) {
+        return REDWOOD_ERROR;
+    }
+    RedwoodStatus status = upsample(task, lane, task->count);
+    if (previous != 1) {
+        (void)set_threading(previous);
+    }
+    return status;
 }
 #endif
 
@@ -433,18 +446,20 @@ REDWOOD_KERNEL RedwoodStatus redwood_scalar_conv_transpose_bias_blas(void *const
     size_t weights = p->outputs * task.input_group * p->kernel[0];
     task.partials = task.packed + weights;
 #ifdef __APPLE__
-    if (context->thread_pool->worker_count == 1 && get_threading && set_threading &&
+    if (get_threading && set_threading &&
         p->groups == 1 && p->input_shape[0] && p->channels <= REDUCTION_TILE &&
         p->weight_dtype == REDWOOD_BF16 && p->kernel[0] == 2 * p->stride[0] &&
         p->kernel[0] <= 32 && !p->padding[0] && !p->output_padding[0] && p->dilation[0] == 1) {
-        unsigned previous = get_threading();
-        if (previous == 1 || set_threading(1) == 0) {
-            RedwoodStatus status = upsample(&task);
-            if (previous != 1) {
-                (void)set_threading(previous);
-            }
-            return status;
+        const RedwoodThreadPool *pool = context->thread_pool;
+        size_t tiles = (p->outputs + 7) / 8;
+        task.count = tiles < task.lanes ? tiles : task.lanes;
+        if (task.count > pool->worker_count) {
+            task.count = pool->worker_count;
         }
+        if (task.count == 1) {
+            return upsample_lane(&task, 0, 0);
+        }
+        return pool->run(pool->context, task.count, upsample_lane, &task);
     }
 #endif
     size_t input_tiles = task.input_group / 32 + (task.input_group % 32 != 0);

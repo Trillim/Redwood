@@ -18,6 +18,7 @@ typedef struct {
     const void *input;
     const Parameters *p;
     const RedwoodKernelContext *context;
+    const uint16_t *table;
 } Task;
 
 static inline float32x4_t load4(const void *data, size_t index, uint32_t dtype) {
@@ -100,34 +101,23 @@ static inline uint16_t gelu_bf16(uint16_t bits) {
     return redwood_to_bf16(0.5f * x * (1.0f + erff(x * 0.7071067811865476f)));
 }
 
-static RedwoodStatus apply_bf16(const Task *t) {
-    uint16_t table[2 * BF16_RANGE];
-    for (size_t i = 0; i < BF16_RANGE; ++i) {
-        table[i] = gelu_bf16(BF16_FIRST + i);
-        table[i + BF16_RANGE] = gelu_bf16(BF16_FIRST + i + 0x8000);
-    }
-    const uint16_t *input = t->input;
-    uint16_t *output = t->output;
-    size_t count = t->p->count;
-    for (size_t start = 0; start < count; start += 4096) {
-        if (t->context->is_cancelled(t->context->cancellation_context)) return REDWOOD_CANCELLED;
-        size_t end = count - start < 4096 ? count : start + 4096;
-        for (size_t i = start; i < end; ++i) {
-            uint16_t bits = input[i];
-            unsigned index = (bits & 0x7fffU) - BF16_FIRST;
-            unsigned sign = (bits >> 15) * BF16_RANGE;
-            output[i] = index < BF16_RANGE ? table[index + sign] : gelu_bf16(bits);
-        }
-    }
-    return REDWOOD_OK;
-}
-
 static RedwoodStatus apply(void *opaque, size_t tile, size_t worker) {
     (void)worker;
     const Task *t = opaque;
     const Parameters *p = t->p;
     if (t->context->is_cancelled(t->context->cancellation_context)) return REDWOOD_CANCELLED;
     size_t begin = tile * 4096, end = p->count - begin < 4096 ? p->count : begin + 4096;
+    if (t->table) {
+        const uint16_t *input = t->input;
+        uint16_t *output = t->output;
+        for (size_t i = begin; i < end; ++i) {
+            uint16_t bits = input[i];
+            unsigned index = (bits & 0x7fffU) - BF16_FIRST;
+            unsigned sign = (bits >> 15) * BF16_RANGE;
+            output[i] = index < BF16_RANGE ? t->table[index + sign] : gelu_bf16(bits);
+        }
+        return REDWOOD_OK;
+    }
     size_t i = begin;
     if (p->input_dtype == REDWOOD_FP16) {
         for (; i < end; ++i) {
@@ -185,14 +175,20 @@ REDWOOD_KERNEL RedwoodStatus redwood_neon_gelu(void *const *outputs, const void 
                                                    const void *parameters, const RedwoodKernelContext *context) {
     (void)scratch;
     const Parameters *p = parameters;
-    Task task = {outputs[0], inputs[0], p, context};
+    Task task = {outputs[0], inputs[0], p, context, NULL};
+    size_t tiles = p->count / 4096 + (p->count % 4096 != 0);
     if (p->input_dtype == REDWOOD_BF16 && p->output_dtype == REDWOOD_BF16 &&
-        p->count >= 65536 && context->thread_pool->worker_count == 1 &&
+        p->count >= 65536 &&
         (((uintptr_t)inputs[0] | (uintptr_t)outputs[0]) & 1) == 0) {
         if (context->is_cancelled(context->cancellation_context)) return REDWOOD_CANCELLED;
-        return apply_bf16(&task);
+        uint16_t table[2 * BF16_RANGE];
+        for (size_t i = 0; i < BF16_RANGE; ++i) {
+            table[i] = gelu_bf16(BF16_FIRST + i);
+            table[i + BF16_RANGE] = gelu_bf16(BF16_FIRST + i + 0x8000);
+        }
+        task.table = table;
+        return context->thread_pool->run(context->thread_pool->context, tiles, apply, &task);
     }
-    size_t tiles = p->count / 4096 + (p->count % 4096 != 0);
     size_t serial_limit = p->output_dtype == REDWOOD_FP32 ? 16384 : 4096;
     if (p->count <= serial_limit) {
         for (size_t tile = 0; tile < tiles; ++tile) {

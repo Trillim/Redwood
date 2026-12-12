@@ -120,15 +120,17 @@ static void initialize_silu(void) {
     }
 }
 
-static RedwoodStatus multiply_bf16(const RedwoodActivationTask *task) {
-    pthread_once(&silu_once, initialize_silu);
+static RedwoodStatus multiply_bf16(void *opaque, size_t tile, size_t worker) {
+    (void)worker;
+    const RedwoodActivationTask *task = opaque;
     const uint16_t *gates = task->gate;
     size_t count = task->parameters->count;
-    size_t i = 0;
+    size_t i = tile * 4096;
+    if (task->context->is_cancelled(task->context->cancellation_context)) {
+        return REDWOOD_CANCELLED;
+    }
+    if (count - i > 4096) count = i + 4096;
     for (; count - i >= 4; i += 4) {
-        if ((i & 4095) == 0 && task->context->is_cancelled(task->context->cancellation_context)) {
-            return REDWOOD_CANCELLED;
-        }
         float32x4_t gate = {bf16_silu[gates[i]], bf16_silu[gates[i + 1]],
                             bf16_silu[gates[i + 2]], bf16_silu[gates[i + 3]]};
         float32x4_t up = load4(task->up, i, REDWOOD_BF16);
@@ -251,25 +253,27 @@ REDWOOD_KERNEL RedwoodStatus redwood_neon_silu_mul(void *const *outputs, const v
     }
     const RedwoodActivationParameters *p = (const RedwoodActivationParameters *)parameters;
     RedwoodActivationTask task = {outputs[0], inputs[0], inputs[1], p, context};
+    RedwoodTask multiply = redwood_activation_task_neon;
 #if defined(__APPLE__)
-    if (p->input_dtype == REDWOOD_BF16 && p->count >= 256 && context->thread_pool->worker_count == 1 &&
+    if (p->input_dtype == REDWOOD_BF16 && p->count >= 256 &&
         (((uintptr_t)task.gate | (uintptr_t)task.up | (uintptr_t)task.output) & 3) == 0) {
         uint64_t fpcr;
         __asm__ volatile("mrs %0, fpcr" : "=r"(fpcr));
         if (fpcr == 0) {
-            return multiply_bf16(&task);
+            pthread_once(&silu_once, initialize_silu);
+            multiply = multiply_bf16;
         }
     }
 #endif
     size_t tiles = p->count / 4096 + (p->count % 4096 != 0);
-    if (p->count <= 16384) {
+    if (p->count <= 16384 || context->thread_pool->worker_count == 1) {
         for (size_t tile = 0; tile < tiles; ++tile) {
-            RedwoodStatus status = redwood_activation_task_neon(&task, tile, 0);
+            RedwoodStatus status = multiply(&task, tile, 0);
             if (status != REDWOOD_OK) return status;
         }
         return REDWOOD_OK;
     }
-    return context->thread_pool->run(context->thread_pool->context, tiles, redwood_activation_task_neon, &task);
+    return context->thread_pool->run(context->thread_pool->context, tiles, multiply, &task);
 }
 
 REDWOOD_KERNEL const char *redwood_neon_silu_mul_rdl(void) {
