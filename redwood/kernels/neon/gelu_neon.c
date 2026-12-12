@@ -50,8 +50,8 @@ static inline void store4(void *data, size_t index, uint32_t dtype, float32x4_t 
 }
 
 static inline float32x4_t exp_negative(float32x4_t x) {
-    float32x4_t original = x;
-    x = vmaxq_f32(vdupq_n_f32(-104.0f), vminq_f32(x, vdupq_n_f32(0)));
+    /* The erf correction is too small to change 1.0f below this exponent. */
+    x = vmaxq_f32(x, vdupq_n_f32(-32.0f));
     float32x4_t n = vrndmq_f32(vfmaq_f32(vdupq_n_f32(0.5f), x, vdupq_n_f32(1.4426950408889634f)));
     float32x4_t r = vfmsq_f32(x, n, vdupq_n_f32(0.693359375f));
     r = vfmaq_f32(r, n, vdupq_n_f32(0.00021219444005469058f));
@@ -65,12 +65,8 @@ static inline float32x4_t exp_negative(float32x4_t x) {
     value = vfmaq_f32(vdupq_n_f32(1.0f), value, r);
     value = vfmaq_f32(vdupq_n_f32(1.0f), value, r);
     int32x4_t exponent = vcvtq_s32_f32(n);
-    int32x4_t low = vminq_s32(vaddq_s32(exponent, vdupq_n_s32(126)), vdupq_n_s32(0));
-    int32x4_t high = vsubq_s32(exponent, low);
-    float32x4_t main_scale = vreinterpretq_f32_s32(vshlq_n_s32(vaddq_s32(high, vdupq_n_s32(127)), 23));
-    float32x4_t tail_scale = vreinterpretq_f32_s32(vshlq_n_s32(vaddq_s32(low, vdupq_n_s32(127)), 23));
-    value = vmulq_f32(vmulq_f32(value, main_scale), tail_scale);
-    return vbslq_f32(vceqq_f32(original, original), value, original);
+    int32x4_t scale = vshlq_n_s32(vaddq_s32(exponent, vdupq_n_s32(127)), 23);
+    return vmulq_f32(value, vreinterpretq_f32_s32(scale));
 }
 
 static RedwoodStatus requirements(const void *parameters, size_t *inputs, size_t *outputs, size_t *scratch) {

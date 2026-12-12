@@ -1263,6 +1263,35 @@ static bool grouped_normalize_scores(
     return true;
 }
 
+static inline __attribute__((always_inline)) void grouped_values(
+    float *const accumulator[4], const uint16_t *values, size_t stride, float *const scores[4],
+    size_t rows, size_t width, size_t count, size_t channel, bool fp16
+) {
+    float32x4_t sums[16];
+    for (size_t row = 0; row < rows; ++row) {
+        for (size_t i = 0; i < width / 4; ++i) {
+            sums[row * (width / 4) + i] = vld1q_f32(accumulator[row] + channel + 4 * i);
+        }
+    }
+    for (size_t key = 0; key < count; ++key) {
+        for (size_t i = 0; i < width / 8; ++i) {
+            uint16x8_t bits = vld1q_u16(values + channel + key * stride + 8 * i);
+            float32x4_t lo = widen_16bit(vget_low_u16(bits), fp16);
+            float32x4_t hi = widen_high_16bit(bits, fp16);
+            for (size_t row = 0; row < rows; ++row) {
+                size_t j = row * (width / 4) + i * 2;
+                sums[j] = vfmaq_n_f32(sums[j], lo, scores[row][key]);
+                sums[j + 1] = vfmaq_n_f32(sums[j + 1], hi, scores[row][key]);
+            }
+        }
+    }
+    for (size_t row = 0; row < rows; ++row) {
+        for (size_t i = 0; i < width / 4; ++i) {
+            vst1q_f32(accumulator[row] + channel + 4 * i, sums[row * (width / 4) + i]);
+        }
+    }
+}
+
 static RedwoodStatus grouped_16bit_attention(
     const RedwoodAttentionTask *task, size_t kv_head, size_t begin,
     const size_t queries[4], const size_t outputs[4], const size_t ends[4], size_t rows
@@ -1301,6 +1330,17 @@ static RedwoodStatus grouped_16bit_attention(
                 return REDWOOD_CANCELLED;
             }
             const uint16_t *keys = (const uint16_t *)task->keys + key_base + (block + key) * p->k_strides[1];
+            if (p->queries == 1 && p->k_strides[1] > p->key_dim && ends[3] - block - key >= 24) {
+                const uint16_t *values = (const uint16_t *)task->values + value_base + (block + key) * p->v_strides[1];
+                for (size_t i = 0; i < 8; ++i) {
+                    for (size_t channel = 0; channel < p->key_dim; channel += 64) {
+                        __builtin_prefetch(keys + (i + 16) * p->k_strides[1] + channel);
+                    }
+                    for (size_t channel = 0; channel < p->value_dim; channel += 64) {
+                        __builtin_prefetch(values + i * p->v_strides[1] + channel);
+                    }
+                }
+            }
             grouped_scores(transposed, keys, p->key_dim, p->k_strides[1], scores, key, true, fp16);
         }
         if (max_count - key >= 4) {
@@ -1312,17 +1352,17 @@ static RedwoodStatus grouped_16bit_attention(
             key += 4;
         }
         for (; key < max_count; ++key) {
+            const uint16_t *k = (const uint16_t *)task->keys + key_base + (block + key) * p->k_strides[1];
+            float32x4_t sum = vdupq_n_f32(0);
+            for (size_t channel = 0; channel < p->key_dim; channel += 4) {
+                float32x4x4_t q = vld1q_f32_x4(transposed + 4 * channel);
+                sum = grouped_score_channels(sum, q, k + channel, fp16);
+            }
             for (size_t row = 0; row < 4; ++row) {
-                if (key < counts[row]) {
-                    RedwoodStatus status = redwood_attention_score(task, queries[row],
-                        key_base + (block + key) * p->k_strides[1], scores[row] + key);
-                    if (status != REDWOOD_OK) {
-                        return status;
-                    }
-                }
+                scores[row][key] = sum[row];
             }
         }
-        for (size_t row = 0; row < 4; ++row) {
+        for (size_t row = 0; row < rows; ++row) {
             if (!counts[row]) {
                 continue;
             }
@@ -1334,36 +1374,20 @@ static RedwoodStatus grouped_16bit_attention(
                 accumulator[row][channel] *= previous;
             }
         }
-        for (size_t channel = 0; channel < p->value_dim; channel += 8) {
+        const uint16_t *values = (const uint16_t *)task->values + value_base + block * p->v_strides[1];
+        /* Keep 16 vector sums live and reuse each value across the active heads. */
+        size_t width = rows == 2 && p->value_dim % 32 == 0 ? 32 : p->value_dim % 16 == 0 ? 16 : 8;
+        for (size_t channel = 0; channel < p->value_dim; channel += width) {
             if (context->is_cancelled(context->cancellation_context)) {
                 return REDWOOD_CANCELLED;
             }
-            float32x4_t a0 = vld1q_f32(accumulator[0] + channel), b0 = vld1q_f32(accumulator[0] + channel + 4);
-            float32x4_t a1 = vld1q_f32(accumulator[1] + channel), b1 = vld1q_f32(accumulator[1] + channel + 4);
-            float32x4_t a2 = vld1q_f32(accumulator[2] + channel), b2 = vld1q_f32(accumulator[2] + channel + 4);
-            float32x4_t a3 = vld1q_f32(accumulator[3] + channel), b3 = vld1q_f32(accumulator[3] + channel + 4);
-            for (size_t key = 0; key < common_count; ++key) {
-                const uint16_t *value = (const uint16_t *)task->values + value_base + (block + key) * p->v_strides[1] + channel;
-                uint16x8_t bits = vld1q_u16(value);
-                float32x4_t v0 = widen_16bit(vget_low_u16(bits), fp16);
-                float32x4_t v1 = widen_high_16bit(bits, fp16);
-                a0 = vfmaq_n_f32(a0, v0, scores[0][key]);
-                b0 = vfmaq_n_f32(b0, v1, scores[0][key]);
-                a1 = vfmaq_n_f32(a1, v0, scores[1][key]);
-                b1 = vfmaq_n_f32(b1, v1, scores[1][key]);
-                a2 = vfmaq_n_f32(a2, v0, scores[2][key]);
-                b2 = vfmaq_n_f32(b2, v1, scores[2][key]);
-                a3 = vfmaq_n_f32(a3, v0, scores[3][key]);
-                b3 = vfmaq_n_f32(b3, v1, scores[3][key]);
+            if (width == 32) {
+                grouped_values(accumulator, values, p->v_strides[1], scores, 2, 32, common_count, channel, fp16);
+            } else if (width == 16) {
+                grouped_values(accumulator, values, p->v_strides[1], scores, 4, 16, common_count, channel, fp16);
+            } else {
+                grouped_values(accumulator, values, p->v_strides[1], scores, 4, 8, common_count, channel, fp16);
             }
-            vst1q_f32(accumulator[0] + channel, a0);
-            vst1q_f32(accumulator[0] + channel + 4, b0);
-            vst1q_f32(accumulator[1] + channel, a1);
-            vst1q_f32(accumulator[1] + channel + 4, b1);
-            vst1q_f32(accumulator[2] + channel, a2);
-            vst1q_f32(accumulator[2] + channel + 4, b2);
-            vst1q_f32(accumulator[3] + channel, a3);
-            vst1q_f32(accumulator[3] + channel + 4, b3);
         }
         if (common_count < max_count) {
             for (size_t row = 0; row < 4; ++row) {
@@ -2813,7 +2837,8 @@ REDWOOD_KERNEL RedwoodStatus redwood_neon_attention(
     };
     size_t visible = p->windowed && p->window < p->length ? p->window : p->length;
     size_t ratio = p->heads / p->kv_heads;
-    if (p->queries == 1 && ratio >= 3 && visible >= 8 && grouped_16bit_layout(&task) &&
+    bool paired = ratio == 2 && context->thread_pool->worker_count == 1 && p->q_dtype == REDWOOD_BF16;
+    if (p->queries == 1 && (ratio >= 3 || paired) && visible >= 8 && grouped_16bit_layout(&task) &&
         attention_default_fpcr()) {
         size_t workers = context->thread_pool->worker_count;
         size_t groups = p->kv_heads * (ratio / 4 + (ratio % 4 != 0));

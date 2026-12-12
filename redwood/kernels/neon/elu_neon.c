@@ -49,15 +49,8 @@ static float activate(float value, float alpha) {
 }
 
 static float32x4_t exp4(float32x4_t x) {
-    if (vminvq_u32(vandq_u32(vcgeq_f32(x, vdupq_n_f32(-87.0f)),
-                              vcleq_f32(x, vdupq_n_f32(0.0f)))) != UINT32_MAX) {
-        float lanes[4];
-        vst1q_f32(lanes, x);
-        for (size_t lane = 0; lane < 4; ++lane) {
-            lanes[lane] = expf(lanes[lane]);
-        }
-        return vld1q_f32(lanes);
-    }
+    /* Below -18, exp(x) - 1 already rounds to -1 in FP32. */
+    x = vmaxq_f32(x, vdupq_n_f32(-18.0f));
     /* Cody-Waite reduction leaves |r| <= log(2)/2 for the degree-seven series. */
     int32x4_t power = vcvtnq_s32_f32(vmulq_n_f32(x, 1.4426950408889634f));
     float32x4_t integer = vcvtq_f32_s32(power);
@@ -89,8 +82,9 @@ static RedwoodStatus apply_transposed(void *opaque, size_t tile, size_t worker) 
         return REDWOOD_CANCELLED;
     }
     size_t rows = p->shape[0], columns = p->shape[1];
-    size_t tiles = columns / TRANSPOSE_COLUMNS + (columns % TRANSPOSE_COLUMNS != 0);
-    size_t row = tile / tiles * 4, first = tile % tiles * TRANSPOSE_COLUMNS;
+    /* Reuse the same input columns across adjacent groups of four rows. */
+    size_t row_tiles = rows / 4 + (rows % 4 != 0);
+    size_t row = tile % row_tiles * 4, first = tile / row_tiles * TRANSPOSE_COLUMNS;
     size_t row_count = rows - row < 4 ? rows - row : 4;
     size_t end = columns - first < TRANSPOSE_COLUMNS ? columns : first + TRANSPOSE_COLUMNS;
     size_t col = first;
