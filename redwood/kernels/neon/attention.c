@@ -3079,9 +3079,11 @@ REDWOOD_KERNEL RedwoodStatus redwood_neon_attention(
             task.blas_keys = BLAS_16BIT_LONG_KEYS;
         }
     }
+    // Long, dense FP32 attention has at least four query tiles to share scratch.
+    size_t max_dim = blas_fp32 && !p->causal && !p->windowed && p->queries >= 512 && visible >= 512 ? 1024 : 256;
     if ((blas_16bit || blas_fp32) &&
-        p->queries >= 32 && visible >= 64 && p->key_dim >= 64 && p->key_dim <= 256 &&
-        p->value_dim >= 64 && p->value_dim <= 256 && p->q_strides[1] >= p->key_dim &&
+        p->queries >= 32 && visible >= 64 && p->key_dim >= 64 && p->key_dim <= max_dim &&
+        p->value_dim >= 64 && p->value_dim <= max_dim && p->q_strides[1] >= p->key_dim &&
         p->k_strides[1] >= p->key_dim && p->v_strides[1] >= p->value_dim && p->q_strides[1] <= INT32_MAX &&
         p->k_strides[1] <= INT32_MAX && p->v_strides[1] <= INT32_MAX && blas_rows &&
         isfinite(scale) && fabsf(scale) <= (blas_16bit ? 0.25f : 1.0f) && initialize_blas(context)) {
@@ -3095,6 +3097,10 @@ REDWOOD_KERNEL RedwoodStatus redwood_neon_attention(
             size_t groups = p->queries / task.blas_queries + (p->queries % task.blas_queries != 0);
             size_t max_slots = blas_16bit ? BLAS_16BIT_SLOTS : 128;
             task.blas_jobs = p->heads * groups < max_slots ? p->heads * groups : max_slots;
+            if (p->value_dim > 256) {
+                // Trade concurrent tiles for wider accumulators within the reserved FP32 workspace.
+                task.blas_jobs = task.blas_jobs * (256 + task.blas_keys) / (p->value_dim + task.blas_keys);
+            }
             size_t workers = context->thread_pool->worker_count;
             if (workers == 1) {
                 if (blas_16bit) {
