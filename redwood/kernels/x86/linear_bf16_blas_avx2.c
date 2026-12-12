@@ -21,6 +21,9 @@
 
 enum { BLOCK_M = 512, BLOCK_N = 128, DIRECT_N = 64, BLOCK_K = 256, MAX_LANES = 16 };
 enum { WORKSPACE = BLOCK_M * BLOCK_K + BLOCK_N * BLOCK_K + BLOCK_M * BLOCK_N };
+enum { MR = 6, NR = 16, PACK_M = 288, PACK_N = 384, PACK_K = 128, MAX_NARROW_K = WORKSPACE / NR };
+_Static_assert(PACK_M % MR == 0 && PACK_N % NR == 0 &&
+               (PACK_M + PACK_N) * PACK_K + PACK_M * PACK_N <= WORKSPACE, "packed tile capacity");
 #define VECTOR __attribute__((target("avx2,fma")))
 
 typedef struct {
@@ -41,6 +44,7 @@ typedef void (*Sgemm)(int, int, int, int, int, int, float, const float *, int,
                       const float *, int, float, float *, int);
 
 static Sgemm sgemm;
+static bool prefer_packed;
 static atomic_uint provider_state;
 
 static bool initialize_blas(void) {
@@ -84,6 +88,16 @@ static bool initialize_blas(void) {
                 if (address != NULL) {
                     _Static_assert(sizeof(sgemm) == sizeof(address), "function pointer size");
                     memcpy(&sgemm, &address, sizeof(sgemm));
+#ifndef __APPLE__
+                    void *query = dlsym(library, "openblas_get_corename");
+                    if (query != NULL && __builtin_cpu_is("amd")) {
+                        const char *(*core_name)(void);
+                        _Static_assert(sizeof(core_name) == sizeof(query), "function pointer size");
+                        memcpy(&core_name, &query, sizeof(core_name));
+                        const char *name = core_name();
+                        prefer_packed = name && (!strcmp(name, "Haswell") || !strcmp(name, "Zen"));
+                    }
+#endif
                     break;
                 }
                 dlclose(library);
@@ -129,6 +143,10 @@ static RedwoodStatus requirements(const void *parameters, size_t *inputs,
     outputs[0] = p->rows * p->columns * sizeof(uint16_t);
     if (prefill_shape(p)) {
         *scratch = scratch_lanes(p) * WORKSPACE * sizeof(float);
+    } else if (p->rows >= 32 && p->columns >= 2 * NR && p->width >= 256) {
+        // Dynamic upper bounds must cover smaller aligned shapes too.
+        size_t width = p->width < MAX_NARROW_K ? p->width : MAX_NARROW_K;
+        *scratch = width * (p->columns / NR * NR) * sizeof(float);
     }
     return REDWOOD_OK;
 }
@@ -439,6 +457,143 @@ VECTOR static RedwoodStatus tile_prefill(void *opaque, size_t lane, size_t worke
 }
 #endif
 
+// Transpose 8x8 weights into a 16-column panel, widening BF16 while packing.
+VECTOR static inline void transpose8(const uint8_t *weight, size_t stride, float *dest) {
+    __m256 a[8], b[8];
+    for (size_t i = 0; i < 8; ++i) {
+        a[i] = widen8(weight + i * stride);
+    }
+    for (size_t i = 0; i < 8; i += 2) {
+        b[i] = _mm256_unpacklo_ps(a[i], a[i + 1]);
+        b[i + 1] = _mm256_unpackhi_ps(a[i], a[i + 1]);
+    }
+    for (size_t i = 0; i < 8; i += 4) {
+        a[i] = _mm256_shuffle_ps(b[i], b[i + 2], 0x44);
+        a[i + 1] = _mm256_shuffle_ps(b[i], b[i + 2], 0xee);
+        a[i + 2] = _mm256_shuffle_ps(b[i + 1], b[i + 3], 0x44);
+        a[i + 3] = _mm256_shuffle_ps(b[i + 1], b[i + 3], 0xee);
+    }
+    for (size_t i = 0; i < 4; ++i) {
+        _mm256_storeu_ps(dest + i * NR, _mm256_permute2f128_ps(a[i], a[i + 4], 0x20));
+        _mm256_storeu_ps(dest + (i + 4) * NR, _mm256_permute2f128_ps(a[i], a[i + 4], 0x31));
+    }
+}
+
+VECTOR static void pack_panels(const Task *task, size_t column, size_t start,
+                               size_t n, size_t k, float *dest) {
+    size_t width = task->p->width;
+    for (size_t j = 0; j < n; j += NR) {
+        for (size_t d = 0; d < k; d += 8) {
+            for (size_t q = 0; q < NR; q += 8) {
+                size_t offset = (column + j + q) * width + start + d;
+                transpose8(task->weight + offset * 2, width * 2, dest + j * k + d * NR + q);
+            }
+        }
+    }
+}
+
+// Twelve accumulators keep a 6x16 tile in registers across the reduction.
+VECTOR static inline __attribute__((always_inline)) void multiply_tile(
+    const float *restrict a, const float *restrict b, float *restrict c, size_t n, size_t k, bool first
+) {
+    __m256 acc[MR][NR / 8];
+    for (size_t i = 0; i < MR; ++i) {
+        for (size_t j = 0; j < NR / 8; ++j) {
+            acc[i][j] = first ? _mm256_setzero_ps() : _mm256_loadu_ps(c + i * n + j * 8);
+        }
+    }
+    for (size_t t = 0; t < k; ++t) {
+        __m256 y[NR / 8];
+        for (size_t j = 0; j < NR / 8; ++j) {
+            y[j] = _mm256_loadu_ps(b + t * NR + j * 8);
+        }
+        for (size_t i = 0; i < MR; ++i) {
+            __m256 x = _mm256_broadcast_ss(a + i * k + t);
+            for (size_t j = 0; j < NR / 8; ++j) {
+                acc[i][j] = _mm256_fmadd_ps(x, y[j], acc[i][j]);
+            }
+        }
+    }
+    for (size_t i = 0; i < MR; ++i) {
+        for (size_t j = 0; j < NR / 8; ++j) {
+            _mm256_storeu_ps(c + i * n + j * 8, acc[i][j]);
+        }
+    }
+}
+
+VECTOR static RedwoodStatus pack_narrow(void *opaque, size_t tile, size_t worker) {
+    (void)worker;
+    const Task *task = opaque;
+    const Parameters *p = task->p;
+    if (task->context->is_cancelled(task->context->cancellation_context)) {
+        return REDWOOD_CANCELLED;
+    }
+    size_t start = tile * PACK_K;
+    size_t k = p->width - start < PACK_K ? p->width - start : PACK_K;
+    pack_panels(task, 0, start, p->columns, k, task->scratch + start * p->columns);
+    return REDWOOD_OK;
+}
+
+VECTOR static inline __attribute__((always_inline)) RedwoodStatus multiply_block(
+    const Task *task, size_t row, size_t column, size_t m, size_t n, float *a, float *b, float *c
+) {
+    const Parameters *p = task->p;
+    for (size_t start = 0; start < p->width; start += PACK_K) {
+        if (task->context->is_cancelled(task->context->cancellation_context)) {
+            return REDWOOD_CANCELLED;
+        }
+        size_t k = p->width - start < PACK_K ? p->width - start : PACK_K;
+        pack(task->input, row, start, p->width, m, k, a);
+        if (m % MR) {
+            memset(a + m * k, 0, (MR - m % MR) * k * sizeof(float));
+        }
+        if (b) {
+            pack_panels(task, column, start, n, k, b);
+        }
+        const float *panels = b ? b : task->scratch + start * n;
+        for (size_t j = 0; j < n; j += NR) {
+            for (size_t i = 0; i < m; i += MR) {
+                multiply_tile(a + i * k, panels + j * k, c + i * n + j, n, k, start == 0);
+            }
+        }
+    }
+    store_block(task, c, row, column, m, n);
+    return REDWOOD_OK;
+}
+
+VECTOR static RedwoodStatus narrow_prefill(void *opaque, size_t tile, size_t worker) {
+    (void)worker;
+    const Task *task = opaque;
+    const Parameters *p = task->p;
+    size_t row = tile * MR;
+    size_t m = p->rows - row < MR ? p->rows - row : MR;
+    float a[MR * PACK_K], c[MR * BLOCK_N];
+    return multiply_block(task, row, 0, m, p->columns, a, NULL, c);
+}
+
+VECTOR static RedwoodStatus packed_prefill(void *opaque, size_t lane, size_t worker) {
+    (void)worker;
+    const Task *task = opaque;
+    const Parameters *p = task->p;
+    size_t blocks = p->columns / NR;
+    size_t begin = blocks * lane / task->lanes * NR;
+    size_t end = blocks * (lane + 1) / task->lanes * NR;
+    float *a = task->scratch + lane * WORKSPACE;
+    float *b = a + PACK_M * PACK_K;
+    float *c = b + PACK_N * PACK_K;
+    for (size_t row = 0; row < p->rows; row += PACK_M) {
+        size_t m = p->rows - row < PACK_M ? p->rows - row : PACK_M;
+        for (size_t column = begin; column < end; column += PACK_N) {
+            size_t n = end - column < PACK_N ? end - column : PACK_N;
+            RedwoodStatus status = multiply_block(task, row, column, m, n, a, b, c);
+            if (status != REDWOOD_OK) {
+                return status;
+            }
+        }
+    }
+    return REDWOOD_OK;
+}
+
 static RedwoodStatus prefill(void *opaque, size_t lane, size_t worker) {
     (void)worker;
     const Task *task = opaque;
@@ -498,7 +653,7 @@ REDWOOD_KERNEL RedwoodStatus redwood_x86_linear_bf16_blas_avx2(
         .tile_width = DIRECT_N, .group = 8, .p = p, .context = context
     };
 #ifdef HAVE_AMX_BF16
-    if (scratch_size && p->width % 32 == 0 && p->columns % 32 == 0 && tiles_available()) {
+    if (prefill_shape(p) && p->width % 32 == 0 && p->columns % 32 == 0 && tiles_available()) {
         task.lanes = pool->worker_count && pool->worker_count < MAX_LANES ? pool->worker_count : MAX_LANES;
         if (task.lanes > p->columns / 32) task.lanes = p->columns / 32;
         status = pool->run(pool->context, task.lanes, check_activations, &task);
@@ -510,11 +665,25 @@ REDWOOD_KERNEL RedwoodStatus redwood_x86_linear_bf16_blas_avx2(
         if (!rejected) return pool->run(pool->context, task.lanes, tile_prefill, &task);
     }
 #endif
-    if (scratch_size && initialize_blas()) {
+    bool aligned = p->columns % NR == 0 && p->width % 8 == 0;
+    size_t workers = pool->worker_count;
+    if (scratch_size && aligned && p->columns < BLOCK_N && p->width <= MAX_NARROW_K &&
+        workers <= p->rows / (4 * MR) && workers <= p->width / (2 * PACK_K)) {
+        // Narrow projections share packed weights and split the output by rows.
+        status = pool->run(pool->context, ceil_div(p->width, PACK_K), pack_narrow, &task);
+        if (status != REDWOOD_OK) return status;
+        return pool->run(pool->context, ceil_div(p->rows, MR), narrow_prefill, &task);
+    }
+    if (prefill_shape(p)) {
         size_t reserved = scratch_lanes(p);
-        size_t workers = pool->worker_count;
         task.lanes = workers && workers < reserved ? workers : reserved;
-        return pool->run(pool->context, task.lanes, prefill, &task);
+        bool available = initialize_blas();
+        if (aligned && (!available || prefer_packed)) {
+            return pool->run(pool->context, task.lanes, packed_prefill, &task);
+        }
+        if (available) {
+            return pool->run(pool->context, task.lanes, prefill, &task);
+        }
     }
     if (p->rows == 1 && p->width >= 8 && pool->worker_count) {
         size_t share = ceil_div(p->columns, pool->worker_count);

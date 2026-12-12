@@ -123,6 +123,7 @@ WIDE static inline __attribute__((always_inline)) RedwoodStatus decode_blocks(
     const size_t width = p->k;
     // Sapphire Rapids benefits from a shorter prefetch distance than Zen 4.
     size_t distance = width >= 2048 && __builtin_cpu_is("intel") ? 512 : width;
+    if (fp32_input && distance > 1792) distance = 1792;
     for (size_t col = first; col < end; col += 4) {
         __m256 sums[4] = {0};
         const uint16_t *w = weights + col * width;

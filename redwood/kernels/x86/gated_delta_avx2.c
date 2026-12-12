@@ -9,7 +9,7 @@
 #pragma GCC optimize("fp-contract=off")
 #endif
 
-enum { TILE = 32, DECODE_TILE = 64, LANES = 8, PACKED_KEYS = 128 };
+enum { TILE = 32, LANES = 8, MAX_TILE_KEYS = 128, PREFETCH_KEYS = 32 };
 
 typedef struct {
     size_t rows, heads, keys, values;
@@ -66,20 +66,22 @@ static float decay_value(const Task *task, size_t element) {
 }
 
 static inline __attribute__((always_inline, target("avx2"))) RedwoodStatus recurrence(
-    const Task *task, size_t index, size_t columns, float *packed, bool single_row
+    const Task *task, size_t index, float *packed, bool single_row
 ) {
     const Parameters *p = task->parameters;
     const RedwoodKernelContext *context = task->context;
-    size_t tiles = p->values / columns;
+    size_t rows = single_row ? 1 : p->rows;
+    bool bounded_keys = single_row || packed != NULL;
+    size_t tiles = p->values / TILE;
     size_t head = index / tiles;
-    size_t column = index % tiles * columns;
+    size_t column = index % tiles * TILE;
     size_t state_offset = head * p->keys * p->values + column;
     float *state = task->state + state_offset;
     const float *source = task->initial + state_offset;
     if (context->is_cancelled(context->cancellation_context)) {
         return REDWOOD_CANCELLED;
     }
-    if (!p->rows) {
+    if (!rows) {
         if (state == source) {
             return context->is_cancelled(context->cancellation_context) ? REDWOOD_CANCELLED : REDWOOD_OK;
         }
@@ -87,19 +89,19 @@ static inline __attribute__((always_inline, target("avx2"))) RedwoodStatus recur
             if (i && (i & 127) == 0 && context->is_cancelled(context->cancellation_context)) {
                 return REDWOOD_CANCELLED;
             }
-            memcpy(state + i * p->values, source + i * p->values, columns * sizeof(float));
+            memcpy(state + i * p->values, source + i * p->values, TILE * sizeof(float));
         }
         return REDWOOD_OK;
     }
 
     float *working = packed ? packed : state;
-    size_t working_stride = packed ? columns : p->values;
+    size_t working_stride = packed ? TILE : p->values;
     size_t source_stride = p->values;
-    for (size_t row = 0; row < p->rows; ++row) {
+    for (size_t row = 0; row < rows; ++row) {
         if (context->is_cancelled(context->cancellation_context)) {
             return REDWOOD_CANCELLED;
         }
-        bool final_row = row + 1 == p->rows;
+        bool final_row = row + 1 == rows;
         float *target = final_row ? state : working;
         size_t target_stride = final_row ? p->values : working_stride;
         size_t element = row * p->heads + head;
@@ -107,41 +109,41 @@ static inline __attribute__((always_inline, target("avx2"))) RedwoodStatus recur
         const float *key = task->k + element * p->keys;
         const float *value = task->v + element * p->values + column;
         __m256 decay = _mm256_set1_ps(decay_value(task, element));
-        __m256 predicted[columns / LANES], update[columns / LANES];
-        for (size_t lane = 0; lane < columns / LANES; ++lane) {
-            predicted[lane] = _mm256_set1_ps(0.0f);
-        }
+        __m256 predicted[TILE / LANES] = {0}, update[TILE / LANES];
         for (size_t i = 0; i < p->keys; ++i) {
-            if (i && (i & 127) == 0 && context->is_cancelled(context->cancellation_context)) {
+            if (!bounded_keys && i && (i & 127) == 0 && context->is_cancelled(context->cancellation_context)) {
                 return REDWOOD_CANCELLED;
             }
             const float *input = source + i * source_stride;
+            if (single_row && i + PREFETCH_KEYS < p->keys) {
+                _mm_prefetch((const char *)(input + PREFETCH_KEYS * source_stride), _MM_HINT_T0);
+                _mm_prefetch((const char *)(input + PREFETCH_KEYS * source_stride + 16), _MM_HINT_T0);
+            }
             float *destination = working + i * working_stride;
             __m256 k = _mm256_set1_ps(key[i]);
-            for (size_t lane = 0; lane < columns / LANES; ++lane) {
+            for (size_t lane = 0; lane < TILE / LANES; ++lane) {
                 size_t offset = lane * LANES;
                 __m256 memory = _mm256_mul_ps(_mm256_loadu_ps(input + offset), decay);
+                /* Decode recomputes the decay to avoid writing an intermediate state. */
                 if (!single_row) {
                     _mm256_storeu_ps(destination + offset, memory);
                 }
                 predicted[lane] = _mm256_add_ps(predicted[lane], _mm256_mul_ps(memory, k));
             }
         }
-        __m256 result[columns / LANES];
-        for (size_t lane = 0; lane < columns / LANES; ++lane) {
-            __m256 residual = _mm256_sub_ps(_mm256_loadu_ps(value + lane * LANES),
-                                            predicted[lane]);
+        __m256 result[TILE / LANES] = {0};
+        for (size_t lane = 0; lane < TILE / LANES; ++lane) {
+            __m256 residual = _mm256_sub_ps(_mm256_loadu_ps(value + lane * LANES), predicted[lane]);
             update[lane] = _mm256_mul_ps(residual, _mm256_set1_ps(task->beta[element]));
-            result[lane] = _mm256_set1_ps(0.0f);
         }
         for (size_t i = 0; i < p->keys; ++i) {
-            if (i && (i & 127) == 0 && context->is_cancelled(context->cancellation_context)) {
+            if (!bounded_keys && i && (i & 127) == 0 && context->is_cancelled(context->cancellation_context)) {
                 return REDWOOD_CANCELLED;
             }
             const float *input = single_row ? source + i * source_stride : working + i * working_stride;
             float *destination = target + i * target_stride;
             __m256 k = _mm256_set1_ps(key[i]), q = _mm256_set1_ps(query[i]);
-            for (size_t lane = 0; lane < columns / LANES; ++lane) {
+            for (size_t lane = 0; lane < TILE / LANES; ++lane) {
                 size_t offset = lane * LANES;
                 __m256 memory = _mm256_loadu_ps(input + offset);
                 if (single_row) {
@@ -153,7 +155,7 @@ static inline __attribute__((always_inline, target("avx2"))) RedwoodStatus recur
             }
         }
         float *output = task->output + element * p->values + column;
-        for (size_t lane = 0; lane < columns / LANES; ++lane) {
+        for (size_t lane = 0; lane < TILE / LANES; ++lane) {
             _mm256_storeu_ps(output + lane * LANES, result[lane]);
         }
         source = working;
@@ -165,22 +167,28 @@ static inline __attribute__((always_inline, target("avx2"))) RedwoodStatus recur
 __attribute__((target("avx2")))
 static RedwoodStatus recurrence_strided(void *opaque, size_t index, size_t worker) {
     (void)worker;
-    return recurrence(opaque, index, TILE, NULL, false);
+    return recurrence(opaque, index, NULL, false);
 }
 
 __attribute__((target("avx2")))
 static RedwoodStatus recurrence_packed(void *opaque, size_t index, size_t worker) {
     (void)worker;
     /* Keep both per-token passes in a dense, cache-resident tile. */
-    _Alignas(128) float packed[PACKED_KEYS * TILE];
-    return recurrence(opaque, index, TILE, packed, false);
+    _Alignas(128) float packed[MAX_TILE_KEYS * TILE];
+    return recurrence(opaque, index, packed, false);
 }
 
 __attribute__((target("avx2")))
 static RedwoodStatus recurrence_decode(void *opaque, size_t index, size_t worker) {
     (void)worker;
-    /* Recompute the decay on the second pass to avoid an intermediate state write. */
-    return recurrence(opaque, index, DECODE_TILE, NULL, true);
+    const Task *task = opaque;
+    /* Keep a head on one core, with four AVX2 vectors per tile to avoid register spills. */
+    size_t tiles = task->parameters->values / TILE;
+    for (size_t i = 0; i < tiles; ++i) {
+        RedwoodStatus status = recurrence(task, index * tiles + i, NULL, true);
+        if (status != REDWOOD_OK) return status;
+    }
+    return REDWOOD_OK;
 }
 
 REDWOOD_KERNEL RedwoodStatus redwood_x86_gated_delta_avx2(
@@ -188,21 +196,20 @@ REDWOOD_KERNEL RedwoodStatus redwood_x86_gated_delta_avx2(
     const void *parameters, const RedwoodKernelContext *context
 ) {
     (void)scratch;
+    if (context->is_cancelled(context->cancellation_context)) return REDWOOD_CANCELLED;
     const Parameters *p = parameters;
     Task task = {
         inputs[0], inputs[1], inputs[2], inputs[3], inputs[4], inputs[5],
         outputs[1], outputs[2], p, context
     };
-    size_t columns = TILE;
+    size_t tiles = p->heads * (p->values / TILE);
     RedwoodTask compute = recurrence_strided;
-    if (p->rows == 1 && p->values % DECODE_TILE == 0 &&
-        p->heads * (p->values / DECODE_TILE) >= context->thread_pool->worker_count) {
-        columns = DECODE_TILE;
+    if (p->rows == 1 && p->keys <= MAX_TILE_KEYS && p->heads >= context->thread_pool->worker_count) {
+        tiles = p->heads;
         compute = recurrence_decode;
-    } else if (p->rows > 1 && p->keys <= PACKED_KEYS && p->values > TILE) {
+    } else if (p->rows > 1 && p->keys <= MAX_TILE_KEYS && p->values > TILE) {
         compute = recurrence_packed;
     }
-    size_t tiles = p->heads * (p->values / columns);
     RedwoodStatus status = context->thread_pool->run(
         context->thread_pool->context, tiles, compute, &task);
     if (status == REDWOOD_OK) {
