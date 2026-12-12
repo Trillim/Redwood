@@ -464,40 +464,49 @@ static RedwoodStatus finish(const Task *task, size_t output, size_t rows, size_t
 #ifdef __APPLE__
 /* In time-major audio each tap already addresses a matrix of channel vectors.
    Transpose the small filters once and feed those matrices directly to BLAS. */
-static RedwoodStatus convolve_time_major(const Task *task) {
+static RedwoodStatus pack_time_major(void *opaque, size_t output, size_t worker) {
+    (void)worker;
+    const Task *task = opaque;
     const Parameters *p = task->p;
-    const size_t channels = p->channels, width = task->kernel_volume;
-    size_t step = channels * p->stride[0];
-    for (size_t output = 0; output < p->outputs; ++output) {
-        if (task->context->is_cancelled(task->context->cancellation_context)) {
-            return REDWOOD_CANCELLED;
-        }
-        for (size_t tap = 0; tap < width; ++tap) {
-            unpack(task->weight, p->weight_dtype, output * task->width + tap, channels, width,
-                   task->weights + (tap * p->outputs + output) * channels);
-        }
+    if (task->context->is_cancelled(task->context->cancellation_context)) {
+        return REDWOOD_CANCELLED;
     }
-    for (size_t output = 0; output < p->outputs; output += 128) {
-        size_t rows = p->outputs - output < 128 ? p->outputs - output : 128;
-        for (size_t first = 0; first < task->output_volume; first += 512) {
-            size_t count = task->output_volume - first < 512 ? task->output_volume - first : 512;
-            for (size_t tap = 0; tap < width; ++tap) {
-                if (task->context->is_cancelled(task->context->cancellation_context)) {
-                    return REDWOOD_CANCELLED;
-                }
-                sgemm(101, 111, 112, (int)rows, (int)count, (int)channels, 1.0f,
-                      task->weights + (tap * p->outputs + output) * channels, (int)channels,
-                      (const float *)task->input + first * step + tap * channels, (int)step,
-                      tap == 0 ? 0.0f : 1.0f,
-                      (float *)task->output + output * task->output_volume + first, (int)task->output_volume);
-            }
-            RedwoodStatus status = finish(task, output, rows, first, count);
-            if (status != REDWOOD_OK) {
-                return status;
-            }
-        }
+    for (size_t tap = 0; tap < task->kernel_volume; ++tap) {
+        unpack(task->weight, p->weight_dtype, output * task->width + tap, p->channels, task->kernel_volume,
+               task->weights + (tap * p->outputs + output) * p->channels);
     }
     return REDWOOD_OK;
+}
+
+static RedwoodStatus convolve_time_major(void *opaque, size_t tile, size_t worker) {
+    (void)worker;
+    const Task *task = opaque;
+    const Parameters *p = task->p;
+    size_t channels = p->channels, step = channels * p->stride[0];
+    size_t positions = task->output_volume / 512 + (task->output_volume % 512 != 0);
+    size_t first = tile % positions * 512, output = tile / positions * 128;
+    size_t rows = p->outputs - output < 128 ? p->outputs - output : 128;
+    size_t count = task->output_volume - first < 512 ? task->output_volume - first : 512;
+    unsigned previous = get_threading();
+    if (previous != 1 && set_threading(1) != 0) {
+        return REDWOOD_ERROR;
+    }
+    RedwoodStatus status = REDWOOD_OK;
+    for (size_t tap = 0; tap < task->kernel_volume; ++tap) {
+        if (task->context->is_cancelled(task->context->cancellation_context)) {
+            status = REDWOOD_CANCELLED;
+            break;
+        }
+        sgemm(101, 111, 112, (int)rows, (int)count, (int)channels, 1.0f,
+              task->weights + (tap * p->outputs + output) * channels, (int)channels,
+              (const float *)task->input + first * step + tap * channels, (int)step,
+              tap == 0 ? 0.0f : 1.0f,
+              (float *)task->output + output * task->output_volume + first, (int)task->output_volume);
+    }
+    if (previous != 1) {
+        (void)set_threading(previous);
+    }
+    return status == REDWOOD_OK ? finish(task, output, rows, first, count) : status;
 }
 #endif
 
@@ -639,17 +648,20 @@ REDWOOD_KERNEL RedwoodStatus redwood_scalar_conv_bias_blas(void *const *outputs,
     task.pack_positions = p->channels * task.kernel_volume / 4 >= context->thread_pool->worker_count ? PACK_POSITIONS : 256;
     RedwoodStatus status;
 #ifdef __APPLE__
-    if (context->thread_pool->worker_count == 1 && get_threading && set_threading &&
+    if (get_threading && set_threading &&
         p->dimensions == 1 && p->groups == 1 && p->padding[0] == 0 && p->dilation[0] == 1 &&
         p->input_dtype == REDWOOD_FP32 && p->weight_dtype != REDWOOD_FP32 &&
         p->channel_stride == 1 && p->input_strides[0] == p->channels &&
         p->channels <= 1024 && p->stride[0] <= INT_MAX / p->channels && task.kernel_volume <= 32) {
-        unsigned previous = get_threading();
-        if (previous == 1 || set_threading(1) == 0) {
-            status = convolve_time_major(&task);
-            if (previous != 1) {
-                (void)set_threading(previous);
-            }
+        const RedwoodThreadPool *pool = context->thread_pool;
+        status = pool->run(pool->context, p->outputs, pack_time_major, &task);
+        if (status != REDWOOD_OK) {
+            return status;
+        }
+        size_t rows = p->outputs / 128 + (p->outputs % 128 != 0);
+        size_t positions = task.output_volume / 512 + (task.output_volume % 512 != 0);
+        status = pool->run(pool->context, rows * positions, convolve_time_major, &task);
+        if (status != REDWOOD_ERROR) {
             return status;
         }
     }

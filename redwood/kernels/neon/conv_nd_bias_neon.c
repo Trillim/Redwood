@@ -134,7 +134,15 @@ static size_t tiled_lanes(const Parameters *p) {
 }
 
 #ifdef __APPLE__
-enum { IMAGE_POSITIONS = 512 };
+enum { IMAGE_STRIP = 512, IMAGE_LANES = 16 };
+
+static size_t image_capacity(size_t pixels) {
+    size_t positions = 64;
+    while (positions < pixels && positions < 2048) {
+        positions *= 2;
+    }
+    return positions;
+}
 
 static bool image_convolution(const Parameters *p) {
     return p->dimensions == 2 && p->groups == 1 && p->channels >= 16 &&
@@ -145,41 +153,64 @@ static bool image_convolution(const Parameters *p) {
         p->stride[0] == 1 && p->stride[1] == 1 && p->dilation[0] == 1 && p->dilation[1] == 1;
 }
 
-/* Pack a strip of output pixels in channel, row, column order. Copies stop at
-   the image edge so that the next row starts with its own padding. */
+/* A translated strip is contiguous except where it crosses a row boundary.
+   Zero those taps after the copy, so no source reads wrap past the image. */
 static void pack_image(const Task *task, size_t channel, size_t first, size_t count, float *packed) {
     const Parameters *p = task->p;
     const float *input = (const float *)task->input + channel * p->channel_stride;
     size_t height = p->input_shape[0], width = p->input_shape[1], pad = p->padding[0];
-    size_t y = first / width, x = first % width;
-    for (size_t i = 0; i < count; ++y, x = 0) {
-        size_t n = width - x < count - i ? width - x : count - i;
+    size_t x = first % width;
+    if (p->input_strides[0] == width && p->input_strides[1] == 1) {
         for (size_t dy = 0; dy < p->kernel[0]; ++dy) {
-            size_t row = y + dy - pad;
             for (size_t dx = 0; dx < p->kernel[1]; ++dx) {
-                float *target = packed + (dy * p->kernel[1] + dx) * count + i;
-                if (row >= height) {
-                    memset(target, 0, n * sizeof(float));
+                float *target = packed + (dy * p->kernel[1] + dx) * count;
+                int64_t start = (int64_t)(first + dy * width + dx) - (int64_t)(pad * (width + 1));
+                size_t left = start < 0 ? (size_t)-start : 0;
+                if (left >= count || start >= (int64_t)task->input_volume) {
+                    memset(target, 0, count * sizeof(float));
                     continue;
                 }
-                size_t left = x + dx < pad, right = x + dx + n > width + pad;
-                if (left) {
-                    target[0] = 0;
+                size_t source = start < 0 ? 0 : (size_t)start;
+                size_t n = task->input_volume - source;
+                if (n > count - left) {
+                    n = count - left;
                 }
-                if (right) {
-                    target[n - 1] = 0;
+                if (left || left + n < count) {
+                    memset(target, 0, count * sizeof(float));
                 }
-                if (n > left + right) {
-                    const float *source = input + row * p->input_strides[0] +
-                        (x + dx + left - pad) * p->input_strides[1];
-                    size_t length = n - left - right;
-                    if (p->input_strides[1] == 1) {
-                        memcpy(target + left, source, length * sizeof(float));
-                    } else {
-                        for (size_t j = 0; j < length; ++j) {
-                            target[left + j] = source[j * p->input_strides[1]];
-                        }
+                memcpy(target + left, input + source, n * sizeof(float));
+                if (dx != pad) {
+                    size_t edge = dx < pad ? (x ? width - x : 0) : width - x - 1;
+                    for (size_t j = edge; j < count; j += width) {
+                        target[j] = 0;
                     }
+                }
+            }
+        }
+        return;
+    }
+    for (size_t i = 0, y = first / width; i < count; ++y, x = 0) {
+        size_t n = width - x < count - i ? width - x : count - i;
+        if (p->kernel[0] == 1) {
+            for (size_t j = 0; j < n; ++j) {
+                packed[i + j] = input[y * p->input_strides[0] + (x + j) * p->input_strides[1]];
+            }
+        } else {
+            // Reuse strided input columns for all three horizontal taps.
+            float rows[3][IMAGE_STRIP + 2];
+            for (size_t dy = 0; dy < 3; ++dy) {
+                rows[dy][0] = rows[dy][n + 1] = 0;
+            }
+            size_t end = n + 1 + (x + n < width);
+            for (size_t j = x ? 0 : 1; j < end; ++j) {
+                const float *column = input + (x + j - 1) * p->input_strides[1];
+                rows[0][j] = y ? column[(y - 1) * p->input_strides[0]] : 0;
+                rows[1][j] = column[y * p->input_strides[0]];
+                rows[2][j] = y + 1 < height ? column[(y + 1) * p->input_strides[0]] : 0;
+            }
+            for (size_t dy = 0; dy < 3; ++dy) {
+                for (size_t dx = 0; dx < 3; ++dx) {
+                    memcpy(packed + (dy * 3 + dx) * count + i, rows[dy] + dx, n * sizeof(float));
                 }
             }
         }
@@ -187,45 +218,54 @@ static void pack_image(const Task *task, size_t channel, size_t first, size_t co
     }
 }
 
-static RedwoodStatus convolve_image(const Task *task, float *scratch) {
-    const Parameters *p = task->p;
-    void *library = dlopen("/System/Library/Frameworks/Accelerate.framework/Accelerate", RTLD_LOCAL | RTLD_LAZY);
-    if (!library) {
-        return REDWOOD_ERROR;
-    }
+typedef struct {
+    const Task *task;
+    float *weights;
+    size_t lanes;
     void (*sgemm)(int, int, int, int, int, int, float, const float *, int, const float *, int, float, float *, int);
     unsigned (*get_threading)(void);
     int (*set_threading)(unsigned);
-    void *gemm = dlsym(library, "cblas_sgemm$NEWLAPACK");
-    void *getter = dlsym(library, "BLASGetThreading"), *setter = dlsym(library, "BLASSetThreading");
-    memcpy(&sgemm, &gemm, sizeof(sgemm));
-    memcpy(&get_threading, &getter, sizeof(get_threading));
-    memcpy(&set_threading, &setter, sizeof(set_threading));
-    if (!sgemm || !get_threading || !set_threading) {
-        dlclose(library);
-        return REDWOOD_ERROR;
+} ImageJob;
+
+static RedwoodStatus image_weights(void *opaque, size_t lane, size_t worker) {
+    (void)worker;
+    const ImageJob *job = opaque;
+    const Task *task = job->task;
+    const Parameters *p = task->p;
+    size_t k = p->channels * task->kernel_volume;
+    size_t first = p->outputs * lane / job->lanes;
+    size_t end = p->outputs * (lane + 1) / job->lanes;
+    for (size_t output = first; output < end; ++output) {
+        if (task->context->is_cancelled(task->context->cancellation_context)) {
+            return REDWOOD_CANCELLED;
+        }
+        for (size_t j = output * k; j < (output + 1) * k; ++j) {
+            job->weights[j] = redwood_load(task->weight, j, REDWOOD_BF16).f;
+        }
     }
-    unsigned previous = get_threading();
-    if (previous != 1 && set_threading(1) != 0) {
-        dlclose(library);
+    return REDWOOD_OK;
+}
+
+static RedwoodStatus image_tiles(void *opaque, size_t lane, size_t worker) {
+    (void)worker;
+    const ImageJob *job = opaque;
+    const Task *task = job->task;
+    const Parameters *p = task->p;
+    size_t k = p->channels * task->kernel_volume;
+    size_t width = image_capacity(task->output_volume) / job->lanes / 64 * 64;
+    if (width > IMAGE_STRIP) {
+        width = IMAGE_STRIP;
+    }
+    float *packed = job->weights + (p->outputs + lane * width) * k;
+    unsigned previous = job->get_threading();
+    if (previous != 1 && job->set_threading(1) != 0) {
         return REDWOOD_ERROR;
     }
     RedwoodStatus status = REDWOOD_OK;
-    size_t k = p->channels * task->kernel_volume;
-    float *packed = scratch + p->outputs * k;
-    for (size_t output = 0; output < p->outputs; ++output) {
-        if (task->context->is_cancelled(task->context->cancellation_context)) {
-            status = REDWOOD_CANCELLED;
-            goto done;
-        }
-        for (size_t j = output * k; j < (output + 1) * k; ++j) {
-            scratch[j] = redwood_load(task->weight, j, REDWOOD_BF16).f;
-        }
-    }
-    for (size_t first = 0; first < task->output_volume; first += IMAGE_POSITIONS) {
+    for (size_t first = lane * width; first < task->output_volume; first += width * job->lanes) {
         size_t n = task->output_volume - first;
-        if (n > IMAGE_POSITIONS) {
-            n = IMAGE_POSITIONS;
+        if (n > width) {
+            n = width;
         }
         for (size_t c = 0; c < p->channels; ++c) {
             if ((c & 31) == 0 && task->context->is_cancelled(task->context->cancellation_context)) {
@@ -241,7 +281,7 @@ static RedwoodStatus convolve_image(const Task *task, float *scratch) {
             }
             size_t m = p->outputs - output < 128 ? p->outputs - output : 128;
             float *target = (float *)task->output + output * task->output_volume + first;
-            sgemm(101, 111, 111, (int)m, (int)n, (int)k, 1.0f, scratch + output * k, (int)k,
+            job->sgemm(101, 111, 111, (int)m, (int)n, (int)k, 1.0f, job->weights + output * k, (int)k,
                   packed, (int)n, 0.0f, target, (int)task->output_volume);
             for (size_t i = 0; i < m; ++i) {
                 float bias = redwood_load(task->bias, output + i, p->bias_dtype).f;
@@ -253,7 +293,42 @@ static RedwoodStatus convolve_image(const Task *task, float *scratch) {
     }
 done:
     if (previous != 1) {
-        (void)set_threading(previous);
+        (void)job->set_threading(previous);
+    }
+    return status;
+}
+
+static RedwoodStatus convolve_image(const Task *task, float *scratch) {
+    void *library = dlopen("/System/Library/Frameworks/Accelerate.framework/Accelerate", RTLD_LOCAL | RTLD_LAZY);
+    if (!library) {
+        return REDWOOD_ERROR;
+    }
+    ImageJob job = {.task = task, .weights = scratch};
+    void *gemm = dlsym(library, "cblas_sgemm$NEWLAPACK");
+    void *getter = dlsym(library, "BLASGetThreading"), *setter = dlsym(library, "BLASSetThreading");
+    memcpy(&job.sgemm, &gemm, sizeof(job.sgemm));
+    memcpy(&job.get_threading, &getter, sizeof(job.get_threading));
+    memcpy(&job.set_threading, &setter, sizeof(job.set_threading));
+    if (!job.sgemm || !job.get_threading || !job.set_threading) {
+        dlclose(library);
+        return REDWOOD_ERROR;
+    }
+    const RedwoodThreadPool *pool = task->context->thread_pool;
+    // Share expanded weights and give each task a private strip of the packing buffer.
+    size_t lanes = pool->worker_count;
+    size_t tiles = (task->output_volume + 63) / 64;
+    if (lanes > tiles) {
+        lanes = tiles;
+    }
+    if (lanes > IMAGE_LANES) {
+        lanes = IMAGE_LANES;
+    }
+    job.lanes = lanes;
+    RedwoodStatus status = lanes == 1 ? image_weights(&job, 0, 0) :
+        pool->run(pool->context, lanes, image_weights, &job);
+    if (status == REDWOOD_OK) {
+        status = lanes == 1 ? image_tiles(&job, 0, 0) :
+            pool->run(pool->context, lanes, image_tiles, &job);
     }
     dlclose(library);
     return status;
@@ -355,7 +430,7 @@ static RedwoodStatus requirements(const void *parameters, size_t *inputs, size_t
 #endif
 #ifdef __APPLE__
     if (image_convolution(p)) {
-        *scratch = (p->outputs + IMAGE_POSITIONS) * p->channels * kernel_volume * sizeof(float);
+        *scratch = (p->outputs + image_capacity(output_volume)) * p->channels * kernel_volume * sizeof(float);
     }
 #endif
     WinogradLayout layout;
@@ -999,6 +1074,22 @@ static RedwoodStatus convolve_window(void *opaque, size_t tile, size_t worker) {
     return REDWOOD_OK;
 }
 
+enum { WINDOW_BATCH = 32 };
+
+static RedwoodStatus convolve_window_batch(void *opaque, size_t batch, size_t worker) {
+    const Task *task = opaque;
+    size_t tiles = (task->output_volume + 63) / 64 * task->p->outputs;
+    size_t start = batch * WINDOW_BATCH;
+    size_t end = tiles - start < WINDOW_BATCH ? tiles : start + WINDOW_BATCH;
+    for (size_t tile = start; tile < end; ++tile) {
+        RedwoodStatus status = convolve_window(opaque, tile, worker);
+        if (status != REDWOOD_OK) {
+            return status;
+        }
+    }
+    return REDWOOD_OK;
+}
+
 static RedwoodStatus convolve(void *opaque, size_t tile, size_t worker) {
     (void)worker;
     const Task *task = opaque;
@@ -1255,7 +1346,7 @@ REDWOOD_KERNEL RedwoodStatus redwood_neon_conv_nd_bias(void *const *outputs, con
     task.output_contiguous = task.output_contiguous &&
         (p->outputs <= 1 || p->output_channel_stride == output_spacing);
 #ifdef __APPLE__
-    if (context->thread_pool->worker_count == 1 && task.output_contiguous && image_convolution(p) &&
+    if (context->thread_pool->worker_count && task.output_contiguous && image_convolution(p) &&
         task.output_volume <= INT_MAX && scratch && (uintptr_t)scratch % sizeof(float) == 0 &&
         (uintptr_t)task.input % sizeof(float) == 0 && (uintptr_t)task.output % sizeof(float) == 0) {
         RedwoodStatus status = convolve_image(&task, scratch);
@@ -1303,6 +1394,10 @@ REDWOOD_KERNEL RedwoodStatus redwood_neon_conv_nd_bias(void *const *outputs, con
         task.output_volume >= 16 && task.output_contiguous && redwood_float(p->weight_dtype) &&
         p->input_dtype == REDWOOD_FP32 && p->output_dtype == REDWOOD_FP32 &&
         (uintptr_t)task.input % sizeof(float) == 0 && (uintptr_t)task.output % sizeof(float) == 0) {
+        if (count / WINDOW_BATCH >= context->thread_pool->worker_count) {
+            size_t batches = count / WINDOW_BATCH + (count % WINDOW_BATCH != 0);
+            return context->thread_pool->run(context->thread_pool->context, batches, convolve_window_batch, &task);
+        }
         return context->thread_pool->run(context->thread_pool->context, count, convolve_window, &task);
     }
     if (task.output_volume <= 4 && p->channels == p->groups) {

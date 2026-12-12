@@ -520,7 +520,8 @@ static inline RedwoodStatus redwood_gather_task(void *opaque, size_t item, size_
 }
 
 static inline size_t redwood_gather_batch_size(const RedwoodIndexParameters *p) {
-    return p->slice_size != 0 && p->slice_size < 256 ? 256 / p->slice_size : 1;
+    size_t elements = p->dtype == REDWOOD_FP32 && p->slice_rank == 1 && p->count >= 65536 ? 4096 : 256;
+    return p->slice_size && p->slice_size < elements ? elements / p->slice_size : 1;
 }
 
 static RedwoodStatus redwood_gather_batch(void *opaque, size_t batch, size_t worker) {
