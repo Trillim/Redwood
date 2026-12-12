@@ -99,53 +99,51 @@ static RedwoodStatus normalize(void *opaque, size_t row, size_t worker) {
     return REDWOOD_OK;
 }
 
-static RedwoodStatus normalize_pair(void *opaque, size_t pair, size_t worker) {
+static inline uint16x4x4_t columns4(const uint16_t *x, size_t width) {
+    uint16x4x2_t a = vtrn_u16(vld1_u16(x), vld1_u16(x + width));
+    uint16x4x2_t b = vtrn_u16(vld1_u16(x + 2 * width), vld1_u16(x + 3 * width));
+    uint32x2x2_t even = vtrn_u32(vreinterpret_u32_u16(a.val[0]), vreinterpret_u32_u16(b.val[0]));
+    uint32x2x2_t odd = vtrn_u32(vreinterpret_u32_u16(a.val[1]), vreinterpret_u32_u16(b.val[1]));
+    return (uint16x4x4_t){{vreinterpret_u16_u32(even.val[0]), vreinterpret_u16_u32(odd.val[0]),
+                           vreinterpret_u16_u32(even.val[1]), vreinterpret_u16_u32(odd.val[1])}};
+}
+
+static RedwoodStatus normalize_group(void *opaque, size_t group, size_t worker) {
     const Task *task = opaque;
     const Parameters *p = task->parameters;
-    size_t row = pair * 2;
-    if (p->rows - row == 1) {
-        return normalize(opaque, row, worker);
-    }
-    const uint16_t *input0 = (const uint16_t *)task->input + row * p->width;
-    const uint16_t *input1 = input0 + p->width;
-    uint16_t *output0 = (uint16_t *)task->output + row * p->width;
-    uint16_t *output1 = output0 + p->width;
-    float32x2_t sum = vdup_n_f32(0.0f);
-    for (size_t column = 0; column < p->width; column += 4) {
-        if ((column & 1023) == 0 && task->context->is_cancelled(task->context->cancellation_context)) {
-            return REDWOOD_CANCELLED;
+    size_t groups = p->rows / 4;
+    if (group >= groups) return normalize(opaque, groups * 4 + (group - groups), worker);
+    size_t row = 4 * group;
+    size_t width = p->width;
+    const uint16_t *input = (const uint16_t *)task->input + row * width;
+    uint16_t *output = (uint16_t *)task->output + row * width;
+    /* Each lane accumulates one row in scalar column order. */
+    float32x4_t sum = vdupq_n_f32(0);
+    for (size_t i = 0; i < width; i += 4) {
+        if ((i & 1023) == 0 && task->context->is_cancelled(task->context->cancellation_context)) return REDWOOD_CANCELLED;
+        uint16x4x4_t columns = columns4(input + i, width);
+        for (size_t j = 0; j < 4; ++j) {
+            float32x4_t v = vreinterpretq_f32_u32(vshll_n_u16(columns.val[j], 16));
+            sum += v * v;
         }
-        uint16x4x2_t columns = vzip_u16(vld1_u16(input0 + column), vld1_u16(input1 + column));
-        float32x4_t first = vreinterpretq_f32_u32(vshll_n_u16(columns.val[0], 16));
-        float32x4_t second = vreinterpretq_f32_u32(vshll_n_u16(columns.val[1], 16));
-        float32x2_t a = vget_low_f32(first);
-        float32x2_t b = vget_high_f32(first);
-        float32x2_t c = vget_low_f32(second);
-        float32x2_t d = vget_high_f32(second);
-        // Each lane adds its row's squares in column order, as in normalize.
-        sum += a * a;
-        sum += b * b;
-        sum += c * c;
-        sum += d * d;
     }
-    float denominator0 = sqrtf(vget_lane_f32(sum, 0) / (float)p->width + p->eps);
-    float denominator1 = sqrtf(vget_lane_f32(sum, 1) / (float)p->width + p->eps);
-    if (!isfinite(denominator0) || !isfinite(denominator1) || denominator0 == 0.0f || denominator1 == 0.0f) {
-        RedwoodStatus status = normalize(opaque, row, worker);
-        return status == REDWOOD_OK ? normalize(opaque, row + 1, worker) : status;
+    float32x4_t denominator = vsqrtq_f32(vaddq_f32(vdivq_f32(sum, vdupq_n_f32((float)width)), vdupq_n_f32(p->eps)));
+    if (!isfinite(vmaxvq_f32(denominator)) || vminvq_f32(denominator) == 0.0f) {
+        for (size_t r = row; r < row + 4; ++r) {
+            RedwoodStatus status = normalize(opaque, r, worker);
+            if (status != REDWOOD_OK) return status;
+        }
+        return REDWOOD_OK;
     }
-    float32x4_t divisor0 = vdupq_n_f32(denominator0);
-    float32x4_t divisor1 = vdupq_n_f32(denominator1);
     float32x4_t offset = vdupq_n_f32(p->weight_offset);
-    for (size_t column = 0; column < p->width; column += 4) {
-        if ((column & 511) == 0 && task->context->is_cancelled(task->context->cancellation_context)) {
-            return REDWOOD_CANCELLED;
+    for (size_t i = 0; i < width; i += 4) {
+        if ((i & 511) == 0 && task->context->is_cancelled(task->context->cancellation_context)) return REDWOOD_CANCELLED;
+        float32x4_t weight = vaddq_f32(load4(task->weight, i), offset);
+        for (size_t r = 0; r < 4; ++r) {
+            size_t index = r * width + i;
+            float32x4_t v = vdivq_f32(load4(input, index), vdupq_n_f32(denominator[r]));
+            store4(output, index, vmulq_f32(v, weight));
         }
-        float32x4_t weight = vaddq_f32(load4(task->weight, column), offset);
-        float32x4_t value0 = vdivq_f32(load4(input0, column), divisor0);
-        float32x4_t value1 = vdivq_f32(load4(input1, column), divisor1);
-        store4(output0, column, vmulq_f32(value0, weight));
-        store4(output1, column, vmulq_f32(value1, weight));
     }
     return REDWOOD_OK;
 }
@@ -153,16 +151,16 @@ static RedwoodStatus normalize_pair(void *opaque, size_t pair, size_t worker) {
 typedef struct {
     Task *task;
     size_t grain;
-} PairBatch;
+} GroupBatch;
 
-static RedwoodStatus normalize_pair_batch(void *opaque, size_t tile, size_t worker) {
-    const PairBatch *batch = opaque;
+static RedwoodStatus normalize_group_batch(void *opaque, size_t tile, size_t worker) {
+    const GroupBatch *batch = opaque;
     size_t rows = batch->task->parameters->rows;
-    size_t pairs = rows / 2 + (rows % 2 != 0);
+    size_t groups = rows / 4 + rows % 4;
     size_t first = tile * batch->grain;
-    size_t count = pairs - first < batch->grain ? pairs - first : batch->grain;
-    for (size_t pair = first; pair < first + count; ++pair) {
-        RedwoodStatus status = normalize_pair(batch->task, pair, worker);
+    size_t count = groups - first < batch->grain ? groups - first : batch->grain;
+    for (size_t group = first; group < first + count; ++group) {
+        RedwoodStatus status = normalize_group(batch->task, group, worker);
         if (status != REDWOOD_OK) {
             return status;
         }
@@ -185,10 +183,10 @@ REDWOOD_KERNEL RedwoodStatus redwood_neon_bf16_rmsnorm(
     }
     RedwoodTask worker = normalize;
     size_t tasks = p->rows;
-    if (p->width % 4 == 0 && p->rows >= 2 && isfinite(p->weight_offset) &&
-        p->rows / 2 >= context->thread_pool->worker_count) {
-        worker = normalize_pair;
-        tasks = p->rows / 2 + (p->rows % 2 != 0);
+    if (p->width % 4 == 0 && p->rows >= 4 && isfinite(p->weight_offset) &&
+        (p->rows <= 2048 / p->width || p->rows / 4 >= context->thread_pool->worker_count)) {
+        worker = normalize_group;
+        tasks = p->rows / 4 + p->rows % 4;
     }
     if (p->rows == 1 || p->rows <= 2048 / p->width) {
         for (size_t tile = 0; tile < tasks; ++tile) {
@@ -200,12 +198,12 @@ REDWOOD_KERNEL RedwoodStatus redwood_neon_bf16_rmsnorm(
         return REDWOOD_OK;
     }
     size_t workers = context->thread_pool->worker_count;
-    if (worker == normalize_pair && workers != 0) {
+    if (worker == normalize_group && workers != 0) {
         size_t grain = tasks / workers / 2;
         if (grain > 1) {
-            PairBatch batch = {&task, grain};
+            GroupBatch batch = {&task, grain};
             size_t tiles = tasks / grain + (tasks % grain != 0);
-            return context->thread_pool->run(context->thread_pool->context, tiles, normalize_pair_batch, &batch);
+            return context->thread_pool->run(context->thread_pool->context, tiles, normalize_group_batch, &batch);
         }
     }
     return context->thread_pool->run(context->thread_pool->context, tasks, worker, &task);

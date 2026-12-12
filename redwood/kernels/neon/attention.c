@@ -1285,7 +1285,27 @@ static inline __attribute__((always_inline)) void grouped_values(
             sums[row * (width / 4) + i] = vld1q_f32(accumulator[row] + channel + 4 * i);
         }
     }
-    for (size_t key = 0; key < count; ++key) {
+    /* Load four weights per head together, keeping the FMA order across keys. */
+    size_t key = 0;
+    for (; count - key >= 4; key += 4) {
+        float32x4_t weights[4];
+        for (size_t row = 0; row < rows; ++row) {
+            weights[row] = vld1q_f32(scores[row] + key);
+        }
+        for (size_t lane = 0; lane < 4; ++lane) {
+            for (size_t i = 0; i < width / 8; ++i) {
+                uint16x8_t bits = vld1q_u16(values + channel + (key + lane) * stride + 8 * i);
+                float32x4_t lo = widen_16bit(vget_low_u16(bits), fp16);
+                float32x4_t hi = widen_high_16bit(bits, fp16);
+                for (size_t row = 0; row < rows; ++row) {
+                    size_t j = row * (width / 4) + i * 2;
+                    sums[j] = vfmaq_n_f32(sums[j], lo, weights[row][lane]);
+                    sums[j + 1] = vfmaq_n_f32(sums[j + 1], hi, weights[row][lane]);
+                }
+            }
+        }
+    }
+    for (; key < count; ++key) {
         for (size_t i = 0; i < width / 8; ++i) {
             uint16x8_t bits = vld1q_u16(values + channel + key * stride + 8 * i);
             float32x4_t lo = widen_16bit(vget_low_u16(bits), fp16);
@@ -2719,15 +2739,24 @@ static bool attention_default_fpcr(void) {
     return fpcr == 0;
 }
 
+static size_t decode_group_width(const RedwoodAttentionParameters *p, size_t workers) {
+    /* With two workers per group, run each pair independently. */
+    if (p->q_dtype == REDWOOD_BF16 && (p->heads / p->kv_heads) % 4 == 0 && workers / (p->heads / 4) == 2) {
+        return 2;
+    }
+    return 4;
+}
+
 static RedwoodStatus grouped_decode(void *opaque, size_t index, size_t worker) {
     const RedwoodAttentionTask *task = opaque;
     const RedwoodAttentionParameters *p = task->parameters;
     size_t ratio = p->heads / p->kv_heads;
-    size_t groups_per_kv = ratio / 4 + (ratio % 4 != 0);
+    size_t group_size = decode_group_width(p, task->context->thread_pool->worker_count);
+    size_t groups_per_kv = ratio / group_size + (ratio % group_size != 0);
     size_t kv_head = index / groups_per_kv;
-    size_t offset = 4 * (index % groups_per_kv);
+    size_t offset = group_size * (index % groups_per_kv);
     size_t first_head = kv_head * ratio + offset;
-    size_t heads = ratio - offset < 4 ? ratio - offset : 4;
+    size_t heads = ratio - offset < group_size ? ratio - offset : group_size;
     if (heads > 1 && attention_default_fpcr()) {
         size_t begin = p->windowed && p->length > p->window ? p->length - p->window : 0;
         size_t queries[4], outputs[4], ends[4];
@@ -3015,6 +3044,9 @@ REDWOOD_KERNEL RedwoodStatus redwood_neon_attention(
                     return status;
                 }
             }
+        }
+        if (decode_group_width(p, workers) == 2) {
+            groups = p->heads / 2;
         }
         if (groups == 1) {
             return grouped_decode(&task, 0, 0);
