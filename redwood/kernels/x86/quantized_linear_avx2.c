@@ -229,20 +229,12 @@ AVX2 static inline __m256i prefill_dot(
     return _mm256_add_epi16(_mm256_add_epi16(a, b), _mm256_add_epi16(c, d));
 }
 
-AVX2 static RedwoodStatus project(void *task_context, size_t task_index, size_t worker_index) {
-    (void)worker_index;
-    const LinearTask *task = (const LinearTask *)task_context;
+AVX2 static inline __attribute__((always_inline)) RedwoodStatus project_rows(
+    const LinearTask *task, size_t first_token, size_t first_column, size_t rows
+) {
     const LinearParameters *p = task->params;
-    if (task->context->is_cancelled(task->context->cancellation_context)) {
-        return REDWOOD_CANCELLED;
-    }
-    /* Poll within 4 rows * 8 columns * 32768 terms for short rows. */
     bool poll_inner = p->width > 32768;
-    size_t columns_per_task = 16;
-    size_t column_tiles = p->outputs / columns_per_task + (p->outputs % columns_per_task != 0);
-    size_t first_token = (task_index / column_tiles) * 4;
-    size_t first_column = (task_index % column_tiles) * columns_per_task;
-    size_t rows = p->tokens - first_token < 4 ? p->tokens - first_token : 4;
+    const size_t columns_per_task = 64;
     size_t columns = p->outputs - first_column < columns_per_task
         ? p->outputs - first_column : columns_per_task;
     size_t stride = p->width;
@@ -311,6 +303,23 @@ AVX2 static RedwoodStatus project(void *task_context, size_t task_index, size_t 
         }
     }
     return REDWOOD_OK;
+}
+
+AVX2 static RedwoodStatus project(void *task_context, size_t task_index, size_t worker_index) {
+    (void)worker_index;
+    const LinearTask *task = (const LinearTask *)task_context;
+    const LinearParameters *p = task->params;
+    if (task->context->is_cancelled(task->context->cancellation_context)) {
+        return REDWOOD_CANCELLED;
+    }
+    const size_t columns_per_task = 64;
+    size_t column_tiles = p->outputs / columns_per_task + (p->outputs % columns_per_task != 0);
+    size_t first_token = (task_index / column_tiles) * 4;
+    size_t first_column = (task_index % column_tiles) * columns_per_task;
+    if (p->tokens - first_token >= 4) {
+        return project_rows(task, first_token, first_column, 4);
+    }
+    return project_rows(task, first_token, first_column, p->tokens - first_token);
 }
 
 AVX2 static RedwoodStatus project_tail(void *opaque, size_t tile, size_t worker) {
@@ -410,7 +419,7 @@ REDWOOD_KERNEL RedwoodStatus redwood_x86_quantized_linear_avx2(
         size_t tasks = p->outputs / decode_columns + (p->outputs % decode_columns != 0);
         return context->thread_pool->run(context->thread_pool->context, tasks, decode, &task);
     }
-    size_t column_tiles = p->outputs / 16 + (p->outputs % 16 != 0);
+    size_t column_tiles = p->outputs / 64 + (p->outputs % 64 != 0);
     size_t token_tiles = p->tokens / 4 + (p->tokens % 4 != 0);
     size_t tasks = token_tiles * column_tiles;
     return tasks == 1 ? project(&task, 0, 0)

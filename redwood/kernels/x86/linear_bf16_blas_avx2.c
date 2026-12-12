@@ -7,7 +7,7 @@
 #include <dlfcn.h>
 #endif
 
-enum { BLOCK_M = 128, BLOCK_N = 64, BLOCK_K = 256, MAX_LANES = 16 };
+enum { BLOCK_M = 512, BLOCK_N = 128, DIRECT_N = 64, BLOCK_K = 256, MAX_LANES = 16 };
 enum { PACK_ROWS = 8 };
 enum { WORKSPACE = BLOCK_M * BLOCK_K + BLOCK_N * BLOCK_K + BLOCK_M * BLOCK_N };
 #define VECTOR __attribute__((target("avx2,fma")))
@@ -97,7 +97,7 @@ static bool prefill_shape(const Parameters *p) {
 }
 
 static size_t scratch_lanes(const Parameters *p) {
-    size_t tiles = ceil_div(p->rows, BLOCK_M) * ceil_div(p->columns, BLOCK_N);
+    size_t tiles = ceil_div(p->columns, 16);
     return tiles < MAX_LANES ? tiles : MAX_LANES;
 }
 
@@ -127,40 +127,81 @@ VECTOR static inline __m256 widen8(const uint8_t *source) {
     return _mm256_castsi256_ps(_mm256_slli_epi32(_mm256_cvtepu16_epi32(bits), 16));
 }
 
+VECTOR static inline __m256 expand8(const uint8_t *source) {
+    // Duplicate the eight BF16 values so each lane can zero-extend four into FP32.
+    const __m256i indices = _mm256_setr_epi8(
+        -1, -1, 0, 1, -1, -1, 2, 3, -1, -1, 4, 5, -1, -1, 6, 7,
+        -1, -1, 8, 9, -1, -1, 10, 11, -1, -1, 12, 13, -1, -1, 14, 15);
+    __m128i bits = _mm_loadu_si128((const __m128i *)source);
+    return _mm256_castsi256_ps(_mm256_shuffle_epi8(_mm256_broadcastsi128_si256(bits), indices));
+}
+
+VECTOR static inline __attribute__((always_inline)) RedwoodStatus direct_columns(
+    const Task *task, size_t row, size_t column, size_t count
+) {
+    const Parameters *p = task->p;
+    size_t a = row * p->width;
+    __m256 totals[8] = {0};
+    size_t k = 0;
+    while (p->width - k >= 8) {
+        if (task->context->is_cancelled(task->context->cancellation_context)) {
+            return REDWOOD_CANCELLED;
+        }
+        size_t stop = p->width - k < 4096 ? p->width : k + 4096;
+        for (; stop - k >= 32; k += 32) {
+            // Prefetch the next eight columns while consuming this group.
+            if (count == 8 && p->columns - column >= 16) {
+                const uint8_t *ahead = task->weight + ((column + 8) * p->width + k) * 2;
+                for (size_t i = 0; i < 8; ++i) {
+                    _mm_prefetch((const char *)(ahead + i * p->width * 2), _MM_HINT_T2);
+                }
+            }
+            for (size_t j = 0; j < 32; j += 8) {
+                __m256 x = expand8(task->input + (a + k + j) * 2);
+                for (size_t i = 0; i < count; ++i) {
+                    size_t b = (column + i) * p->width;
+                    __m256 w = expand8(task->weight + (b + k + j) * 2);
+                    totals[i] = _mm256_fmadd_ps(x, w, totals[i]);
+                }
+            }
+        }
+        for (; stop - k >= 8; k += 8) {
+            __m256 x = expand8(task->input + (a + k) * 2);
+            for (size_t i = 0; i < count; ++i) {
+                size_t b = (column + i) * p->width;
+                __m256 w = expand8(task->weight + (b + k) * 2);
+                totals[i] = _mm256_fmadd_ps(x, w, totals[i]);
+            }
+        }
+    }
+    for (size_t i = 0; i < count; ++i) {
+        __m256 total = totals[i];
+        __m128 sum = _mm_add_ps(_mm256_castps256_ps128(total), _mm256_extractf128_ps(total, 1));
+        sum = _mm_hadd_ps(sum, sum);
+        float value = _mm_cvtss_f32(_mm_hadd_ps(sum, sum));
+        size_t b = (column + i) * p->width;
+        for (size_t j = k; j < p->width; ++j) {
+            value = fmaf(redwood_load(task->input, a + j, REDWOOD_BF16).f,
+                         redwood_load(task->weight, b + j, REDWOOD_BF16).f, value);
+        }
+        redwood_store(task->output, row * p->columns + column + i, REDWOOD_BF16, (RedwoodValue){.f = value});
+    }
+    return REDWOOD_OK;
+}
+
 VECTOR static RedwoodStatus direct(void *opaque, size_t tile, size_t worker) {
     (void)worker;
     const Task *task = opaque;
     const Parameters *p = task->p;
     size_t row = tile / task->column_tiles;
-    size_t first = tile % task->column_tiles * BLOCK_N;
-    size_t end = p->columns - first < BLOCK_N ? p->columns : first + BLOCK_N;
-    size_t a = row * p->width;
+    size_t first = tile % task->column_tiles * DIRECT_N;
+    size_t end = p->columns - first < DIRECT_N ? p->columns : first + DIRECT_N;
     for (size_t column = first; column < end;) {
-        size_t count = end - column >= 4 ? 4 : 1;
-        __m256 totals[4] = {0};
-        size_t k = 0;
-        for (; p->width - k >= 8; k += 8) {
-            if ((k & 1023) == 0 && task->context->is_cancelled(task->context->cancellation_context)) {
-                return REDWOOD_CANCELLED;
-            }
-            __m256 x = widen8(task->input + (a + k) * 2);
-            for (size_t i = 0; i < count; ++i) {
-                size_t b = (column + i) * p->width;
-                __m256 w = widen8(task->weight + (b + k) * 2);
-                totals[i] = _mm256_fmadd_ps(x, w, totals[i]);
-            }
-        }
-        for (size_t i = 0; i < count; ++i) {
-            __m256 total = totals[i];
-            __m128 sum = _mm_add_ps(_mm256_castps256_ps128(total), _mm256_extractf128_ps(total, 1));
-            sum = _mm_hadd_ps(sum, sum);
-            float value = _mm_cvtss_f32(_mm_hadd_ps(sum, sum));
-            size_t b = (column + i) * p->width;
-            for (size_t j = k; j < p->width; ++j) {
-                value = fmaf(redwood_load(task->input, a + j, REDWOOD_BF16).f,
-                             redwood_load(task->weight, b + j, REDWOOD_BF16).f, value);
-            }
-            redwood_store(task->output, row * p->columns + column + i, REDWOOD_BF16, (RedwoodValue){.f = value});
+        size_t count = end - column >= 8 ? 8 : 1;
+        RedwoodStatus status = count == 8 ? direct_columns(task, row, column, 8)
+                                          : direct_columns(task, row, column, 1);
+        if (status != REDWOOD_OK) {
+            return status;
         }
         column += count;
     }
@@ -203,15 +244,19 @@ static RedwoodStatus prefill(void *opaque, size_t lane, size_t worker) {
     (void)worker;
     const Task *task = opaque;
     const Parameters *p = task->p;
-    size_t tiles = ceil_div(p->rows, BLOCK_M) * task->column_tiles;
+    size_t blocks = ceil_div(p->columns, 16);
+    size_t begin = blocks * lane / task->lanes * 16;
+    size_t end = lane + 1 == task->lanes ? p->columns : blocks * (lane + 1) / task->lanes * 16;
+    size_t columns = ceil_div(end - begin, BLOCK_N);
+    size_t tiles = ceil_div(p->rows, BLOCK_M) * columns;
     float *a = task->scratch + lane * WORKSPACE;
     float *b = a + BLOCK_M * BLOCK_K;
     float *c = b + BLOCK_N * BLOCK_K;
-    for (size_t tile = lane; tile < tiles; tile += task->lanes) {
-        size_t row = tile / task->column_tiles * BLOCK_M;
-        size_t column = tile % task->column_tiles * BLOCK_N;
+    for (size_t tile = 0; tile < tiles; ++tile) {
+        size_t row = tile / columns * BLOCK_M;
+        size_t column = begin + tile % columns * BLOCK_N;
         size_t m = p->rows - row < BLOCK_M ? p->rows - row : BLOCK_M;
-        size_t n = p->columns - column < BLOCK_N ? p->columns - column : BLOCK_N;
+        size_t n = end - column < BLOCK_N ? end - column : BLOCK_N;
         for (size_t start = 0; start < p->width;) {
             if (task->context->is_cancelled(task->context->cancellation_context)) {
                 return REDWOOD_CANCELLED;
@@ -259,15 +304,14 @@ REDWOOD_KERNEL RedwoodStatus redwood_x86_linear_bf16_blas_avx2(
     const RedwoodThreadPool *pool = context->thread_pool;
     Task task = {
         .input = inputs[0], .weight = inputs[1], .output = outputs[0], .scratch = scratch,
-        .column_tiles = ceil_div(p->columns, BLOCK_N), .p = p, .context = context
+        .column_tiles = ceil_div(p->columns, DIRECT_N), .p = p, .context = context
     };
     if (scratch_size && initialize_blas()) {
         size_t reserved = scratch_lanes(p);
         size_t workers = pool->worker_count;
-        task.lanes = reserved;
-        if (workers && workers < reserved && p->width <= INT32_MAX &&
+        task.lanes = workers && workers < reserved ? workers : reserved;
+        if (p->columns > task.lanes * BLOCK_N && workers && workers < reserved && p->width <= INT32_MAX &&
             p->rows <= (reserved - workers) * WORKSPACE / p->width) {
-            task.lanes = workers;
             task.activations = task.scratch + workers * WORKSPACE;
             size_t tiles = ceil_div(p->rows, PACK_ROWS) * ceil_div(p->width, BLOCK_K);
             status = pool->run(pool->context, tiles, pack_activations, &task);

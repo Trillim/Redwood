@@ -182,59 +182,60 @@ typedef struct {
     size_t rows, first_key, last_key;
 } QueryTile;
 
-__attribute__((target("avx2")))
-static inline __m128 load4(const uint16_t *data) {
-    __m128i bits = _mm_loadl_epi64((const __m128i *)data);
-    return _mm_castsi128_ps(_mm_slli_epi32(_mm_cvtepu16_epi32(bits), 16));
-}
-
+// Accumulate eight keys in parallel without contracting the channel-ordered arithmetic.
 __attribute__((target("avx2")))
 static RedwoodStatus compute_scores(const RedwoodAttentionTask *task, QueryTile *tile,
-                                   const uint16_t *keys, float scale) {
+                                     const uint16_t *keys, float scale) {
     const RedwoodAttentionParameters *p = task->parameters;
     size_t stride = p->k_strides[1];
+    const float *queries[QUERY_TILE];
+    for (size_t row = 0; row < QUERY_TILE; ++row)
+        queries[row] = tile->query[row < tile->rows ? row : 0];
     size_t first = tile->first_key;
-    for (size_t key = first; key < tile->last_key;) {
-        if (((key - first) & 31) == 0 && task->context->is_cancelled(task->context->cancellation_context)) {
+    size_t key = first;
+    for (; tile->last_key - key >= 8; key += 8) {
+        if (((key - first) & 31) == 0 && task->context->is_cancelled(task->context->cancellation_context))
             return REDWOOD_CANCELLED;
-        }
-        if (tile->last_key - key < 4) {
-            const uint16_t *k = keys + key * stride;
-            for (size_t row = 0; row < tile->rows; ++row) {
-                if (key >= tile->begin[row] && key < tile->end[row]) {
-                    float sum = 0;
-                    for (size_t channel = 0; channel < p->key_dim; ++channel) {
-                        sum += tile->query[row][channel] * redwood_bf16(k[channel]);
-                    }
-                    tile->scores[row][key] = sum * scale;
+        const uint16_t *base = keys + key * stride;
+        __m256 sums[QUERY_TILE] = {0};
+        for (size_t channel = 0; channel < p->key_dim; channel += 4) {
+            __m128i pairs[4];
+            for (size_t i = 0; i < 4; ++i) {
+                const uint16_t *k = base + 2 * i * stride + channel;
+                pairs[i] = _mm_unpacklo_epi16(_mm_loadl_epi64((const __m128i *)k),
+                                               _mm_loadl_epi64((const __m128i *)(k + stride)));
+            }
+            __m128i lo0 = _mm_unpacklo_epi32(pairs[0], pairs[1]);
+            __m128i lo1 = _mm_unpacklo_epi32(pairs[2], pairs[3]);
+            __m128i hi0 = _mm_unpackhi_epi32(pairs[0], pairs[1]);
+            __m128i hi1 = _mm_unpackhi_epi32(pairs[2], pairs[3]);
+            __m128i packed[] = {_mm_unpacklo_epi64(lo0, lo1), _mm_unpackhi_epi64(lo0, lo1),
+                                _mm_unpacklo_epi64(hi0, hi1), _mm_unpackhi_epi64(hi0, hi1)};
+            for (size_t i = 0; i < 4; ++i) {
+                __m256 k = _mm256_castsi256_ps(_mm256_slli_epi32(_mm256_cvtepu16_epi32(packed[i]), 16));
+                sums[0] = _mm256_add_ps(sums[0], _mm256_mul_ps(k, _mm256_set1_ps(queries[0][channel + i])));
+                sums[1] = _mm256_add_ps(sums[1], _mm256_mul_ps(k, _mm256_set1_ps(queries[1][channel + i])));
+                if (tile->rows > 2) {
+                    sums[2] = _mm256_add_ps(sums[2], _mm256_mul_ps(k, _mm256_set1_ps(queries[2][channel + i])));
+                    sums[3] = _mm256_add_ps(sums[3], _mm256_mul_ps(k, _mm256_set1_ps(queries[3][channel + i])));
                 }
             }
-            ++key;
-            continue;
         }
-
-        const uint16_t *base = keys + key * stride;
-        __m128 sums[QUERY_TILE] = {_mm_setzero_ps(), _mm_setzero_ps(), _mm_setzero_ps(), _mm_setzero_ps()};
-        /* Each SIMD lane accumulates a key in channel order. */
-        for (size_t channel = 0; channel < p->key_dim; channel += 4) {
-            __m128 k0 = load4(base + channel);
-            __m128 k1 = load4(base + stride + channel);
-            __m128 k2 = load4(base + 2 * stride + channel);
-            __m128 k3 = load4(base + 3 * stride + channel);
-            _MM_TRANSPOSE4_PS(k0, k1, k2, k3);
-            for (size_t row = 0; row < tile->rows; ++row) {
-                const float *q = tile->query[row] + channel;
-                __m128 sum = sums[row];
-                sum = _mm_add_ps(sum, _mm_mul_ps(k0, _mm_set1_ps(q[0])));
-                sum = _mm_add_ps(sum, _mm_mul_ps(k1, _mm_set1_ps(q[1])));
-                sum = _mm_add_ps(sum, _mm_mul_ps(k2, _mm_set1_ps(q[2])));
-                sums[row] = _mm_add_ps(sum, _mm_mul_ps(k3, _mm_set1_ps(q[3])));
+        for (size_t row = 0; row < tile->rows; ++row)
+            _mm256_storeu_ps(tile->scores[row] + key, _mm256_mul_ps(sums[row], _mm256_set1_ps(scale)));
+    }
+    for (; key < tile->last_key; ++key) {
+        if (((key - first) & 31) == 0 && task->context->is_cancelled(task->context->cancellation_context))
+            return REDWOOD_CANCELLED;
+        const uint16_t *k = keys + key * stride;
+        for (size_t row = 0; row < tile->rows; ++row) {
+            if (key >= tile->begin[row] && key < tile->end[row]) {
+                float sum = 0;
+                for (size_t channel = 0; channel < p->key_dim; ++channel)
+                    sum += tile->query[row][channel] * redwood_bf16(k[channel]);
+                tile->scores[row][key] = sum * scale;
             }
         }
-        for (size_t row = 0; row < tile->rows; ++row) {
-            _mm_storeu_ps(tile->scores[row] + key, _mm_mul_ps(sums[row], _mm_set1_ps(scale)));
-        }
-        key += 4;
     }
     return REDWOOD_OK;
 }
@@ -254,10 +255,9 @@ SIMD static inline __attribute__((always_inline)) float dot(const float *query, 
     return _mm_cvtss_f32(_mm_hadd_ps(sum, sum));
 }
 
-SIMD static inline float sum8(__m256 value) {
-    __m128 sum = _mm_add_ps(_mm256_castps256_ps128(value), _mm256_extractf128_ps(value, 1));
-    sum = _mm_hadd_ps(sum, sum);
-    return _mm_cvtss_f32(_mm_hadd_ps(sum, sum));
+SIMD static inline __m128 fold(__m256 a, __m256 b) {
+    __m256 sum = _mm256_add_ps(a, b);
+    return _mm_add_ps(_mm256_castps256_ps128(sum), _mm256_extractf128_ps(sum, 1));
 }
 
 SIMD static RedwoodStatus fast_scores(const RedwoodAttentionTask *task, const QueryTile *tile,
@@ -268,6 +268,10 @@ SIMD static RedwoodStatus fast_scores(const RedwoodAttentionTask *task, const Qu
         for (size_t key = tile->first_key; key < tile->last_key; ++key) {
             if (((key - tile->first_key) & 63) == 0 && task->context->is_cancelled(task->context->cancellation_context)) {
                 return REDWOOD_CANCELLED;
+            }
+            if (tile->last_key - key > 8) {
+                _mm_prefetch((const char *)(keys + (key + 8) * stride), _MM_HINT_T0);
+                _mm_prefetch((const char *)(keys + (key + 8) * stride + 32), _MM_HINT_T0);
             }
             tile->scores[0][key] = dot(tile->query[0], keys, key * stride, p->key_dim) * scale;
         }
@@ -295,10 +299,13 @@ SIMD static RedwoodStatus fast_scores(const RedwoodAttentionTask *task, const Qu
             a3 = _mm256_fmadd_ps(_mm256_loadu_ps(queries[3] + channel), k0, a3);
             b3 = _mm256_fmadd_ps(_mm256_loadu_ps(queries[3] + channel + 8), k1, b3);
         }
-        tile->scores[0][key] = sum8(_mm256_add_ps(a0, b0)) * scale;
-        tile->scores[1][key] = sum8(_mm256_add_ps(a1, b1)) * scale;
-        tile->scores[2][key] = sum8(_mm256_add_ps(a2, b2)) * scale;
-        tile->scores[3][key] = sum8(_mm256_add_ps(a3, b3)) * scale;
+        __m128 low = _mm_hadd_ps(fold(a0, b0), fold(a1, b1));
+        __m128 high = _mm_hadd_ps(fold(a2, b2), fold(a3, b3));
+        __m128 result = _mm_mul_ps(_mm_hadd_ps(low, high), _mm_set1_ps(scale));
+        tile->scores[0][key] = _mm_cvtss_f32(result);
+        tile->scores[1][key] = _mm_cvtss_f32(_mm_shuffle_ps(result, result, 0x55));
+        tile->scores[2][key] = _mm_cvtss_f32(_mm_shuffle_ps(result, result, 0xaa));
+        tile->scores[3][key] = _mm_cvtss_f32(_mm_shuffle_ps(result, result, 0xff));
     }
     return REDWOOD_OK;
 }
@@ -339,108 +346,96 @@ SIMD static void bind_tile(const RedwoodAttentionTask *task, size_t index, size_
     }
 }
 
-SIMD static RedwoodStatus apply_values_one(const RedwoodAttentionTask *task, const QueryTile *tile,
-                                           size_t kv_head, float inverse, size_t first_channel, size_t last_channel) {
-    const RedwoodAttentionParameters *p = task->parameters;
-    __m256 reciprocal = _mm256_set1_ps(inverse);
-    for (size_t channel = first_channel; channel < last_channel; channel += 32) {
-        __m256 a = _mm256_setzero_ps(), b = a, c = a, d = a;
-        for (size_t key = tile->first_key; key < tile->last_key; ++key) {
-            if (((key - tile->first_key) & 63) == 0 && task->context->is_cancelled(task->context->cancellation_context)) {
-                return REDWOOD_CANCELLED;
-            }
-            size_t base = kv_head * p->v_strides[0] + key * p->v_strides[1] + channel;
-            __m256 probability = _mm256_set1_ps(tile->scores[0][key]);
-            a = _mm256_fmadd_ps(probability, load8(task->values, base), a);
-            b = _mm256_fmadd_ps(probability, load8(task->values, base + 8), b);
-            c = _mm256_fmadd_ps(probability, load8(task->values, base + 16), c);
-            d = _mm256_fmadd_ps(probability, load8(task->values, base + 24), d);
-        }
-        size_t output = tile->output[0] + channel;
-        store8(task->output, output, p->output_dtype, _mm256_mul_ps(a, reciprocal));
-        store8(task->output, output + 8, p->output_dtype, _mm256_mul_ps(b, reciprocal));
-        store8(task->output, output + 16, p->output_dtype, _mm256_mul_ps(c, reciprocal));
-        store8(task->output, output + 24, p->output_dtype, _mm256_mul_ps(d, reciprocal));
-    }
-    return REDWOOD_OK;
-}
-
-SIMD static RedwoodStatus apply_values_same_mask(const RedwoodAttentionTask *task, const QueryTile *tile,
-                                                 size_t kv_head, const float *inverse,
-                                                 size_t first_channel, size_t last_channel) {
-    const RedwoodAttentionParameters *p = task->parameters;
-    const float *scores[QUERY_TILE];
-    for (size_t row = 0; row < QUERY_TILE; ++row) {
-        scores[row] = tile->scores[row < tile->rows ? row : 0];
-    }
-    for (size_t channel = first_channel; channel < last_channel; channel += 16) {
-        __m256 a0 = _mm256_setzero_ps(), b0 = a0, a1 = a0, b1 = a0;
-        __m256 a2 = a0, b2 = a0, a3 = a0, b3 = a0;
-        for (size_t key = tile->first_key; key < tile->last_key; ++key) {
-            if (((key - tile->first_key) & 63) == 0 && task->context->is_cancelled(task->context->cancellation_context)) {
-                return REDWOOD_CANCELLED;
-            }
-            size_t base = kv_head * p->v_strides[0] + key * p->v_strides[1] + channel;
-            __m256 v0 = load8(task->values, base), v1 = load8(task->values, base + 8);
-            __m256 w0 = _mm256_set1_ps(scores[0][key]), w1 = _mm256_set1_ps(scores[1][key]);
-            __m256 w2 = _mm256_set1_ps(scores[2][key]), w3 = _mm256_set1_ps(scores[3][key]);
-            a0 = _mm256_fmadd_ps(w0, v0, a0);
-            b0 = _mm256_fmadd_ps(w0, v1, b0);
-            a1 = _mm256_fmadd_ps(w1, v0, a1);
-            b1 = _mm256_fmadd_ps(w1, v1, b1);
-            a2 = _mm256_fmadd_ps(w2, v0, a2);
-            b2 = _mm256_fmadd_ps(w2, v1, b2);
-            a3 = _mm256_fmadd_ps(w3, v0, a3);
-            b3 = _mm256_fmadd_ps(w3, v1, b3);
-        }
-        __m256 result[QUERY_TILE][2] = {{a0, b0}, {a1, b1}, {a2, b2}, {a3, b3}};
-        for (size_t row = 0; row < tile->rows; ++row) {
-            __m256 reciprocal = _mm256_set1_ps(inverse[row]);
-            size_t output = tile->output[row] + channel;
-            store8(task->output, output, p->output_dtype, _mm256_mul_ps(result[row][0], reciprocal));
-            store8(task->output, output + 8, p->output_dtype, _mm256_mul_ps(result[row][1], reciprocal));
-        }
-    }
-    return REDWOOD_OK;
-}
-
 SIMD static RedwoodStatus apply_values(const RedwoodAttentionTask *task, const QueryTile *tile, size_t kv_head,
                                        const float *inverse, size_t first_channel, size_t last_channel) {
     const RedwoodAttentionParameters *p = task->parameters;
-    if (tile->rows == 1) {
-        return apply_values_one(task, tile, kv_head, inverse[0], first_channel, last_channel);
-    }
-    bool same_mask = true;
-    for (size_t row = 0; row < tile->rows; ++row) {
-        same_mask &= tile->begin[row] == tile->first_key && tile->end[row] == tile->last_key;
-    }
-    if (same_mask) {
-        return apply_values_same_mask(task, tile, kv_head, inverse, first_channel, last_channel);
-    }
-    for (size_t channel = first_channel; channel < last_channel; channel += 16) {
-        __m256 a[QUERY_TILE], b[QUERY_TILE];
+    const uint16_t *values = (const uint16_t *)task->values + kv_head * p->v_strides[0];
+    size_t stride = p->v_strides[1];
+    // Finish each block of strided values while its cache lines are still hot.
+    __m256 result[QUERY_TILE][16] = {0};
+    for (size_t first = tile->first_key; first < tile->last_key; first += 32) {
+        if (task->context->is_cancelled(task->context->cancellation_context)) return REDWOOD_CANCELLED;
+        size_t end = tile->last_key - first < 32 ? tile->last_key : first + 32;
+        size_t begin = first, limit = end;
         for (size_t row = 0; row < tile->rows; ++row) {
-            a[row] = b[row] = _mm256_setzero_ps();
+            if (tile->begin[row] > begin) begin = tile->begin[row];
+            if (tile->end[row] < limit) limit = tile->end[row];
         }
-        for (size_t key = tile->first_key; key < tile->last_key; ++key) {
-            if (((key - tile->first_key) & 63) == 0 && task->context->is_cancelled(task->context->cancellation_context)) {
-                return REDWOOD_CANCELLED;
+        if (tile->rows == 1 && last_channel - first_channel == 64) {
+            __m256 acc[8];
+            memcpy(acc, result[0] + first_channel / 8, sizeof(acc));
+            for (size_t key = first; key < end; ++key) {
+                if (tile->last_key - key > 8) {
+                    _mm_prefetch((const char *)(values + (key + 8) * stride), _MM_HINT_T0);
+                    _mm_prefetch((const char *)(values + (key + 8) * stride + 32), _MM_HINT_T0);
+                }
+                size_t base = key * stride + first_channel;
+                __m256 w = _mm256_set1_ps(tile->scores[0][key]);
+                for (size_t i = 0; i < 8; ++i)
+                    acc[i] = _mm256_fmadd_ps(w, load8(values, base + i * 8), acc[i]);
             }
-            size_t base = kv_head * p->v_strides[0] + key * p->v_strides[1] + channel;
-            __m256 v0 = load8(task->values, base), v1 = load8(task->values, base + 8);
+            memcpy(result[0] + first_channel / 8, acc, sizeof(acc));
+        } else if (tile->rows == 4 && first == begin && end == limit) {
+            for (size_t channel = first_channel; channel < last_channel; channel += 16) {
+                size_t i = channel / 8;
+                __m256 a0 = result[0][i], b0 = result[0][i + 1];
+                __m256 a1 = result[1][i], b1 = result[1][i + 1];
+                __m256 a2 = result[2][i], b2 = result[2][i + 1];
+                __m256 a3 = result[3][i], b3 = result[3][i + 1];
+                for (size_t key = first; key < end; ++key) {
+                    size_t base = key * stride + channel;
+                    __m256 v0 = load8(values, base), v1 = load8(values, base + 8);
+                    __m256 w0 = _mm256_set1_ps(tile->scores[0][key]);
+                    a0 = _mm256_fmadd_ps(w0, v0, a0);
+                    b0 = _mm256_fmadd_ps(w0, v1, b0);
+                    __m256 w1 = _mm256_set1_ps(tile->scores[1][key]);
+                    a1 = _mm256_fmadd_ps(w1, v0, a1);
+                    b1 = _mm256_fmadd_ps(w1, v1, b1);
+                    __m256 w2 = _mm256_set1_ps(tile->scores[2][key]);
+                    a2 = _mm256_fmadd_ps(w2, v0, a2);
+                    b2 = _mm256_fmadd_ps(w2, v1, b2);
+                    __m256 w3 = _mm256_set1_ps(tile->scores[3][key]);
+                    a3 = _mm256_fmadd_ps(w3, v0, a3);
+                    b3 = _mm256_fmadd_ps(w3, v1, b3);
+                }
+                result[0][i] = a0;
+                result[0][i + 1] = b0;
+                result[1][i] = a1;
+                result[1][i + 1] = b1;
+                result[2][i] = a2;
+                result[2][i + 1] = b2;
+                result[3][i] = a3;
+                result[3][i + 1] = b3;
+            }
+        } else {
             for (size_t row = 0; row < tile->rows; ++row) {
-                if (key >= tile->begin[row] && key < tile->end[row]) {
-                    __m256 weight = _mm256_set1_ps(tile->scores[row][key]);
-                    a[row] = _mm256_fmadd_ps(weight, v0, a[row]);
-                    b[row] = _mm256_fmadd_ps(weight, v1, b[row]);
+                size_t start = first > tile->begin[row] ? first : tile->begin[row];
+                size_t stop = end < tile->end[row] ? end : tile->end[row];
+                for (size_t channel = first_channel; channel < last_channel; channel += 32) {
+                    size_t i = channel / 8;
+                    __m256 a = result[row][i], b = result[row][i + 1];
+                    __m256 c = result[row][i + 2], d = result[row][i + 3];
+                    for (size_t key = start; key < stop; ++key) {
+                        size_t base = key * stride + channel;
+                        __m256 w = _mm256_set1_ps(tile->scores[row][key]);
+                        a = _mm256_fmadd_ps(w, load8(values, base), a);
+                        b = _mm256_fmadd_ps(w, load8(values, base + 8), b);
+                        c = _mm256_fmadd_ps(w, load8(values, base + 16), c);
+                        d = _mm256_fmadd_ps(w, load8(values, base + 24), d);
+                    }
+                    result[row][i] = a;
+                    result[row][i + 1] = b;
+                    result[row][i + 2] = c;
+                    result[row][i + 3] = d;
                 }
             }
         }
-        for (size_t row = 0; row < tile->rows; ++row) {
-            __m256 reciprocal = _mm256_set1_ps(inverse[row]);
-            store8(task->output, tile->output[row] + channel, p->output_dtype, _mm256_mul_ps(a[row], reciprocal));
-            store8(task->output, tile->output[row] + channel + 8, p->output_dtype, _mm256_mul_ps(b[row], reciprocal));
-        }
+    }
+    for (size_t row = 0; row < tile->rows; ++row) {
+        __m256 reciprocal = _mm256_set1_ps(inverse[row]);
+        for (size_t channel = first_channel; channel < last_channel; channel += 8)
+            store8(task->output, tile->output[row] + channel, p->output_dtype,
+                   _mm256_mul_ps(result[row][channel / 8], reciprocal));
     }
     return REDWOOD_OK;
 }
@@ -534,12 +529,46 @@ SIMD static RedwoodStatus decode_values(void *opaque, size_t index, size_t worke
     return apply_values(task, &tile, group / decode->tiles, decode->inverse[group], first, first + DECODE_CHANNEL_TILE);
 }
 
+// Reuse the idle task buffers on one worker to keep a strided head contiguous across query tiles.
+SIMD static RedwoodStatus attend_head(void *opaque, size_t head, size_t worker) {
+    (void)worker;
+    RedwoodAttentionTask task = *(const RedwoodAttentionTask *)opaque;
+    RedwoodAttentionParameters p = *task.parameters;
+    size_t tiles = query_tiles(&p);
+    uint16_t *keys = (uint16_t *)(task.scratch + QUERY_TILE * p.length);
+    uint16_t *values = keys + p.length * p.key_dim;
+    const uint16_t *src_k = (const uint16_t *)task.keys + head * p.k_strides[0];
+    const uint16_t *src_v = (const uint16_t *)task.values + head * p.v_strides[0];
+    for (size_t key = 0; key < p.length; ++key) {
+        if ((key & 31) == 0 && task.context->is_cancelled(task.context->cancellation_context))
+            return REDWOOD_CANCELLED;
+        memcpy(keys + key * 64, src_k + key * p.k_strides[1], 64 * sizeof(uint16_t));
+        memcpy(values + key * 64, src_v + key * p.v_strides[1], 64 * sizeof(uint16_t));
+    }
+    size_t strides[] = {0, 64, 1};
+    p.k_strides = p.v_strides = strides;
+    task.parameters = &p;
+    task.keys = keys;
+    task.values = values;
+    for (size_t tile = 0; tile < tiles; ++tile) {
+        if (task.context->is_cancelled(task.context->cancellation_context)) return REDWOOD_CANCELLED;
+        RedwoodStatus status = attend_tile(&task, head * tiles + tile, tiles, task.scratch);
+        if (status != REDWOOD_OK) return status;
+    }
+    return REDWOOD_OK;
+}
+
+static size_t task_count(size_t work, const RedwoodThreadPool *pool) {
+    if (pool->worker_count == 1) return 1;
+    return work < MAX_TASKS ? work : MAX_TASKS;
+}
+
 static RedwoodStatus attend(void *opaque, size_t index, size_t worker) {
     (void)worker;
     const RedwoodAttentionTask *task = opaque;
     const RedwoodAttentionParameters *p = task->parameters;
     size_t tiles = query_tiles(p), work = p->kv_heads * tiles;
-    size_t tasks = work < MAX_TASKS ? work : MAX_TASKS;
+    size_t tasks = task_count(work, task->context->thread_pool);
     float *scores = p->length ? task->scratch + index * QUERY_TILE * p->length : NULL;
     for (size_t tile = index; tile < work; tile += tasks) {
         if (task->context->is_cancelled(task->context->cancellation_context)) return REDWOOD_CANCELLED;
@@ -556,9 +585,13 @@ REDWOOD_KERNEL RedwoodStatus redwood_x86_attention_bf16_fma(void *const *outputs
     const RedwoodAttentionParameters *p = parameters;
     if (!p->heads || !p->queries) return REDWOOD_OK;
     size_t work = p->kv_heads * query_tiles(p);
-    size_t tasks = work < MAX_TASKS ? work : MAX_TASKS;
+    size_t tasks = task_count(work, context->thread_pool);
     RedwoodAttentionTask task = {outputs[0], inputs[0], inputs[1], inputs[2], scratch, p, context};
     const RedwoodThreadPool *pool = context->thread_pool;
+    // One score tile plus both BF16 matrices occupy 68 floats per key for dimension 64.
+    if (pool->worker_count == 1 && work >= 68 / QUERY_TILE && p->queries >= 64 && p->length &&
+        p->key_dim == 64 && !p->windowed && (p->k_strides[1] != 64 || p->v_strides[1] != 64))
+        return pool->run(pool->context, p->kv_heads, attend_head, &task);
     size_t visible = p->windowed && p->window < p->length ? p->window : p->length;
     if (p->queries == 1 && visible >= 2 * DECODE_KEY_TILE && work == tasks && work <= pool->worker_count / 2) {
         size_t parts = pool->worker_count / work;

@@ -52,7 +52,7 @@ static float weight_scale(const Task *task, size_t column, size_t block) {
     return redwood_bf16(bits);
 }
 
-static void store(const Task *task, size_t row, size_t column, float value) {
+SIMD static void store(const Task *task, size_t row, size_t column, float value) {
     RedwoodValue result = {.f = value / task->scales[row]};
     size_t index = row * task->p.outputs + column;
     if (task->p.output_dtype == REDWOOD_BF16) {

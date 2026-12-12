@@ -52,7 +52,7 @@ static float weight_scale(const Task *task, size_t column, size_t block) {
     return redwood_bf16(bits);
 }
 
-static void store(const Task *task, size_t row, size_t column, float value) {
+SIMD static void store(const Task *task, size_t row, size_t column, float value) {
     RedwoodValue result = {.f = value / task->scales[row]};
     size_t index = row * task->p.outputs + column;
     if (task->p.output_dtype == REDWOOD_BF16) {
@@ -123,114 +123,51 @@ SIMD static RedwoodStatus decode(void *opaque, size_t tile, size_t worker) {
     return REDWOOD_OK;
 }
 
-#define ACCUMULATE(row_index, acc0, acc1)                                                                              \
-    do {                                                                                                               \
-        __m256i x = _mm256_loadu_si256((const __m256i *)(task->input + (row + (row_index)) * p->width + k));           \
-        __m256i magnitude = _mm256_abs_epi8(x);                                                                        \
-        acc0 = _mm256_fmadd_ps(product(magnitude, x, w0), scale0, acc0);                                               \
-        acc1 = _mm256_fmadd_ps(product(magnitude, x, w1), scale1, acc1);                                               \
-    } while (0)
-
-SIMD static RedwoodStatus prefill4(void *opaque, size_t tile, size_t worker) {
+SIMD static RedwoodStatus prefill(void *opaque, size_t tile, size_t worker) {
     (void)worker;
     const Task local = *(const Task *)opaque;
     const Task *task = &local;
     const Parameters *p = &task->p;
-    size_t tiles = p->outputs / 64 + (p->outputs % 64 != 0);
-    size_t row = tile / tiles * 4, first = tile % tiles * 64;
-    size_t rows = p->tokens - row < 4 ? p->tokens - row : 4;
+    size_t row_tiles = p->tokens / 8 + (p->tokens % 8 != 0);
+    size_t row = tile % row_tiles * 8, first = tile / row_tiles * 64;
+    size_t rows = p->tokens - row < 8 ? p->tokens - row : 8;
     size_t end = p->outputs - first < 64 ? p->outputs : first + 64;
+    const int8_t *input[8];
+    for (size_t i = 0; i < 8; ++i)
+        input[i] = task->input + (row + (i < rows ? i : 0)) * p->width;
     for (size_t column = first; column < end; column += 2) {
         if (task->context->is_cancelled(task->context->cancellation_context)) return REDWOOD_CANCELLED;
-        size_t second = column + 1 < end ? column + 1 : column;
-        __m256 a0 = _mm256_setzero_ps(), a1 = a0, b0 = a0, b1 = a0, c0 = a0, c1 = a0, d0 = a0, d1 = a0;
-        for (size_t k = 0; k < p->width; k += 32) {
-            if (p->width > 32768 && (k & 1023) == 0 && task->context->is_cancelled(task->context->cancellation_context))
-                return REDWOOD_CANCELLED;
-            __m256i w0 = _mm256_loadu_si256((const __m256i *)(task->weight + column * p->width + k));
-            __m256i w1 = _mm256_loadu_si256((const __m256i *)(task->weight + second * p->width + k));
-            __m256 scale0 = _mm256_set1_ps(weight_scale(task, column, k / 32));
-            __m256 scale1 = _mm256_set1_ps(weight_scale(task, second, k / 32));
-            ACCUMULATE(0, a0, a1);
-            if (rows > 1) {
-                ACCUMULATE(1, b0, b1);
+        __m256 pair[2][8];
+        for (size_t j = 0; j < 2 && column + j < end; ++j) {
+            size_t c = column + j;
+            __m256 acc[8] = {0};
+            for (size_t k = 0; k < p->width; k += 32) {
+                if (p->width > 32768 && (k & 1023) == 0 && task->context->is_cancelled(task->context->cancellation_context))
+                    return REDWOOD_CANCELLED;
+                __m256i w = _mm256_loadu_si256((const __m256i *)(task->weight + c * p->width + k));
+                __m256 scale = _mm256_set1_ps(weight_scale(task, c, k / 32));
+                // Unsigned VNNI activations add 128 to each byte. Subtract that bias once for all eight rows.
+                __m256i shift = _mm256_set1_epi8(-128);
+                __m256i bias = _mm256_dpbusd_avx_epi32(_mm256_setzero_si256(), shift, w);
+                bias = _mm256_sub_epi32(_mm256_setzero_si256(), bias);
+                #pragma GCC unroll 8
+                for (size_t i = 0; i < 8; i++) {
+                    __m256i x = _mm256_loadu_si256((const __m256i *)(input[i] + k));
+                    __m256i sum = _mm256_dpbusd_avx_epi32(bias, _mm256_xor_si256(x, shift), w);
+                    acc[i] = _mm256_fmadd_ps(_mm256_cvtepi32_ps(sum), scale, acc[i]);
+                }
             }
-            if (rows > 2) {
-                ACCUMULATE(2, c0, c1);
-            }
-            if (rows > 3) {
-                ACCUMULATE(3, d0, d1);
-            }
+            memcpy(pair[j], acc, sizeof(acc));
         }
-        store(task, row, column, sum8(a0));
-        if (second != column) store(task, row, second, sum8(a1));
-        if (rows > 1) {
-            store(task, row + 1, column, sum8(b0));
-            if (second != column) store(task, row + 1, second, sum8(b1));
-        }
-        if (rows > 2) {
-            store(task, row + 2, column, sum8(c0));
-            if (second != column) store(task, row + 2, second, sum8(c1));
-        }
-        if (rows > 3) {
-            store(task, row + 3, column, sum8(d0));
-            if (second != column) store(task, row + 3, second, sum8(d1));
+        for (size_t i = 0; i < rows; ++i) {
+            if (column + 1 < end)
+                store_pair(task, row + i, column, pair[0][i], pair[1][i]);
+            else
+                store(task, row + i, column, sum8(pair[0][i]));
         }
     }
     return REDWOOD_OK;
 }
-SIMD static RedwoodStatus prefill(void *opaque, size_t tile, size_t worker) {
-    const Task local = *(const Task *)opaque;
-    const Task *task = &local;
-    const Parameters *p = &task->p;
-    size_t tiles = p->outputs / 64 + (p->outputs % 64 != 0);
-    size_t row = tile / tiles * 8, first = tile % tiles * 64;
-    size_t count = p->tokens - row;
-    size_t end = p->outputs - first < 64 ? p->outputs : first + 64;
-    if (count < 8 || (end - first) % 2) {
-        size_t base = tile / tiles * 2 * tiles + tile % tiles;
-        RedwoodStatus status = prefill4(opaque, base, worker);
-        if (status != REDWOOD_OK || count <= 4) return status;
-        return prefill4(opaque, base + tiles, worker);
-    }
-    for (size_t column = first; column < end; column += 2) {
-        if (task->context->is_cancelled(task->context->cancellation_context)) return REDWOOD_CANCELLED;
-        __m256 a0 = _mm256_setzero_ps(), b0 = a0;
-        __m256 a1 = _mm256_setzero_ps(), b1 = a1;
-        __m256 a2 = _mm256_setzero_ps(), b2 = a2;
-        __m256 a3 = _mm256_setzero_ps(), b3 = a3;
-        __m256 a4 = _mm256_setzero_ps(), b4 = a4;
-        __m256 a5 = _mm256_setzero_ps(), b5 = a5;
-        __m256 a6 = _mm256_setzero_ps(), b6 = a6;
-        __m256 a7 = _mm256_setzero_ps(), b7 = a7;
-        for (size_t k = 0; k < p->width; k += 32) {
-            if (p->width > 32768 && (k & 1023) == 0 && task->context->is_cancelled(task->context->cancellation_context))
-                return REDWOOD_CANCELLED;
-            __m256i w0 = _mm256_loadu_si256((const __m256i *)(task->weight + column * p->width + k));
-            __m256i w1 = _mm256_loadu_si256((const __m256i *)(task->weight + (column + 1) * p->width + k));
-            __m256 scale0 = _mm256_set1_ps(weight_scale(task, column, k / 32));
-            __m256 scale1 = _mm256_set1_ps(weight_scale(task, column + 1, k / 32));
-            ACCUMULATE(0, a0, b0);
-            ACCUMULATE(1, a1, b1);
-            ACCUMULATE(2, a2, b2);
-            ACCUMULATE(3, a3, b3);
-            ACCUMULATE(4, a4, b4);
-            ACCUMULATE(5, a5, b5);
-            ACCUMULATE(6, a6, b6);
-            ACCUMULATE(7, a7, b7);
-        }
-        store_pair(task, row + 0, column, a0, b0);
-        store_pair(task, row + 1, column, a1, b1);
-        store_pair(task, row + 2, column, a2, b2);
-        store_pair(task, row + 3, column, a3, b3);
-        store_pair(task, row + 4, column, a4, b4);
-        store_pair(task, row + 5, column, a5, b5);
-        store_pair(task, row + 6, column, a6, b6);
-        store_pair(task, row + 7, column, a7, b7);
-    }
-    return REDWOOD_OK;
-}
-#undef ACCUMULATE
 
 REDWOOD_KERNEL RedwoodStatus redwood_x86_group_int8_vnni(void *const *outputs, const void *const *inputs, void *scratch,
                                                          const void *parameters, const RedwoodKernelContext *context) {

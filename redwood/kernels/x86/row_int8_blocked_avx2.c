@@ -54,6 +54,7 @@ SIMD static RedwoodStatus project(void *opaque, size_t task_index, size_t worker
             __m256i x = _mm256_loadu_si256((const __m256i *)(input + k));
             __m256i magnitude = _mm256_abs_epi8(x);
             const int8_t *block = weight + k * 32;
+            #pragma GCC unroll 32
             for (size_t i = 0; i < 32; ++i) {
                 __m256i w = _mm256_loadu_si256((const __m256i *)(block + i * 32));
                 __m256i signed_weight = _mm256_sign_epi8(w, x);
@@ -94,7 +95,7 @@ REDWOOD_KERNEL RedwoodStatus redwood_x86_row_int8_blocked_avx2(
     if (!workers) return REDWOOD_ERROR;
     size_t tiles = p->outputs / 32;
     size_t per_worker = tiles / workers + (tiles % workers != 0);
-    size_t per_task = per_worker / 4 + (per_worker % 4 != 0);
+    size_t per_task = per_worker / 32 + (per_worker % 32 != 0);
     Task task = {outputs[0], inputs[0], inputs[1], inputs[2], p, per_task, context};
     size_t chunks = tiles / per_task + (tiles % per_task != 0);
     return context->thread_pool->run(context->thread_pool->context, p->tokens * chunks, project, &task);

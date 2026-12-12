@@ -76,6 +76,41 @@ WIDE static inline __m256 load_bf16(const uint16_t *data) {
     return _mm256_castsi256_ps(_mm256_slli_epi32(_mm256_cvtepu16_epi32(bits), 16));
 }
 
+WIDE static RedwoodStatus decode_fp32_bf16(void *opaque, size_t tile, size_t worker) {
+    (void)worker;
+    const Task *task = opaque;
+    const RedwoodMatmulParameters *p = task->p;
+    size_t first = tile * 64;
+    size_t end = p->n - first < 64 ? p->n : first + 64;
+    const float *x = task->input;
+    const uint16_t *weights = task->weight;
+    const size_t width = p->k;
+    for (size_t col = first; col < end; col += 8) {
+        if (task->context->is_cancelled(task->context->cancellation_context)) return REDWOOD_CANCELLED;
+        __m256 sums[8] = {0};
+        const uint16_t *w = weights + col * width;
+        for (size_t k = 0; k < width; k += 32) {
+            // Stream the next eight columns into cache while consuming this group.
+            if (p->n - col >= 16) {
+                const uint16_t *ahead = w + 8 * width;
+                for (size_t i = 0; i < 8; ++i) {
+                    _mm_prefetch((const char *)(ahead + i * width + k), _MM_HINT_T2);
+                }
+            }
+            for (size_t j = 0; j < 32; j += 8) {
+                __m256 a = _mm256_loadu_ps(x + k + j);
+                for (size_t i = 0; i < 8; ++i) {
+                    sums[i] = _mm256_fmadd_ps(a, load_bf16(w + i * width + k + j), sums[i]);
+                }
+            }
+        }
+        for (size_t i = 0; i < 8; ++i) {
+            redwood_store(task->output, col + i, REDWOOD_FP32, (RedwoodValue){.f = sum8(sums[i])});
+        }
+    }
+    return REDWOOD_OK;
+}
+
 WIDE static RedwoodStatus decode_bf16(void *opaque, size_t tile, size_t worker) {
     (void)worker;
     const Task *task = opaque;
@@ -165,6 +200,53 @@ FAST static inline __attribute__((always_inline)) RedwoodStatus project_rows(
     return REDWOOD_OK;
 }
 
+enum { PREFILL_COLUMNS = 48 };
+
+FAST static RedwoodStatus prefill(void *opaque, size_t tile, size_t worker) {
+    (void)worker;
+    const Task *t = opaque;
+    const RedwoodMatmulParameters *p = t->p;
+    size_t blocks = p->m / 4 + (p->m % 4 != 0);
+    size_t row = tile % blocks * 4;
+    size_t first = tile / blocks * PREFILL_COLUMNS;
+    size_t end = p->n - first < PREFILL_COLUMNS ? p->n : first + PREFILL_COLUMNS;
+    if (p->m - row < 4) {
+        return project_rows(t, row, p->m - row, first, end, REDWOOD_FP32, REDWOOD_BF16);
+    }
+
+    const float *x = (const float *)t->input + row * p->a_row_stride;
+    const uint16_t *weights = t->weight;
+    size_t column = first;
+    for (; end - column >= 3; column += 3) {
+        const uint16_t *w = weights + column * p->b_col_stride;
+        // Twelve accumulators, three weight vectors and one activation fill the AVX2 registers.
+        __m256 sums[4][3] = {0};
+        size_t k = 0;
+        while (k < p->k) {
+            if (t->context->is_cancelled(t->context->cancellation_context)) return REDWOOD_CANCELLED;
+            size_t stop = p->k - k < 1024 ? p->k : k + 1024;
+            for (; k < stop; k += 8) {
+                __m256 w0 = load_bf16(w + k);
+                __m256 w1 = load_bf16(w + p->b_col_stride + k);
+                __m256 w2 = load_bf16(w + 2 * p->b_col_stride + k);
+                for (size_t i = 0; i < 4; ++i) {
+                    __m256 a = _mm256_loadu_ps(x + i * p->a_row_stride + k);
+                    sums[i][0] = _mm256_fmadd_ps(a, w0, sums[i][0]);
+                    sums[i][1] = _mm256_fmadd_ps(a, w1, sums[i][1]);
+                    sums[i][2] = _mm256_fmadd_ps(a, w2, sums[i][2]);
+                }
+            }
+        }
+        for (size_t i = 0; i < 4; ++i) {
+            for (size_t j = 0; j < 3; ++j) {
+                size_t index = (row + i) * p->n + column + j;
+                redwood_store(t->output, index, REDWOOD_FP32, (RedwoodValue){.f = sum8(sums[i][j])});
+            }
+        }
+    }
+    return project_rows(t, row, 4, column, end, REDWOOD_FP32, REDWOOD_BF16);
+}
+
 FAST static RedwoodStatus project(void *opaque, size_t tile, size_t worker) {
     (void)worker;
     const Task *t = opaque;
@@ -219,10 +301,18 @@ REDWOOD_KERNEL RedwoodStatus redwood_x86_dense_avx2(void *const *outputs, const 
         (p->a_dtype == REDWOOD_BF16 || (p->a_dtype == REDWOOD_FP32 && p->out_dtype == REDWOOD_FP32));
     if (features && p->m == 1 && p->n >= 8 && p->k >= 64 && bf16_weight_vector) {
         size_t tiles = p->n / 64 + (p->n % 64 != 0);
+        if (p->a_dtype == REDWOOD_FP32 && p->k <= 4096 && p->k % 32 == 0 && p->n % 8 == 0) {
+            return context->thread_pool->run(context->thread_pool->context, tiles, decode_fp32_bf16, &task);
+        }
         return context->thread_pool->run(context->thread_pool->context, tiles, decode_bf16, &task);
     }
     if (features && (ecx & (1u << 29))) {
         size_t rows = p->m / 4 + (p->m % 4 != 0), tiles = p->n / 64 + (p->n % 64 != 0);
+        if (p->m > 1 && p->n >= 3 && p->k >= 8 && p->k % 8 == 0 &&
+            p->a_dtype == REDWOOD_FP32 && p->b_dtype == REDWOOD_BF16 && p->out_dtype == REDWOOD_FP32) {
+            tiles = p->n / PREFILL_COLUMNS + (p->n % PREFILL_COLUMNS != 0);
+            return context->thread_pool->run(context->thread_pool->context, rows * tiles, prefill, &task);
+        }
         return context->thread_pool->run(context->thread_pool->context, rows * tiles, project, &task);
     }
     size_t tiles = p->n / 16 + (p->n % 16 != 0);
