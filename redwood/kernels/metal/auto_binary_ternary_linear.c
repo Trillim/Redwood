@@ -51,20 +51,28 @@ static float4 binary(uint bits) {
     return float4((uint4(bits) >> uint4(7, 6, 5, 4)) & 1) * 2.0f - 1.0f;
 }
 
-// A lane consumes 16 activations. Folding the inverse bit positions
-// into each dot product lets us mask the packed codes without shifting.
+static float4 signed_values(uchar4 bits, uint shift) {
+    uchar4 symbols = bits >> shift;
+    float4 signs = select(float4(-1), float4(1), (symbols & 2) != 0);
+    return select(signs, float4(0), (symbols & 1) != 0);
+}
+
+// Each byte contains four ternary symbols spaced 32 positions apart.
 template <uint Type, bool Binary, bool Matrix>
-static float project_grouped(
+static float2 project_grouped(
     device const uchar *input, device const uchar *weight,
     constant Projection &p, uint n, uint row, uint lane
 ) {
+    constexpr bool paired = !Binary && !Matrix;
     constexpr uint bytes = Binary ? 16 : 32;
+    constexpr uint width = paired ? 64 : 32;
     auto scales = reinterpret_cast<device const ushort *>(weight + size_t(p.outputs) * p.groups * bytes);
     float gamma = Matrix ? *reinterpret_cast<device const float *>(scales) : 1.0f;
     if (!Matrix) scales += size_t(n) * p.groups;
     weight += size_t(n) * p.groups * bytes;
-    float result = 0;
-    for (uint part = lane; part < p.width / 16; part += 32) {
+    uint2 invalid(0);
+    float2 result(0);
+    for (uint part = lane; part < p.width / 16; part += width) {
         size_t src = size_t(row) * (p.width / 4)
                    + (Binary ? part * 4 : (part / 8) * 32 + part % 8);
         constexpr uint stride = Binary ? 1 : 8;
@@ -72,9 +80,9 @@ static float project_grouped(
         float4 b = load4(input, src + stride, Type);
         float4 c = load4(input, src + 2 * stride, Type);
         float4 d = load4(input, src + 3 * stride, Type);
-        float total = dot(a + b + c + d, float4(1));
-        float factor = Matrix ? gamma : as_type<float>(uint(scales[part / 8]) << 16);
         if (Binary) {
+            float total = dot(a + b + c + d, float4(1));
+            float factor = as_type<float>(uint(scales[part / 8]) << 16);
             constexpr float4 high(1.0f / 64, 1.0f / 32, 1.0f / 16, 1.0f / 8);
             constexpr float4 low(1.0f / 4, 1.0f / 2, 1.0f, 2.0f);
             const uint4 upper(128, 64, 32, 16), lower(8, 4, 2, 1);
@@ -83,22 +91,29 @@ static float project_grouped(
                       + dot(b * low, float4(uint4(bits) & lower))
                       + dot(c * high, float4(uint4(bits >> 8) & upper))
                       + dot(d * low, float4(uint4(bits >> 8) & lower));
-            result += (sum - total) * factor;
+            result.x += (sum - total) * factor;
         } else {
-            uchar4 bits = reinterpret_cast<device const uchar4 *>(weight)[part];
-            uint word = as_type<uint>(bits);
-            uint invalid = (word & (word >> 1)) & 0x55555555;
-            float sum = dot(a * (1.0f / 64), float4(bits & 192))
-                      + dot(b * (1.0f / 16), float4(bits & 48))
-                      + dot(c * (1.0f / 4), float4(bits & 12)) + dot(d, float4(bits & 3));
-            result += invalid ? NAN : (sum - total) * factor;
+            #pragma clang loop unroll(full)
+            for (uint j = 0; j < (paired ? 2 : 1); ++j) {
+                // For an odd output count the last pair reads its only row twice.
+                uint delta = min(j, p.outputs - n - 1) * p.groups;
+                auto packed = reinterpret_cast<device const uchar4 *>(weight);
+                uchar4 bits = packed[delta * 8 + part];
+                uint word = as_type<uint>(bits);
+                invalid[j] |= word & (word >> 1);
+                float factor = Matrix ? gamma : as_type<float>(uint(scales[delta + part / 8]) << 16);
+                float sum = dot(a, signed_values(bits, 6)) + dot(b, signed_values(bits, 4))
+                          + dot(c, signed_values(bits, 2)) + dot(d, signed_values(bits, 0));
+                result[j] += sum * factor;
+            }
         }
     }
-    return result;
+    // A packed 11 symbol is reserved. Check all codes once per dot product.
+    return select(result, float2(NAN), (invalid & 0x55555555) != 0);
 }
 
 template <uint Type>
-static float project_row(
+static float2 project_row(
     device const uchar *input, device const uchar *weight,
     constant Projection &p, uint n, uint row, uint lane
 ) {
@@ -116,11 +131,31 @@ kernel void project_vector(
     uint lane [[thread_index_in_simdgroup]]
 ) {
     uint n = tid.x / 32;
+    threadgroup float2 lower;
     float result = 0;
     if (!(p.width & 127)) {
-        if (p.input_type == 0) result = project_row<0>(input, weight, p, n, tid.y, lane);
-        else if (p.input_type == 1) result = project_row<1>(input, weight, p, n, tid.y, lane);
-        else result = project_row<2>(input, weight, p, n, tid.y, lane);
+        // Two SIMD groups split the dot products for two weight rows.
+        // Each lane loads its activation fragment once for both projections.
+        bool paired = !p.binary && !p.matrix_scale;
+        uint first = paired ? (n & ~1u) : n;
+        uint part = paired ? tid.x % 64 : lane;
+        float2 pair;
+        if (p.input_type == 0) pair = project_row<0>(input, weight, p, first, tid.y, part);
+        else if (p.input_type == 1) pair = project_row<1>(input, weight, p, first, tid.y, part);
+        else pair = project_row<2>(input, weight, p, first, tid.y, part);
+        if (paired) {
+            float2 reduced = simd_sum(pair);
+            if (tid.x % 64 == 0) lower = reduced;
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (tid.x % 64 == 32) {
+                reduced += lower;
+                size_t index = size_t(tid.y) * p.outputs + first;
+                store(out, index, p.output_type, reduced.x);
+                if (first + 1 < p.outputs) store(out, index + 1, p.output_type, reduced.y);
+            }
+            return;
+        }
+        result = pair.x;
     } else {
         size_t base = size_t(tid.y) * p.width;
         auto scales = reinterpret_cast<device const ushort *>(
@@ -272,7 +307,7 @@ static RedwoodStatus requirements(
          p->weight_dtype != REDWOOD_MAT_TERNARY) ||
         !redwood_float(p->input_dtype) || !redwood_float(p->output_dtype) ||
         !p->width || p->width > UINT32_MAX - 127 || p->tokens > UINT32_MAX - 63 ||
-        p->outputs > UINT32_MAX / 32 ||
+        p->outputs > UINT32_MAX / 32 - 1 ||
         p->tokens > SIZE_MAX / p->width / redwood_itemsize(p->input_dtype) ||
         !redwood_packed_payload_size(p->outputs, p->width, p->weight_dtype, &inputs[1])) {
         return REDWOOD_ERROR;
@@ -299,7 +334,9 @@ REDWOOD_KERNEL RedwoodStatus redwood_metal_auto_binary_ternary_linear(
         {inputs[0], 0}, {inputs[1], 0}, {outputs[0], 0}, {&layout, sizeof(layout)}
     };
     if (p->tokens < 8) {
-        const RedwoodMetalGrid grid = {{p->outputs * 32, p->tokens, 1}, {64, 1, 1}};
+        size_t columns = p->outputs;
+        if (!layout.binary && !layout.matrix_scale && !(p->width & 127)) columns += columns % 2;
+        const RedwoodMetalGrid grid = {{columns * 32, p->tokens, 1}, {64, 1, 1}};
         return REDWOOD_METAL_DISPATCH(
             context, redwood_metal_auto_binary_ternary_linear, "project_vector", bindings, grid
         );
