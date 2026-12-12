@@ -606,6 +606,53 @@ static inline RedwoodStatus project_dotprod_dtype(const Task *task, size_t row, 
 enum { MAX_SUM_GROUPS = 256 };
 
 DOTPROD
+static RedwoodStatus decode_int4(const Task *task, size_t row, size_t first, size_t end, const int16_t *bias) {
+    const size_t groups = task->groups;
+    const int8_t *input = task->input + row * task->p->width;
+    const uint8x16_t mask = vdupq_n_u8(15);
+    for (size_t column = first; column < end; column += 4) {
+        if (task->context->is_cancelled(task->context->cancellation_context)) {
+            return REDWOOD_CANCELLED;
+        }
+        float32x4_t total = vdupq_n_f32(0);
+        for (size_t g = 0; g < groups; g += 4) {
+            // Load four adjacent BF16 scales per column and transpose to preserve group order.
+            uint16x4_t bits[4];
+            for (size_t c = 0; c < 4; ++c) {
+                memcpy(&bits[c], task->scales + ((column + c) * groups + g) * 2, sizeof(bits[c]));
+            }
+            uint16x4x2_t even = vzip_u16(bits[0], bits[2]);
+            uint16x4x2_t odd = vzip_u16(bits[1], bits[3]);
+            uint16x4x2_t lo = vzip_u16(even.val[0], odd.val[0]);
+            uint16x4x2_t hi = vzip_u16(even.val[1], odd.val[1]);
+            uint16x4_t scales[4] = {lo.val[0], lo.val[1], hi.val[0], hi.val[1]};
+#if defined(__clang__)
+#pragma clang loop unroll(full)
+#elif defined(__GNUC__)
+#pragma GCC unroll 4
+#endif
+            for (size_t j = 0; j < 4; ++j) {
+                const int8_t *x = input + (g + j) * GROUP32_WIDTH;
+                int8x16_t x0 = vld1q_s8(x), x1 = vld1q_s8(x + 16);
+                int32x4_t dots[4];
+                for (size_t c = 0; c < 4; ++c) {
+                    size_t block = (column + c) * groups + g + j;
+                    uint8x16_t values = vld1q_u8(task->values + block * 16);
+                    int32x4_t dot = dot_product(vdupq_n_s32(0), x0, vreinterpretq_s8_u8(vandq_u8(values, mask)));
+                    dots[c] = dot_product(dot, x1, vreinterpretq_s8_u8(vshrq_n_u8(values, 4)));
+                }
+                int32x4_t sums = vpaddq_s32(vpaddq_s32(dots[0], dots[1]), vpaddq_s32(dots[2], dots[3]));
+                sums = vsubq_s32(sums, vdupq_n_s32(bias[g + j]));
+                float32x4_t scale = vreinterpretq_f32_u32(vshll_n_u16(scales[j], 16));
+                total = vfmaq_f32(total, vcvtq_f32_s32(sums), scale);
+            }
+        }
+        store_tile(task, row, column, total);
+    }
+    return REDWOOD_OK;
+}
+
+DOTPROD
 static RedwoodStatus project_lowbit_decode(const Task *task, size_t row, size_t first, size_t end) {
     int16_t sums[MAX_SUM_GROUPS];
     const int8_t *input = task->input + row * task->p->width;
@@ -624,6 +671,9 @@ static RedwoodStatus project_lowbit_decode(const Task *task, size_t row, size_t 
         sums[g] = vaddvq_s16(sum) * (int4 ? 8 : 1);
     }
     if (int4) {
+        if (groups % 4 == 0 && (end - first) % 4 == 0) {
+            return decode_int4(task, row, first, end, sums);
+        }
         return project_dotprod_columns(task, row, 1, first, end, REDWOOD_GRP_INT4, sums);
     }
     if (task->p->weight_dtype == REDWOOD_GRP_BINARY) {
