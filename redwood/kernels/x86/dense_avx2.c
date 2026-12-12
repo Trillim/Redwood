@@ -661,9 +661,12 @@ REDWOOD_KERNEL RedwoodStatus redwood_x86_dense_avx2(void *const *outputs, const 
     bool bf16_weight_vector = p->b_dtype == REDWOOD_BF16 && p->b_col_stride == p->k &&
         (p->a_dtype == REDWOOD_BF16 || (p->a_dtype == REDWOOD_FP32 && p->out_dtype == REDWOOD_FP32));
     if (features && p->m == 1 && p->n >= 8 && p->k >= 64 && bf16_weight_vector) {
-        // Keep at least 8 tiles per worker when using longer streams on AMD.
+        // Short tiles balance mixed projections. Use longer streams with at least eight tiles per worker.
         size_t workers = context->thread_pool->worker_count;
-        if (workers > 1 && p->n / 4096 >= workers && __builtin_cpu_is("amd")) task.tile_width = 512;
+        if (workers > 1 && __builtin_cpu_is("amd")) {
+            if (p->n / 4096 >= workers) task.tile_width = 512;
+            else if (p->a_dtype == REDWOOD_FP32) task.tile_width = 32;
+        }
         size_t tiles = p->n / task.tile_width + (p->n % task.tile_width != 0);
         return context->thread_pool->run(context->thread_pool->context, tiles, decode_bf16, &task);
     }
