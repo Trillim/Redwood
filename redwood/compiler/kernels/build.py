@@ -376,17 +376,38 @@ def _build_backend(
     return destination
 
 
+def _backend_sources(backend: str, *, harness: bool = False) -> list[str]:
+    root = _KERNEL_ROOT.parent / "backends"
+    common = root / "common"
+    sources = [common / "execution.cpp"] if harness else sorted(common.glob("*.cpp"))
+    sources.extend(sorted((root / backend).glob("*.cpp")))
+    arguments = [str(source) for source in sources]
+    if backend == "metal":
+        arguments.extend(
+            [
+                "-isystem",
+                str(root / "metal/vendor"),
+                "-fblocks",
+                "-framework",
+                "Foundation",
+                "-framework",
+                "Metal",
+            ]
+        )
+    return arguments
+
+
 @contextmanager
-def _build_cpu() -> Generator[Path]:
-    installed = _VERSION_ROOT / "bench/native.so"
+def _build_harness(backend: str) -> Generator[Path]:
+    installed = _VERSION_ROOT / "bench" / f"{backend}.so"
     if installed.is_file():
         yield installed
         return
-    source = Path(__file__).resolve().parents[2] / "backends/cpu/native.cpp"
+    source = _KERNEL_ROOT.parent / "backends" / backend / "native.cpp"
     if not source.is_file():
         raise FileNotFoundError(
-            f"CPU benchmark library not found: {installed}. "
-            "Run 'redwood version' to initialize the installed wheel or"
+            f"{backend} benchmark library not found: {installed}. "
+            "Run 'redwood version' to initialize the installed wheel or "
             "force reinstall the package if the executables are deleted."
         )
     flags = (
@@ -399,7 +420,7 @@ def _build_cpu() -> Generator[Path]:
     with tempfile.TemporaryDirectory(prefix="redwood-benchmark-") as name:
         directory = Path(name)
         output = directory / "native.so"
-        for compiler in _compilers(cxx=True):
+        for compiler in (("clang++",),) if backend == "metal" else _compilers(cxx=True):
             try:
                 _run(
                     [
@@ -407,7 +428,7 @@ def _build_cpu() -> Generator[Path]:
                         *flags,
                         "-I",
                         str(_HEADER_ROOT),
-                        str(source),
+                        *_backend_sources(backend, harness=True),
                         "-o",
                         str(output),
                     ],
@@ -419,5 +440,6 @@ def _build_cpu() -> Generator[Path]:
             yield output
             return
     raise RuntimeError(
-        "all C++ compilers failed for CPU benchmark helper:\n" + "\n".join(failures)
+        f"all C++ compilers failed for {backend} benchmark helper:\n"
+        + "\n".join(failures)
     )

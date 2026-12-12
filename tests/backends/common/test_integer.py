@@ -8,11 +8,11 @@ from hypothesis import example, given, settings
 from hypothesis import strategies as st
 from pydantic import JsonValue
 
-from tests.backends.cpu.harness import NativeCPU, result
-from tests.backends.cpu.strategies import INTEGERS, assert_json_equal
+from tests.backends.common.harness import ParserDriver, result
+from tests.backends.common.strategies import INTEGERS, assert_json_equal
 
 
-def check_case(native: NativeCPU, left: int, right: int, bits: int) -> None:
+def check_case(native: ParserDriver, left: int, right: int, bits: int) -> None:
     actual = result(
         native.call(b"i", {"left": str(left), "right": str(right), "float_bits": bits})
     )
@@ -52,9 +52,9 @@ def check_case(native: NativeCPU, left: int, right: int, bits: int) -> None:
 @example(left=0, right=0, bits=0x8000_0000)
 @given(left=INTEGERS, right=INTEGERS, bits=st.integers(0, 2**32 - 1))
 def test_arithmetic_and_conversions_match_python(
-    native_cpu: NativeCPU, left: int, right: int, bits: int
+    parser_driver: ParserDriver, left: int, right: int, bits: int
 ) -> None:
-    check_case(native_cpu, left, right, bits)
+    check_case(parser_driver, left, right, bits)
 
 
 @settings(max_examples=300, deadline=None)
@@ -65,10 +65,10 @@ def test_arithmetic_and_conversions_match_python(
     sign=st.sampled_from((-1, 1)),
 )
 def test_big_integer_to_double_rounds_ties_to_even(
-    native_cpu: NativeCPU, mantissa: int, shift: int, offset: int, sign: int
+    parser_driver: ParserDriver, mantissa: int, shift: int, offset: int, sign: int
 ) -> None:
     value = sign * ((mantissa << shift) + (1 << (shift - 1)) + offset)
-    check_case(native_cpu, value, 1, 0)
+    check_case(parser_driver, value, 1, 0)
 
 
 @settings(max_examples=300, deadline=None)
@@ -89,7 +89,7 @@ def test_big_integer_to_double_rounds_ties_to_even(
     ),
 )
 def test_operation_sequences_cross_small_and_large_representations(
-    native_cpu: NativeCPU, initial: int, operations: list[tuple[str, int]]
+    parser_driver: ParserDriver, initial: int, operations: list[tuple[str, int]]
 ) -> None:
     value = initial
     steps: list[JsonValue] = []
@@ -114,17 +114,19 @@ def test_operation_sequences_cross_small_and_large_representations(
             case _:
                 raise AssertionError(name)
         history.append(str(value))
-    actual = result(native_cpu.call(b"i", {"left": str(initial), "operations": steps}))
+    actual = result(
+        parser_driver.call(b"i", {"left": str(initial), "operations": steps})
+    )
     assert_json_equal(history, actual)
 
 
 @settings(max_examples=300, deadline=None)
 @given(value=INTEGERS, zeros=st.integers(0, 60))
 def test_decimal_parsing_normalizes_sign_and_leading_zeros(
-    native_cpu: NativeCPU, value: int, zeros: int
+    parser_driver: ParserDriver, value: int, zeros: int
 ) -> None:
     text = ("-" if value < 0 else "") + "0" * zeros + str(abs(value))
-    assert result(native_cpu.request(b"p", text.encode())) == str(value)
+    assert result(parser_driver.request(b"p", text.encode())) == str(value)
 
 
 @settings(max_examples=150, deadline=None)
@@ -132,17 +134,17 @@ def test_decimal_parsing_normalizes_sign_and_leading_zeros(
     value=INTEGERS, bad=st.sampled_from(("+", "_", "x", "\0", ".", "e", " ", "é", "١"))
 )
 def test_non_decimal_integer_literals_are_rejected(
-    native_cpu: NativeCPU, value: int, bad: str
+    parser_driver: ParserDriver, value: int, bad: str
 ) -> None:
-    response = native_cpu.request(b"p", (str(value) + bad).encode())
+    response = parser_driver.request(b"p", (str(value) + bad).encode())
     assert not response.ok and response.kind == "invalid"
 
 
 @pytest.mark.parametrize(
     "text", ("", "-", "+1", "--1", "1-2", "1.0", "1e2", " 1", "1 ", "-0x1")
 )
-def test_malformed_integer_literals(native_cpu: NativeCPU, text: str) -> None:
-    response = native_cpu.request(b"p", text.encode())
+def test_malformed_integer_literals(parser_driver: ParserDriver, text: str) -> None:
+    response = parser_driver.request(b"p", text.encode())
     assert not response.ok and response.kind == "invalid"
 
 
@@ -150,9 +152,9 @@ def test_malformed_integer_literals(native_cpu: NativeCPU, text: str) -> None:
 @settings(max_examples=100, deadline=None)
 @given(value=INTEGERS)
 def test_division_by_zero_is_rejected(
-    native_cpu: NativeCPU, mode: str, value: int
+    parser_driver: ParserDriver, mode: str, value: int
 ) -> None:
-    response = native_cpu.call(b"i", {"op": mode, "left": str(value), "right": "0"})
+    response = parser_driver.call(b"i", {"op": mode, "left": str(value), "right": "0"})
     assert not response.ok and response.kind == "invalid"
     assert "division by zero" in response.error
 
@@ -160,8 +162,8 @@ def test_division_by_zero_is_rejected(
 @settings(max_examples=300, deadline=None)
 @given(value=st.one_of(INTEGERS, st.booleans()))
 def test_manifest_integer_conversion_is_exact(
-    native_cpu: NativeCPU, value: int | bool
+    parser_driver: ParserDriver, value: int | bool
 ) -> None:
     assert result(
-        native_cpu.call(b"o", {"op": "exact_integer", "value": value})
+        parser_driver.call(b"o", {"op": "exact_integer", "value": value})
     ) == str(int(value))

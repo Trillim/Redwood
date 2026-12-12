@@ -8,7 +8,7 @@
 #include <limits>
 #include <stdexcept>
 
-namespace redwood::cpu {
+namespace redwood {
 namespace {
 using Wide = __int128_t;
 using Unsigned = __uint128_t;

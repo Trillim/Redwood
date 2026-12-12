@@ -6,7 +6,7 @@
 #include <cstring>
 #include <numeric>
 
-namespace redwood::cpu {
+namespace redwood {
 namespace {
 
 constexpr size_t cancellation_interval = 4096;
@@ -409,4 +409,4 @@ Allocation decode_packed(const uint8_t *payload, uint32_t dtype, size_t rows, si
     return output;
 }
 
-} // namespace redwood::cpu
+} // namespace redwood

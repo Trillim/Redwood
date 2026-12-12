@@ -11,13 +11,13 @@ from pathlib import Path
 
 import pytest
 
-from tests.backends.cpu.harness import NativeCPU
+from tests.backends.common.harness import ParserDriver
 
 
 @pytest.fixture(scope="session")
-def native_cpu(tmp_path_factory: pytest.TempPathFactory) -> Iterator[NativeCPU]:
-    directory = tmp_path_factory.mktemp("cpu-parsers")
-    sources = Path(__file__).resolve().parents[3] / "redwood/backends/cpu"
+def parser_driver(tmp_path_factory: pytest.TempPathFactory) -> Iterator[ParserDriver]:
+    directory = tmp_path_factory.mktemp("common-parsers")
+    sources = Path(__file__).resolve().parents[3] / "redwood/backends/common"
     compiler = shlex.split(os.environ.get("CXX", "c++"), posix=sys.platform != "win32")
     if sys.platform == "win32":
         compiler = [
@@ -51,7 +51,7 @@ def native_cpu(tmp_path_factory: pytest.TempPathFactory) -> Iterator[NativeCPU]:
     environment.setdefault("UBSAN_OPTIONS", "halt_on_error=1:print_stacktrace=1")
     if sys.platform == "darwin":
         environment.setdefault("ASAN_OPTIONS", "detect_leaks=0")
-    driver = NativeCPU(executable, directory / "stderr.log", environment)
+    driver = ParserDriver(executable, directory / "stderr.log", environment)
     try:
         yield driver
     finally:

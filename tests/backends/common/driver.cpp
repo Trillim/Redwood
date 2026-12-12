@@ -6,7 +6,7 @@
 #include <stdexcept>
 #include <string>
 
-using namespace redwood::cpu;
+using namespace redwood;
 
 namespace {
 Integer operation(const Integer &left, const Integer &right, const std::string &name) {

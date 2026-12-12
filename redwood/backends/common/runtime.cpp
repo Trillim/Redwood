@@ -24,7 +24,7 @@
 #include <unistd.h>
 #endif
 
-namespace redwood::cpu {
+namespace redwood {
 namespace {
 
 size_t add(size_t left, size_t right) {
@@ -160,10 +160,10 @@ void close_library(void *library) noexcept {
 #endif
 }
 
-void close_native(RedwoodCpuContext *pool, const std::vector<void *> &libraries) noexcept {
-    if (pool) {
-        redwood_cpu_cancel(pool);
-        redwood_cpu_destroy(pool);
+void close_native(RedwoodBackend *backend, const std::vector<void *> &libraries) noexcept {
+    if (backend) {
+        redwood_cancel(backend);
+        redwood_destroy(backend);
     }
     for (auto library = libraries.rbegin(); library != libraries.rend(); ++library) {
         close_library(*library);
@@ -492,13 +492,13 @@ void prepare(
 }
 
 void invoke_bound(Runtime &runtime, const PreparedCall &call, const std::string &name) {
-    auto *pool = runtime.pool;
     const uint64_t started = runtime.profile ? now_ns() : 0;
-    const auto status = redwood_cpu_invoke(
-        pool, call.kernel->function, call.outputs.data(),
+    const auto status = redwood_invoke(
+        runtime.backend, call.kernel->function, call.outputs.data(),
         call.inputs.data(), call.scratch, call.packed.data
     );
-    if (runtime.profile) {
+    if (runtime.profile && status == REDWOOD_OK) {
+        runtime.synchronize();
         const uint64_t elapsed = now_ns() - started;
         runtime.native_ns += elapsed;
         ++runtime.native_calls;
@@ -528,7 +528,7 @@ Allocation::Allocation(size_t bytes, size_t alignment) : size(bytes) {
         throw std::invalid_argument("allocation alignment must be a power of two");
     }
     alignment = std::max(alignment, alignof(void *));
-    const auto capacity = std::max<size_t>(1, size);
+    const auto capacity = add(std::max<size_t>(1, size), alignment - 1) & ~(alignment - 1);
 #if defined(_WIN32)
     void *owner = _aligned_malloc(capacity, alignment);
     if (!owner) {
@@ -561,7 +561,7 @@ Allocation &Allocation::operator=(Allocation &&other) noexcept {
     return *this;
 }
 
-Mapping::Mapping(const std::filesystem::path &path) {
+Mapping::Mapping(const std::filesystem::path &path, [[maybe_unused]] bool writable) {
 #if defined(_WIN32)
     const auto file = CreateFileW(
         path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
@@ -617,7 +617,7 @@ Mapping::Mapping(const std::filesystem::path &path) {
         close(descriptor);
         return;
     }
-    void *address = mmap(nullptr, size, PROT_READ, MAP_PRIVATE, descriptor, 0);
+    void *address = mmap(nullptr, size, writable ? PROT_READ | PROT_WRITE : PROT_READ, MAP_PRIVATE, descriptor, 0);
     const int error = errno;
     close(descriptor);
     if (address == MAP_FAILED) {
@@ -702,6 +702,7 @@ uint64_t now_ns() {
 }
 
 void Runtime::note_sample() {
+    synchronize();
     sample_times.push_back(now_ns() - request_start);
 }
 
@@ -729,12 +730,30 @@ Runtime::Runtime(
             throw std::invalid_argument("threads must be between 1 and 65536");
         }
 
-        arena = Allocation(integer<size_t>(base.at("arena_size")));
-        cache = Allocation(integer<size_t>(base.at("cache_size")));
+        backend = redwood_create(threads);
+        if (!backend) {
+            throw std::runtime_error("cannot initialize execution backend");
+        }
+        if ((base.at("backend") == "metal") != (backend->context.metal != nullptr)) {
+            throw std::invalid_argument("model requires a different worker");
+        }
+        arena = Allocation(integer<size_t>(base.at("arena_size")), backend->alignment);
+        cache = Allocation(integer<size_t>(base.at("cache_size")), backend->alignment);
         std::memset(arena.data, 0, arena.size);
         std::memset(cache.data, 0, cache.size);
-        weights = Mapping(directory / base.value("weights", std::string("weights.bin")));
-        constants = Mapping(directory / base.value("constants", std::string("constants.bin")));
+        // Shared device buffers need writable private mappings, including for read-only tensors.
+        const bool shared = backend->bind != nullptr;
+        weights = Mapping(directory / base.value("weights", std::string("weights.bin")), shared);
+        constants = Mapping(directory / base.value("constants", std::string("constants.bin")), shared);
+        if (backend->bind) {
+            const RedwoodRange storage[] = {
+                {arena.data, arena.size}, {cache.data, cache.size},
+                {weights.data, weights.size}, {constants.data, constants.size}
+            };
+            if (!backend->bind(backend, storage, std::size(storage), false)) {
+                throw std::runtime_error("cannot register model storage");
+            }
+        }
         uint64_t header_bytes = 0;
         if (weights.size < sizeof(header_bytes)) {
             throw std::invalid_argument("truncated weight bundle header");
@@ -757,7 +776,7 @@ Runtime::Runtime(
         // Software availability comes from Python; hardware is checked in this process.
         capabilities &= UINT64_C(0xffffffff00000000);
         if (base.at("backend") != "scalar") {
-            capabilities |= redwood_cpu_features();
+            capabilities |= redwood_features();
         }
 
         std::unordered_map<std::string, void *> kernel_libraries;
@@ -791,10 +810,6 @@ Runtime::Runtime(
             kernels.emplace(name, Kernel{symbol<RedwoodKernel>(library, name_in_library), schema});
         }
 
-        pool = redwood_cpu_create(threads);
-        if (!pool) {
-            throw std::runtime_error("cannot create native pool");
-        }
         activate(base);
         for (const auto &[name, metadata] : base.at("caches").items()) {
             lengths.emplace(name, 0);
@@ -848,13 +863,13 @@ Runtime::Runtime(
             }
         }
     } catch (...) {
-        close_native(pool, libraries);
+        close_native(backend, libraries);
         throw;
     }
 }
 
 Runtime::~Runtime() {
-    close_native(pool, libraries);
+    close_native(backend, libraries);
 }
 
 void Runtime::activate(const Json &plan) {
@@ -967,6 +982,15 @@ void Runtime::bind_inputs(std::vector<Input> incoming) {
         }
     }
     activate(*plan);
+    if (backend->bind) {
+        std::vector<RedwoodRange> storage;
+        for (const auto &[name, input] : bound_inputs) {
+            storage.push_back({input.payload.data, input.payload.size});
+        }
+        if (!backend->bind(backend, storage.data(), storage.size(), true)) {
+            throw std::runtime_error("cannot register model inputs");
+        }
+    }
     inputs = std::move(bound_inputs);
     shapes = std::move(bound_shapes);
     expression_values.clear();
@@ -1055,6 +1079,7 @@ std::pair<size_t, size_t> Runtime::storage_shape(const std::string &name) {
 }
 
 View Runtime::view(const std::string &name) {
+    synchronize();
     View result{address(name), shape(name), strides(name),
                 dtype_id(buffer(name).at("dtype").string()), span(name)};
     const auto width = itemsize(result.dtype);
@@ -1104,8 +1129,15 @@ bool Runtime::truth(const std::string &name) {
     return scalar.i != 0;
 }
 
+void Runtime::synchronize() {
+    if (!backend->synchronize) return;
+    const auto status = backend->synchronize(backend);
+    if (status == REDWOOD_CANCELLED) throw Cancelled("model execution cancelled");
+    if (status != REDWOOD_OK) throw std::runtime_error("device execution failed");
+}
+
 void Runtime::check_cancelled() const {
-    if (redwood_cpu_cancelled(pool)) {
+    if (is_cancelled(backend)) {
         throw Cancelled("model execution cancelled");
     }
 }
@@ -1258,4 +1290,4 @@ void Runtime::call(const Json &instruction) {
     }
 }
 
-} // namespace redwood::cpu
+} // namespace redwood

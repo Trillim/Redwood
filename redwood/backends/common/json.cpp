@@ -4,7 +4,7 @@
 #include <cmath>
 #include <unordered_set>
 
-namespace redwood::cpu {
+namespace redwood {
 namespace {
 constexpr size_t maximum_depth = 256;
 

@@ -3,7 +3,7 @@
 #include <algorithm>
 #include <string_view>
 
-namespace redwood::cpu {
+namespace redwood {
 namespace {
 
 const Json *producer(const Json &program, const Json &tensor) {
@@ -268,4 +268,4 @@ void Runtime::finish_token_stream() {
     token_stream = TokenStream{};
 }
 
-} // namespace redwood::cpu
+} // namespace redwood

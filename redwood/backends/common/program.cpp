@@ -9,7 +9,7 @@
 #include <arm_neon.h>
 #endif
 
-namespace redwood::cpu {
+namespace redwood {
 namespace {
 
 using Wide = __int128_t;
@@ -694,6 +694,7 @@ void Runtime::program(const Json &instructions) {
         }
         const auto &op = name_of(instruction.at("op"));
         if (op != "call") {
+            synchronize();
             check_cancelled();
         }
         if (op != "guard") {
@@ -780,7 +781,8 @@ void Runtime::program(const Json &instructions) {
             }
         }
     }
+    synchronize();
     check_cancelled();
 }
 
-} // namespace redwood::cpu
+} // namespace redwood

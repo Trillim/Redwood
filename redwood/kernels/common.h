@@ -19,6 +19,8 @@
 #define REDWOOD_CAP_NEON (UINT64_C(1) << 0)
 #define REDWOOD_CAP_NEON_DOTPROD (UINT64_C(1) << 1)
 
+#define REDWOOD_CAP_METAL (UINT64_C(1) << 8)
+
 #define REDWOOD_CAP_LIBM (UINT64_C(1) << 32)
 #define REDWOOD_CAP_OPENBLAS (UINT64_C(1) << 33)
 #define REDWOOD_CAP_ACCELERATE (UINT64_C(1) << 34)
@@ -73,10 +75,38 @@ typedef struct {
     size_t worker_count;
     RedwoodStatus (*run)(void *, size_t, RedwoodTask, void *);
 } RedwoodThreadPool;
+
+typedef struct {
+    const void *data;
+    size_t constant_bytes; // Zero binds GPU-only tensor or scratch data. Otherwise copy inline bytes.
+} RedwoodMetalBinding;
+
+typedef struct {
+    size_t threads[3];
+    size_t group[3]; // Use {0, 1, 1} for an automatic one-dimensional group.
+} RedwoodMetalGrid;
+
+typedef struct {
+    void *context;
+    RedwoodStatus (*dispatch)(
+        void *context, const unsigned char *library, size_t library_size, const char *entry,
+        const RedwoodMetalBinding *bindings, size_t binding_count, RedwoodMetalGrid grid
+    );
+} RedwoodMetal;
+
+#define REDWOOD_METAL_LIBRARY(name) \
+    extern const unsigned char name##_metal_start[], name##_metal_end[]
+
+#define REDWOOD_METAL_DISPATCH(ctx, name, entry, bindings, grid) \
+    (ctx)->metal->dispatch((ctx)->metal->context, name##_metal_start, \
+        (uintptr_t)name##_metal_end - (uintptr_t)name##_metal_start, entry, \
+        bindings, sizeof(bindings) / sizeof((bindings)[0]), grid)
+
 typedef struct {
     const RedwoodThreadPool *thread_pool;
     bool (*is_cancelled)(void *);
     void *cancellation_context;
+    const RedwoodMetal *metal;
 } RedwoodKernelContext;
 typedef RedwoodStatus (*RedwoodKernel)(void *const *, const void *const *, void *, const void *, const RedwoodKernelContext *);
 #ifdef __cplusplus

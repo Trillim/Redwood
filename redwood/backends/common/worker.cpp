@@ -24,7 +24,7 @@
 #include <unistd.h>
 #endif
 
-using namespace redwood::cpu;
+using namespace redwood;
 
 namespace {
 using namespace std::chrono_literals;
@@ -190,7 +190,7 @@ int serve(Runtime &runtime) {
                 if (bytes > (uint64_t{1} << 40)) {
                     throw std::runtime_error("input payload exceeds runtime limit");
                 }
-                Input input{item.at("name").get<std::string>(), item.at("shape").get<Shape>(), Allocation(bytes)};
+                Input input{item.at("name").get<std::string>(), item.at("shape").get<Shape>(), Allocation(bytes, runtime.backend->alignment)};
                 read_exact(input.payload.data, bytes);
                 inputs.push_back(std::move(input));
             }
@@ -211,12 +211,12 @@ int serve(Runtime &runtime) {
             runtime.sample_times.clear();
             runtime.host_copy_bytes = 0;
             runtime.bind_inputs(std::move(inputs));
-            const auto entered = redwood_cpu_enter(runtime.pool);
+            const auto entered = redwood_enter(runtime.backend);
             if (entered != REDWOOD_OK) {
                 throw std::runtime_error("another model is already executing");
             }
-            const std::unique_ptr<RedwoodCpuContext, decltype(&redwood_cpu_leave)> execution(
-                runtime.pool, redwood_cpu_leave
+            const std::unique_ptr<RedwoodBackend, decltype(&redwood_leave)> execution(
+                runtime.backend, redwood_leave
             );
             Json descriptors = Json::array();
             std::vector<Allocation> outputs;
@@ -344,7 +344,7 @@ int main(int argc, char **argv) {
                 return;
             }
             if (const auto current = active_runtime.load(std::memory_order_acquire)) {
-                redwood_cpu_cancel(current->pool);
+                redwood_cancel(current->backend);
             }
             const auto deadline = std::chrono::steady_clock::now() + 100ms;
             while (!stop.stop_requested() && std::chrono::steady_clock::now() < deadline) {

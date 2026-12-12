@@ -1,7 +1,7 @@
-#ifndef REDWOOD_CPU_RUNTIME_H
-#define REDWOOD_CPU_RUNTIME_H
+#ifndef REDWOOD_RUNTIME_H
+#define REDWOOD_RUNTIME_H
 
-#include "native.h"
+#include "backend.h"
 #include "integer.h"
 #include <cstdint>
 #include <filesystem>
@@ -14,7 +14,7 @@
 #include <utility>
 #include <vector>
 
-namespace redwood::cpu {
+namespace redwood {
 using Shape = std::vector<int64_t>;
 
 struct Cancelled : std::runtime_error {
@@ -37,7 +37,7 @@ struct Mapping {
     uint8_t *data = nullptr;
     size_t size = 0;
     Mapping() = default;
-    explicit Mapping(const std::filesystem::path &path);
+    explicit Mapping(const std::filesystem::path &path, bool writable);
     ~Mapping();
     Mapping(Mapping &&other) noexcept;
     Mapping &operator=(Mapping &&other) noexcept;
@@ -145,6 +145,7 @@ public:
     Integer scalar_integer(const std::string &name, size_t index = 0);
     bool truth(const std::string &name);
     void check_cancelled() const;
+    void synchronize();
 
     Integer evaluate(const Json &value);
     double scalar_parameter(const Json &value);
@@ -184,7 +185,7 @@ public:
     Mapping weights;
     Mapping constants;
     size_t weights_start = 0;
-    RedwoodCpuContext *pool = nullptr;
+    RedwoodBackend *backend = nullptr;
     std::unordered_set<std::string> probe_outputs;
     std::vector<uint64_t> sample_times;
     uint64_t request_start = 0;

@@ -9,9 +9,9 @@ from tempfile import TemporaryDirectory
 
 def main() -> None:
     root = Path(__file__).resolve().parents[1] / "redwood"
-    sources = root / "backends/cpu"
     sys.path.insert(0, str(root.parent))
     from redwood import _VERSION_ROOT
+    from redwood.compiler.kernels.build import _backend_sources
     from redwood.compiler.toolchain import _compilers
 
     flags = [
@@ -53,7 +53,7 @@ def main() -> None:
                         *flags,
                         "-I",
                         str(root / "kernels"),
-                        *(str(path) for path in sorted(sources.glob("*.cpp"))),
+                        *_backend_sources("cpu"),
                         *libraries,
                         "-o",
                         str(executable),

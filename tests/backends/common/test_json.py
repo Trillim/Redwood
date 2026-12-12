@@ -10,8 +10,13 @@ from hypothesis import example, given, settings
 from hypothesis import strategies as st
 from pydantic import JsonValue, TypeAdapter
 
-from tests.backends.cpu.harness import NativeCPU, Response, result
-from tests.backends.cpu.strategies import INTEGERS, JSON_VALUES, TEXT, assert_json_equal
+from tests.backends.common.harness import ParserDriver, Response, result
+from tests.backends.common.strategies import (
+    INTEGERS,
+    JSON_VALUES,
+    TEXT,
+    assert_json_equal,
+)
 
 _VALUE: TypeAdapter[JsonValue] = TypeAdapter(JsonValue)
 
@@ -76,7 +81,7 @@ def assert_rejected(response: Response, payload: bytes) -> None:
     assert 0 <= int(match[1]) <= len(payload)
 
 
-def compare_reference(native: NativeCPU, payload: bytes) -> None:
+def compare_reference(native: ParserDriver, payload: bytes) -> None:
     response = native.request(b"j", payload)
     try:
         expected = reference(payload)
@@ -91,23 +96,23 @@ def compare_reference(native: NativeCPU, payload: bytes) -> None:
 @example(value=[5e-324, -5e-324, 1.7976931348623157e308], ascii=True, mode=b"j")
 @given(value=JSON_VALUES, ascii=st.booleans(), mode=st.sampled_from((b"j", b"v")))
 def test_json_roundtrip_preserves_types_and_float_bits(
-    native_cpu: NativeCPU, value: JsonValue, ascii: bool, mode: bytes
+    parser_driver: ParserDriver, value: JsonValue, ascii: bool, mode: bytes
 ) -> None:
     payload = json.dumps(value, ensure_ascii=ascii, allow_nan=False).encode("utf-8")
-    response = native_cpu.request(mode, payload)
+    response = parser_driver.request(mode, payload)
     assert_json_equal(value, result(response))
-    again = native_cpu.request(mode, response.result.encode("utf-8"))
+    again = parser_driver.request(mode, response.result.encode("utf-8"))
     assert_json_equal(value, result(again))
 
 
 @settings(max_examples=300, deadline=None)
 @example(text='\x00\b\f\n\r\t"\\/\U0010ffff')
 @given(text=TEXT)
-def test_unicode_and_escaping(native_cpu: NativeCPU, text: str) -> None:
+def test_unicode_and_escaping(parser_driver: ParserDriver, text: str) -> None:
     for ascii in (False, True):
         payload = json.dumps(text, ensure_ascii=ascii).encode("utf-8")
-        assert result(native_cpu.request(b"j", payload)) == text
-    assert result(native_cpu.request(b"s", text.encode("utf-8"))) == text
+        assert result(parser_driver.request(b"j", payload)) == text
+    assert result(parser_driver.request(b"s", text.encode("utf-8"))) == text
 
 
 @settings(max_examples=300, deadline=None)
@@ -117,9 +122,9 @@ def test_unicode_and_escaping(native_cpu: NativeCPU, text: str) -> None:
     after=st.text(" \t\r\n", max_size=8),
 )
 def test_arbitrary_integer_tokens_and_whitespace(
-    native_cpu: NativeCPU, value: int, before: str, after: str
+    parser_driver: ParserDriver, value: int, before: str, after: str
 ) -> None:
-    actual = result(native_cpu.request(b"j", f"{before}{value}{after}".encode()))
+    actual = result(parser_driver.request(b"j", f"{before}{value}{after}".encode()))
     assert type(actual) is int and actual == value
 
 
@@ -161,14 +166,16 @@ def test_arbitrary_integer_tokens_and_whitespace(
         b'"\\v"',
     ),
 )
-def test_malformed_json_is_rejected(native_cpu: NativeCPU, payload: bytes) -> None:
-    assert_rejected(native_cpu.request(b"j", payload), payload)
+def test_malformed_json_is_rejected(
+    parser_driver: ParserDriver, payload: bytes
+) -> None:
+    assert_rejected(parser_driver.request(b"j", payload), payload)
 
 
 @settings(max_examples=200, deadline=None)
 @given(key=TEXT, left=JSON_VALUES, right=JSON_VALUES)
 def test_duplicate_keys_are_rejected_after_unescaping(
-    native_cpu: NativeCPU, key: str, left: JsonValue, right: JsonValue
+    parser_driver: ParserDriver, key: str, left: JsonValue, right: JsonValue
 ) -> None:
     utf16 = key.encode("utf-16-be")
     escaped = (
@@ -180,7 +187,7 @@ def test_duplicate_keys_are_rejected_after_unescaping(
         + '"'
     )
     payload = f"{{{json.dumps(key)}:{json.dumps(left)},{escaped}:{json.dumps(right)}}}".encode()
-    response = native_cpu.request(b"j", payload)
+    response = parser_driver.request(b"j", payload)
     assert_rejected(response, payload)
     assert "duplicate" in response.error
 
@@ -199,10 +206,12 @@ def test_duplicate_keys_are_rejected_after_unescaping(
         b"\xe2A\x80",
     ),
 )
-def test_invalid_utf8_sequences_are_rejected(native_cpu: NativeCPU, raw: bytes) -> None:
+def test_invalid_utf8_sequences_are_rejected(
+    parser_driver: ParserDriver, raw: bytes
+) -> None:
     payload = b'"' + raw + b'"'
-    assert_rejected(native_cpu.request(b"j", payload), payload)
-    response = native_cpu.request(b"s", raw)
+    assert_rejected(parser_driver.request(b"j", payload), payload)
+    response = parser_driver.request(b"s", raw)
     assert not response.ok and response.kind == "invalid"
 
 
@@ -212,39 +221,39 @@ def test_invalid_utf8_sequences_are_rejected(native_cpu: NativeCPU, raw: bytes) 
     tail=st.binary(max_size=20),
 )
 def test_illegal_utf8_leading_bytes(
-    native_cpu: NativeCPU, lead: int, tail: bytes
+    parser_driver: ParserDriver, lead: int, tail: bytes
 ) -> None:
     payload = b'"' + bytes((lead,)) + tail + b'"'
-    assert_rejected(native_cpu.request(b"j", payload), payload)
+    assert_rejected(parser_driver.request(b"j", payload), payload)
 
 
 @given(code=st.integers(0, 31))
 def test_raw_control_characters_require_escaping(
-    native_cpu: NativeCPU, code: int
+    parser_driver: ParserDriver, code: int
 ) -> None:
     payload = b'"before' + bytes((code,)) + b'after"'
-    assert_rejected(native_cpu.request(b"j", payload), payload)
+    assert_rejected(parser_driver.request(b"j", payload), payload)
 
 
 @settings(max_examples=200, deadline=None)
 @given(high=st.integers(0xD800, 0xDBFF), low=st.integers(0xDC00, 0xDFFF))
 def test_surrogate_pairs_and_orphans(
-    native_cpu: NativeCPU, high: int, low: int
+    parser_driver: ParserDriver, high: int, low: int
 ) -> None:
     payload = f'"\\u{high:04x}\\u{low:04x}"'.encode()
     expected = chr(0x10000 + ((high - 0xD800) << 10) + low - 0xDC00)
-    assert result(native_cpu.request(b"j", payload)) == expected
+    assert result(parser_driver.request(b"j", payload)) == expected
     for text in (f'"\\u{high:04x}"', f'"\\u{low:04x}"', f'"\\u{high:04x}\\u0041"'):
         payload = text.encode()
-        assert_rejected(native_cpu.request(b"j", payload), payload)
+        assert_rejected(parser_driver.request(b"j", payload), payload)
 
 
 @pytest.mark.parametrize("depth", (0, 1, 255, 256, 257, 300))
 @pytest.mark.parametrize("object", (False, True))
-def test_nesting_limit(native_cpu: NativeCPU, depth: int, object: bool) -> None:
+def test_nesting_limit(parser_driver: ParserDriver, depth: int, object: bool) -> None:
     before, after = (b'{"x":', b"}") if object else (b"[", b"]")
     payload = before * depth + b"0" + after * depth
-    response = native_cpu.request(b"j", payload)
+    response = parser_driver.request(b"j", payload)
     if depth > 256:
         assert_rejected(response, payload)
     else:
@@ -253,8 +262,10 @@ def test_nesting_limit(native_cpu: NativeCPU, depth: int, object: bool) -> None:
 
 
 @pytest.mark.parametrize("depth", (0, 1, 255, 256, 257, 300))
-def test_serializer_checks_nesting_limit(native_cpu: NativeCPU, depth: int) -> None:
-    response = native_cpu.call(b"o", {"op": "nest", "depth": depth})
+def test_serializer_checks_nesting_limit(
+    parser_driver: ParserDriver, depth: int
+) -> None:
+    response = parser_driver.call(b"o", {"op": "nest", "depth": depth})
     if depth > 256:
         assert not response.ok and response.kind == "invalid"
         assert "nesting limit" in response.error
@@ -285,17 +296,17 @@ def mutated_document(draw: st.DrawFn) -> bytes:
 @settings(max_examples=1000, deadline=None)
 @given(payload=mutated_document())
 def test_mutations_match_strict_reference(
-    native_cpu: NativeCPU, payload: bytes
+    parser_driver: ParserDriver, payload: bytes
 ) -> None:
-    compare_reference(native_cpu, payload)
+    compare_reference(parser_driver, payload)
 
 
 @settings(max_examples=500, deadline=None)
 @given(payload=st.binary(max_size=512))
 def test_arbitrary_bytes_match_strict_reference(
-    native_cpu: NativeCPU, payload: bytes
+    parser_driver: ParserDriver, payload: bytes
 ) -> None:
-    compare_reference(native_cpu, payload)
+    compare_reference(parser_driver, payload)
 
 
 @settings(max_examples=300, deadline=None)
@@ -306,7 +317,7 @@ def test_arbitrary_bytes_match_strict_reference(
     value=JSON_VALUES,
 )
 def test_object_and_array_operations(
-    native_cpu: NativeCPU,
+    parser_driver: ParserDriver,
     object: dict[str, JsonValue] | None,
     array: list[JsonValue],
     key: str,
@@ -331,7 +342,7 @@ def test_object_and_array_operations(
         "object_size": len(fields),
     }
     actual = result(
-        native_cpu.call(
+        parser_driver.call(
             b"o",
             {
                 "op": "mutate",
@@ -352,10 +363,10 @@ def test_object_and_array_operations(
 @settings(max_examples=200, deadline=None)
 @given(value=INTEGERS)
 def test_integer_get_checks_destination_range(
-    native_cpu: NativeCPU, width: int, signed: bool, value: int
+    parser_driver: ParserDriver, width: int, signed: bool, value: int
 ) -> None:
     target = f"{'int' if signed else 'uint'}{width}"
-    response = native_cpu.call(b"o", {"op": target, "value": value})
+    response = parser_driver.call(b"o", {"op": target, "value": value})
     low = -(2 ** (width - 1)) if signed else 0
     high = 2 ** (width - int(signed)) - 1
     if low <= value <= high:
@@ -376,18 +387,18 @@ def test_integer_get_checks_destination_range(
     )
 )
 def test_integer_get_rejects_non_integer_values(
-    native_cpu: NativeCPU, target: str, value: JsonValue
+    parser_driver: ParserDriver, target: str, value: JsonValue
 ) -> None:
-    response = native_cpu.call(b"o", {"op": target, "value": value})
+    response = parser_driver.call(b"o", {"op": target, "value": value})
     assert not response.ok
 
 
 @settings(max_examples=300, deadline=None)
 @given(value=st.one_of(INTEGERS, st.floats(allow_nan=False, allow_infinity=False)))
 def test_json_double_conversion_matches_python(
-    native_cpu: NativeCPU, value: float
+    parser_driver: ParserDriver, value: float
 ) -> None:
-    response = native_cpu.call(b"o", {"op": "double", "value": value})
+    response = parser_driver.call(b"o", {"op": "double", "value": value})
     try:
         expected = float(value)
     except OverflowError:
@@ -404,8 +415,8 @@ def test_json_double_conversion_matches_python(
 @example(bits=1)
 @given(bits=st.integers(0, 2**64 - 1))
 def test_constructed_doubles_serialize_finite_or_null(
-    native_cpu: NativeCPU, bits: int
+    parser_driver: ParserDriver, bits: int
 ) -> None:
     value = struct.unpack("<d", struct.pack("<Q", bits))[0]
-    actual = result(native_cpu.call(b"o", {"op": "real_bits", "bits": bits}))
+    actual = result(parser_driver.call(b"o", {"op": "real_bits", "bits": bits}))
     assert_json_equal(value if math.isfinite(value) else None, actual)

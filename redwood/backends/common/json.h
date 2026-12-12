@@ -1,5 +1,5 @@
-#ifndef REDWOOD_CPU_JSON_H
-#define REDWOOD_CPU_JSON_H
+#ifndef REDWOOD_JSON_H
+#define REDWOOD_JSON_H
 
 #include <concepts>
 #include <cstdint>
@@ -12,7 +12,7 @@
 #include <variant>
 #include <vector>
 
-namespace redwood::cpu {
+namespace redwood {
 
 class Json {
 public:

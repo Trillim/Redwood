@@ -10,7 +10,7 @@ from ...rdl.core.core_dataclasses import _TensorTuple
 from ...rdl.core.types import DType
 from ..compiler_dataclasses import _ShapeExpression
 
-_Backend = Literal["scalar", "x86", "neon"]
+_Backend = Literal["scalar", "x86", "neon", "metal"]
 _ParameterValue = (
     int | float | _ShapeExpression | tuple[int | float | _ShapeExpression, ...]
 )

@@ -22,7 +22,7 @@ class Response(BaseModel):
     kind: Literal["", "invalid", "range", "overflow"] = ""
 
 
-class NativeCPU:
+class ParserDriver:
     def __init__(
         self, executable: Path, errors: Path, environment: dict[str, str]
     ) -> None:

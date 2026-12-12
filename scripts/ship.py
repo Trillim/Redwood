@@ -18,6 +18,7 @@ sys.path.insert(0, str(ROOT))
 from redwood.compiler.kernels.build import (
     _FLAGS,
     _KERNEL_ROOT,
+    _backend_sources,
     _kernel_symbol,
     _run,
 )
@@ -178,7 +179,7 @@ def main() -> None:
                 print(f"  Built {len(index.symbols)} {selected} kernels", flush=True)
             worker = native / "backends/cpu" / ("worker.exe" if windows else "worker")
             worker.parent.mkdir(parents=True)
-            harness = native / "bench/native.so"
+            harness = native / "bench/cpu.so"
             harness.parent.mkdir(parents=True)
             _run(
                 [
@@ -196,12 +197,7 @@ def main() -> None:
                     "-municode" if windows else "-pthread",
                     "-I",
                     str(_KERNEL_ROOT),
-                    *(
-                        str(path)
-                        for path in sorted(
-                            (ROOT / "redwood/backends/cpu").glob("*.cpp")
-                        )
-                    ),
+                    *_backend_sources("cpu"),
                     *(["-ldl"] if "linux" in target else []),
                     "-o",
                     str(worker),
@@ -221,7 +217,7 @@ def main() -> None:
                     "-dynamiclib" if macos else "-shared",
                     "-I",
                     str(_KERNEL_ROOT),
-                    str(ROOT / "redwood/backends/cpu/native.cpp"),
+                    *_backend_sources("cpu", harness=True),
                     "-o",
                     str(harness),
                 ],
