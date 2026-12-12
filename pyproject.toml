@@ -4,7 +4,7 @@ version = "0.0.3"
 description = "The Fastest Local AI Inference Engine"
 readme = "README.md"
 license = "LicenseRef-Redwood-Attribution"
-license-files = ["LICENSE", "THIRD_PARTY_LICENSES"]
+license-files = ["LICENSE", "THIRD_PARTY_LICENSES", "redwood/backends/metal/vendor/LICENSE.txt"]
 authors = [
     { name = "Vineet-V", email = "vineetv314@gmail.com" }
 ]
