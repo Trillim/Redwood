@@ -384,7 +384,7 @@ static inline RedwoodStatus project_dotprod_columns(const Task *task, size_t row
         float32x4_t totals[PACKED_ROWS] = {0};
         uint8x16_t invalid = vdupq_n_u8(0);
         for (size_t g = 0; g < full_groups; ++g) {
-            if ((g & (q6 ? 0 : group32 ? 7 : 1)) == 0 && task->context->is_cancelled(task->context->cancellation_context)) {
+            if ((g & (q6 ? 0 : group32 ? 7 : 15)) == 0 && task->context->is_cancelled(task->context->cancellation_context)) {
                 return REDWOOD_CANCELLED;
             }
             uint8x16_t packed[2][LOWBIT_COLUMNS];
@@ -509,7 +509,7 @@ static inline RedwoodStatus project_dotprod_dtype(const Task *task, size_t row, 
     }
 }
 
-enum { MAX_SUM_GROUPS = 128 };
+enum { MAX_SUM_GROUPS = 256 };
 
 DOTPROD
 static RedwoodStatus project_lowbit_decode(const Task *task, size_t row, size_t first, size_t end) {
@@ -1337,6 +1337,10 @@ static RedwoodStatus run_shared_blas(void *opaque, size_t tile, size_t worker) {
 
 static RedwoodStatus try_shared_blas(const BlasTask *job, bool *completed) {
     const RedwoodThreadPool *pool = job->context->thread_pool;
+    if (pool->worker_count == 1) {
+        *completed = true;
+        return multiply_blas(job);
+    }
     uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
     if (!now) {
         *completed = false;
@@ -1360,9 +1364,10 @@ static RedwoodStatus try_blas(
     *handled = false;
     const size_t rows = blas_rows(p);
     const RedwoodThreadPool *pool = context->thread_pool;
+    const size_t workers = pool->worker_count;
+    bool use_bnns = workers == 1 || (workers >= 4 && workers <= 32);
     if (!blas_workspace(p) || !initialize_blas() || !default_fpcr() ||
-        (compact ? (matmul == NULL || pool->worker_count < 4 || pool->worker_count > 32) :
-                   !blas_thread_limit(pool->worker_count))) {
+        (compact ? (matmul == NULL || !use_bnns) : !blas_thread_limit(workers))) {
         return REDWOOD_OK;
     }
     /* INT8 codes and BF16 weight scales are exact in the compact BF16 operands. */
