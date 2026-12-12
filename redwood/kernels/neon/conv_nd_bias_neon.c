@@ -299,6 +299,27 @@ done:
     return status;
 }
 
+// F(4,3) in planar layout for SGEMM. Bound the transformed images independently
+// of image height, and reuse the transformed filters for every strip of tiles.
+enum { IMAGE_TILES = 256 };
+
+// Stagger the 36 planes across cache sets even for power-of-two dimensions.
+static size_t plane_stride(size_t elements) {
+    return ((elements + 127) / 128 | 1) * 128;
+}
+
+static size_t image_tiles_count(const Parameters *p) {
+    return ((p->input_shape[0] + 3) / 4) * ((p->input_shape[1] + 15) / 16) * 4;
+}
+
+static bool image_winograd(const Parameters *p, size_t pixels) {
+    return p->kernel[0] == 3 && p->channels >= 64 && p->channels % 4 == 0 &&
+        p->outputs >= 64 && p->channels <= 512 && p->outputs <= 512 &&
+        p->input_shape[1] >= 16 && pixels >= 768 && pixels <= INT_MAX;
+}
+
+static RedwoodStatus transform_image(ImageJob *job);
+
 static RedwoodStatus convolve_image(const Task *task, float *scratch) {
     void *library = dlopen("/System/Library/Frameworks/Accelerate.framework/Accelerate", RTLD_LOCAL | RTLD_LAZY);
     if (!library) {
@@ -313,6 +334,11 @@ static RedwoodStatus convolve_image(const Task *task, float *scratch) {
     if (!job.sgemm || !job.get_threading || !job.set_threading) {
         dlclose(library);
         return REDWOOD_ERROR;
+    }
+    if (image_winograd(task->p, task->output_volume)) {
+        RedwoodStatus status = transform_image(&job);
+        dlclose(library);
+        return status;
     }
     const RedwoodThreadPool *pool = task->context->thread_pool;
     // Share expanded weights and give each task a private strip of the packing buffer.
@@ -432,6 +458,15 @@ static RedwoodStatus requirements(const void *parameters, size_t *inputs, size_t
 #ifdef __APPLE__
     if (image_convolution(p)) {
         *scratch = (p->outputs + image_capacity(output_volume)) * p->channels * kernel_volume * sizeof(float);
+        if (image_winograd(p, output_volume)) {
+            size_t tiles = image_tiles_count(p);
+            size_t count = tiles < IMAGE_TILES ? tiles : IMAGE_TILES;
+            size_t floats = 36 * (plane_stride(p->outputs * p->channels) +
+                                  plane_stride(count * p->channels) + plane_stride(count * p->outputs));
+            if (floats * sizeof(float) > *scratch) {
+                *scratch = floats * sizeof(float);
+            }
+        }
     }
 #endif
     WinogradLayout layout;
@@ -658,6 +693,201 @@ static inline void winograd_output_line(const float32x4_t d[6], float32x4_t out[
     out[2] = vfmaq_n_f32(a, c, 4);
     out[3] = vaddq_f32(vfmaq_n_f32(b, e, 8), d[5]);
 }
+
+#ifdef __APPLE__
+typedef struct {
+    ImageJob *job;
+    float *inputs, *products;
+    size_t first, tiles;
+} ImageTransform;
+
+static inline void filter_line(float32x4_t a, float32x4_t b, float32x4_t c, float32x4_t out[6]) {
+    float32x4_t sum = a + c, wide = vfmaq_n_f32(a, c, 4);
+    out[0] = a * 0.25f;
+    out[1] = (sum + b) * (-1.0f / 6.0f);
+    out[2] = (b - sum) * (1.0f / 6.0f);
+    out[3] = (wide + b * 2.0f) * (1.0f / 24.0f);
+    out[4] = (wide - b * 2.0f) * (1.0f / 24.0f);
+    out[5] = c;
+}
+
+static RedwoodStatus image_filters(void *opaque, size_t output, size_t worker) {
+    (void)worker;
+    const ImageTransform *t = opaque;
+    const Task *task = t->job->task;
+    const Parameters *p = task->p;
+    if (task->context->is_cancelled(task->context->cancellation_context)) {
+        return REDWOOD_CANCELLED;
+    }
+    size_t stride = plane_stride(p->outputs * p->channels);
+    for (size_t c = 0; c < p->channels; c += 4) {
+        size_t base = output * p->channels + c;
+        float32x4_t rows[3][6];
+        for (size_t row = 0; row < 3; ++row) {
+            float32x4_t v[3];
+            for (size_t i = 0; i < 3; ++i) {
+                uint16_t bits[4];
+                for (size_t lane = 0; lane < 4; ++lane) {
+                    size_t index = (base + lane) * 9 + row * 3 + i;
+                    memcpy(&bits[lane], (const char *)task->weight + index * sizeof(uint16_t), sizeof(uint16_t));
+                }
+                v[i] = vreinterpretq_f32_u32(vshll_n_u16(vld1_u16(bits), 16));
+            }
+            filter_line(v[0], v[1], v[2], rows[row]);
+        }
+        for (size_t col = 0; col < 6; ++col) {
+            float32x4_t values[6];
+            filter_line(rows[0][col], rows[1][col], rows[2][col], values);
+            for (size_t row = 0; row < 6; ++row) {
+                vst1q_f32(t->job->weights + (row * 6 + col) * stride + base, values[row]);
+            }
+        }
+    }
+    return REDWOOD_OK;
+}
+
+static RedwoodStatus image_inputs(void *opaque, size_t channel, size_t worker) {
+    (void)worker;
+    const ImageTransform *t = opaque;
+    const Task *task = t->job->task;
+    const Parameters *p = task->p;
+    if (task->context->is_cancelled(task->context->cancellation_context)) {
+        return REDWOOD_CANCELLED;
+    }
+    const float *input = (const float *)task->input + channel * p->channel_stride;
+    size_t height = p->input_shape[0], width = p->input_shape[1], blocks = (width + 15) / 16;
+    size_t stride = plane_stride(p->channels * t->tiles);
+    for (size_t tile = 0; tile < t->tiles; tile += 4) {
+        size_t block = (t->first + tile) / 4;
+        size_t y = block / blocks * 4, x = block % blocks * 16;
+        float32x4_t rows[6][6];
+        for (size_t row = 0; row < 6; ++row) {
+            float edge[18];
+            const float *line;
+            size_t r = y + row - 1;
+            if (r < height && x && x + 16 < width && p->input_strides[1] == 1) {
+                line = input + r * p->input_strides[0] + x - 1;
+            } else {
+                memset(edge, 0, sizeof(edge));
+                if (r < height) {
+                    size_t start = x ? x - 1 : 0, end = x + 17 < width ? x + 17 : width;
+                    const float *src = input + r * p->input_strides[0];
+                    for (size_t j = start; j < end; ++j) {
+                        edge[j + 1 - x] = src[j * p->input_strides[1]];
+                    }
+                }
+                line = edge;
+            }
+            // Four adjacent tiles share a strip of 18 pixels.
+            float32x4x4_t a = vld4q_f32(line), b = vld4q_f32(line + 2);
+            float32x4_t v[6] = {a.val[0], a.val[1], a.val[2], a.val[3], b.val[2], b.val[3]};
+            winograd_input_line(v, rows[row]);
+        }
+        float *dst = t->inputs + channel * t->tiles + tile;
+        for (size_t col = 0; col < 6; ++col) {
+            float32x4_t v[6], result[6];
+            for (size_t row = 0; row < 6; ++row) {
+                v[row] = rows[row][col];
+            }
+            winograd_input_line(v, result);
+            for (size_t row = 0; row < 6; ++row) {
+                vst1q_f32(dst + (row * 6 + col) * stride, result[row]);
+            }
+        }
+    }
+    return REDWOOD_OK;
+}
+
+static RedwoodStatus image_planes(void *opaque, size_t plane, size_t worker) {
+    (void)worker;
+    const ImageTransform *t = opaque;
+    const ImageJob *job = t->job;
+    const Task *task = job->task;
+    if (task->context->is_cancelled(task->context->cancellation_context)) {
+        return REDWOOD_CANCELLED;
+    }
+    unsigned previous = job->get_threading();
+    if (previous != 1 && job->set_threading(1) != 0) {
+        return REDWOOD_ERROR;
+    }
+    size_t m = task->p->outputs, n = t->tiles, k = task->p->channels;
+    job->sgemm(101, 111, 111, (int)m, (int)n, (int)k, 1.0f,
+               job->weights + plane * plane_stride(m * k), (int)k,
+               t->inputs + plane * plane_stride(k * n), (int)n, 0.0f,
+               t->products + plane * plane_stride(m * n), (int)n);
+    if (previous != 1) {
+        (void)job->set_threading(previous);
+    }
+    return REDWOOD_OK;
+}
+
+static RedwoodStatus image_outputs(void *opaque, size_t output, size_t worker) {
+    (void)worker;
+    const ImageTransform *t = opaque;
+    const Task *task = t->job->task;
+    const Parameters *p = task->p;
+    if (task->context->is_cancelled(task->context->cancellation_context)) {
+        return REDWOOD_CANCELLED;
+    }
+    float *dst = (float *)task->output + output * task->output_volume;
+    float32x4_t bias = vdupq_n_f32(redwood_load(task->bias, output, p->bias_dtype).f);
+    size_t h = p->output_shape[0], w = p->output_shape[1], blocks = (w + 15) / 16;
+    size_t stride = plane_stride(p->outputs * t->tiles);
+    for (size_t tile = 0; tile < t->tiles; tile += 4) {
+        size_t block = (t->first + tile) / 4;
+        size_t y = block / blocks * 4, x = block % blocks * 16;
+        float32x4_t rows[6][4];
+        const float *src = t->products + output * t->tiles + tile;
+        for (size_t row = 0; row < 6; ++row) {
+            float32x4_t v[6];
+            for (size_t col = 0; col < 6; ++col) {
+                v[col] = vld1q_f32(src + (row * 6 + col) * stride);
+            }
+            winograd_output_line(v, rows[row]);
+        }
+        float32x4x4_t values[4];
+        for (size_t col = 0; col < 4; ++col) {
+            float32x4_t v[6], result[4];
+            for (size_t row = 0; row < 6; ++row) {
+                v[row] = rows[row][col];
+            }
+            winograd_output_line(v, result);
+            for (size_t row = 0; row < 4; ++row) {
+                values[row].val[col] = vaddq_f32(result[row], bias);
+            }
+        }
+        for (size_t row = 0; row < 4 && y + row < h; ++row) {
+            float *line = dst + (y + row) * w + x;
+            if (x + 16 <= w) {
+                vst4q_f32(line, values[row]);
+            } else {
+                float edge[16];
+                vst4q_f32(edge, values[row]);
+                memcpy(line, edge, (w - x) * sizeof(float));
+            }
+        }
+    }
+    return REDWOOD_OK;
+}
+
+static RedwoodStatus transform_image(ImageJob *job) {
+    const Task *task = job->task;
+    const Parameters *p = task->p;
+    const RedwoodThreadPool *pool = task->context->thread_pool;
+    size_t tiles = image_tiles_count(p);
+    ImageTransform t = {.job = job};
+    t.inputs = job->weights + 36 * plane_stride(p->outputs * p->channels);
+    t.products = t.inputs + 36 * plane_stride(p->channels * (tiles < IMAGE_TILES ? tiles : IMAGE_TILES));
+    RedwoodStatus status = pool->run(pool->context, p->outputs, image_filters, &t);
+    for (t.first = 0; status == REDWOOD_OK && t.first < tiles; t.first += t.tiles) {
+        t.tiles = tiles - t.first < IMAGE_TILES ? tiles - t.first : IMAGE_TILES;
+        status = pool->run(pool->context, p->channels, image_inputs, &t);
+        if (status == REDWOOD_OK) status = pool->run(pool->context, 36, image_planes, &t);
+        if (status == REDWOOD_OK) status = pool->run(pool->context, p->outputs, image_outputs, &t);
+    }
+    return status;
+}
+#endif
 
 static RedwoodStatus winograd_outputs(void *opaque, size_t job, size_t worker) {
     (void)worker;
