@@ -814,6 +814,56 @@ static RedwoodStatus convolve1(const Task *task, size_t output, size_t position,
     return REDWOOD_OK;
 }
 
+/* Short filters with one input per group share a contiguous window across
+   the whole tile. Only boundary tiles need a padded copy. */
+static RedwoodStatus convolve_window(void *opaque, size_t tile, size_t worker) {
+    (void)worker;
+    const Task *task = opaque;
+    const Parameters *p = task->p;
+    if (task->context->is_cancelled(task->context->cancellation_context)) {
+        return REDWOOD_CANCELLED;
+    }
+    size_t tiles = (task->output_volume + 63) / 64;
+    size_t output = tile / tiles, begin = tile % tiles * 64;
+    size_t count = task->output_volume - begin < 64 ? task->output_volume - begin : 64;
+    size_t channel = output / (p->outputs / p->groups);
+    const float *input = (const float *)task->input + channel * p->channel_stride;
+    size_t padding = p->padding[0], width = task->kernel_volume;
+    float padded[64 + 32] = {0};
+    if (begin >= padding && begin - padding + 64 + width - 1 <= task->input_volume) {
+        input += begin - padding;
+    } else {
+        size_t left = padding > begin ? padding - begin : 0;
+        size_t start = begin + left - padding;
+        if (start < task->input_volume && left < count + width - 1) {
+            size_t n = count + width - 1 - left;
+            if (n > task->input_volume - start) {
+                n = task->input_volume - start;
+            }
+            memcpy(padded + left, input + start, n * sizeof(float));
+        }
+        input = padded;
+    }
+    float32x4_t sums[16] = {0};
+    for (size_t tap = 0; tap < width; ++tap) {
+        float weight = redwood_load(task->weight, output * width + tap, p->weight_dtype).f;
+        for (size_t i = 0; i < 16; ++i) {
+            sums[i] = vfmaq_n_f32(sums[i], vld1q_f32(input + tap + 4 * i), weight);
+        }
+    }
+    float *destination = (float *)task->output + output * task->output_volume + begin;
+    float32x4_t bias = vdupq_n_f32(redwood_load(task->bias, output, p->bias_dtype).f);
+    for (size_t i = 0; 4 * i < count; ++i) {
+        float32x4_t value = vaddq_f32(sums[i], bias);
+        if (count - 4 * i >= 4) {
+            vst1q_f32(destination + 4 * i, value);
+        } else {
+            memcpy(destination + 4 * i, &value, (count - 4 * i) * sizeof(float));
+        }
+    }
+    return REDWOOD_OK;
+}
+
 static RedwoodStatus convolve(void *opaque, size_t tile, size_t worker) {
     (void)worker;
     const Task *task = opaque;
@@ -1103,6 +1153,13 @@ REDWOOD_KERNEL RedwoodStatus redwood_neon_conv_nd_bias(void *const *outputs, con
     }
     size_t tiles = task.output_volume / 64 + (task.output_volume % 64 != 0);
     size_t count = p->outputs * tiles;
+    if (p->dimensions == 1 && p->groups == p->channels && task.kernel_volume <= 32 &&
+        p->stride[0] == 1 && p->dilation[0] == 1 && p->input_strides[0] == 1 &&
+        task.output_volume >= 16 && task.output_contiguous && redwood_float(p->weight_dtype) &&
+        p->input_dtype == REDWOOD_FP32 && p->output_dtype == REDWOOD_FP32 &&
+        (uintptr_t)task.input % sizeof(float) == 0 && (uintptr_t)task.output % sizeof(float) == 0) {
+        return context->thread_pool->run(context->thread_pool->context, count, convolve_window, &task);
+    }
     if (task.output_volume <= 4 && p->channels == p->groups) {
         return context->thread_pool->run(context->thread_pool->context,
             count / 32 + (count % 32 != 0), convolve_batch, &task);

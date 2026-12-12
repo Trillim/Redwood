@@ -506,6 +506,34 @@ static RedwoodStatus convolve(void *opaque, size_t tile, size_t worker) {
     return REDWOOD_OK;
 }
 
+/* With two overlapping strides each sample contributes to two adjacent blocks.
+   Carry its second half into the next block, keeping four phases in parallel. */
+static RedwoodStatus depthwise_upsample(void *opaque, size_t channel, size_t worker) {
+    (void)worker;
+    const Task *task = opaque;
+    const Parameters *p = task->p;
+    const size_t stride = p->stride[0];
+    const float *input = (const float *)task->input + channel * p->channel_stride;
+    float *output = (float *)task->output + channel * task->output_volume;
+    for (size_t phase = 0; phase < stride; phase += 4) {
+        size_t offset = channel * task->kernel_volume + phase;
+        float32x4_t first = load4(task->weight, offset, p->weight_dtype, 1);
+        float32x4_t second = load4(task->weight, offset + stride, p->weight_dtype, 1);
+        float32x4_t previous = vdupq_n_f32(0);
+        for (size_t i = 0; i < task->input_volume; ++i) {
+            if ((i & 255) == 0 && task->context->is_cancelled(task->context->cancellation_context)) {
+                return REDWOOD_CANCELLED;
+            }
+            float x = input[i * p->input_strides[0]];
+            float32x4_t current = vmulq_n_f32(first, x);
+            vst1q_f32(output + i * stride + phase, vaddq_f32(current, previous));
+            previous = vmulq_n_f32(second, x);
+        }
+        vst1q_f32(output + task->input_volume * stride + phase, previous);
+    }
+    return REDWOOD_OK;
+}
+
 REDWOOD_KERNEL RedwoodStatus redwood_neon_conv_transpose_nd(void *const *outputs, const void *const *inputs, void *scratch,
                                                   const void *parameters, const RedwoodKernelContext *context) {
     (void)scratch;
@@ -534,6 +562,15 @@ REDWOOD_KERNEL RedwoodStatus redwood_neon_conv_transpose_nd(void *const *outputs
     }
     task.output_contiguous = task.output_contiguous &&
         (p->outputs <= 1 || p->output_channel_stride == output_spacing);
+    if (p->dimensions == 1 && p->groups == p->channels && p->outputs == p->channels &&
+        p->kernel[0] == 2 * p->stride[0] && p->stride[0] % 4 == 0 &&
+        p->padding[0] == 0 && p->output_padding[0] == 0 && p->dilation[0] == 1 &&
+        p->input_dtype == REDWOOD_FP32 && p->output_dtype == REDWOOD_FP32 &&
+        redwood_float(p->weight_dtype) && task.output_contiguous &&
+        (uintptr_t)task.input % sizeof(float) == 0 && (uintptr_t)task.output % sizeof(float) == 0 &&
+        (uintptr_t)task.weight % redwood_itemsize(p->weight_dtype) == 0) {
+        return context->thread_pool->run(context->thread_pool->context, p->channels, depthwise_upsample, &task);
+    }
     size_t tiles = task.output_volume / 64 + (task.output_volume % 64 != 0);
     return context->thread_pool->run(context->thread_pool->context, p->outputs * tiles, convolve, &task);
 }
