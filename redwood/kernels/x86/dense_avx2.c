@@ -41,17 +41,18 @@ typedef struct {
     const void *input, *weight;
     const RedwoodMatmulParameters *p;
     const RedwoodKernelContext *context;
+    size_t tile_width;
 } Task;
 
-enum { AM = 128, AN = 256, AK = 256, MAX_LANES = 16 };
-enum { PACK_ROWS = 48, PACK_DEPTH = 384 };
+enum { AM = 384, AN = 512, AK = 192, MAX_LANES = 16 };
+enum { PACK_ROWS = 48, PACK_COLS = 256, PACK_DEPTH = 384 };
 typedef union {
     struct {
         float c[AM * AN];
         uint8_t b[AN * AK * 2];
         uint16_t a[3 * AM * AK];
     };
-    float packed[AN * PACK_DEPTH];
+    float packed[PACK_COLS * PACK_DEPTH];
 } MixedPanel;
 
 typedef struct {
@@ -172,8 +173,8 @@ WIDE static RedwoodStatus decode_bf16(void *opaque, size_t tile, size_t worker) 
     (void)worker;
     const Task *task = opaque;
     const RedwoodMatmulParameters *p = task->p;
-    size_t first = tile * 64;
-    size_t end = p->n - first < 64 ? p->n : first + 64;
+    size_t first = tile * task->tile_width;
+    size_t end = p->n - first < task->tile_width ? p->n : first + task->tile_width;
     bool fp32_input = p->a_dtype == REDWOOD_FP32;
     if (p->k % 32 == 0 && p->n % 4 == 0) {
         if (fp32_input && p->k >= 8192 && __builtin_cpu_is("intel")) {
@@ -429,23 +430,23 @@ WIDE static bool pack_fp32(const float *x, size_t rows, size_t stride, size_t le
     for (size_t row = 0; row < rows; ++row) {
         for (size_t k = 0; k < length; k += 8) {
             __m256 v = _mm256_loadu_ps(x + row * stride + k);
-            // Exponents below -103 can leave a subnormal low part, which AMX flushes.
             __m256i bits = _mm256_and_si256(_mm256_castps_si256(v), _mm256_set1_epi32(0x7fffffff));
-            __m256i small = _mm256_cmpgt_epi32(_mm256_set1_epi32(24 << 23), bits);
-            __m256i special = _mm256_cmpgt_epi32(bits, _mm256_set1_epi32(0x7f7fffff));
-            small = _mm256_andnot_si256(_mm256_cmpeq_epi32(bits, _mm256_setzero_si256()), small);
-            rejected = _mm256_or_si256(rejected, _mm256_or_si256(small, special));
-            uint16_t *target = a + row * AK + k;
+            // Reject nonzero values with exponents below -103 to avoid subnormal parts.
+            // Biasing wraps Inf and NaN into the same signed comparison.
+            __m256i biased = _mm256_add_epi32(bits, _mm256_set1_epi32(1 << 23));
+            __m256i bad = _mm256_cmpgt_epi32(_mm256_set1_epi32(25 << 23), biased);
+            rejected = _mm256_or_si256(rejected, _mm256_and_si256(bad, bits));
+            // Keep each group of three tile rows contiguous for AMX loads.
+            uint16_t *target = a + row * AK * 3 + k / 32 * 96 + k % 32;
             for (size_t part = 0; part < 3; ++part) {
-                _mm_storeu_si128((__m128i *)(target + part * AM * AK), high_bits(v));
+                _mm_storeu_si128((__m128i *)(target + part * 32), high_bits(v));
                 v = _mm256_sub_ps(v, _mm256_and_ps(v, mask));
             }
         }
     }
     if (!_mm256_testz_si256(rejected, rejected)) return false;
     if (rows % 32) {
-        for (size_t p = 0; p < 3; ++p)
-            memset(a + p * AM * AK + rows * AK, 0, (32 - rows % 32) * AK * 2);
+        memset(a + rows * AK * 3, 0, (32 - rows % 32) * AK * 6);
     }
     return true;
 }
@@ -479,9 +480,9 @@ static void mixed_panel(const uint16_t *a, const uint8_t *b, float *out, size_t 
                 _tile_loadd(6, w, 128);
                 _tile_loadd(7, w + 64, 128);
                 for (size_t part = 0; part < 3; ++part) {
-                    const uint16_t *x = a + (part * AM + i) * AK + t;
-                    _tile_loadd(4, x, AK * 2);
-                    _tile_loadd(5, x + 16 * AK, AK * 2);
+                    const uint16_t *x = a + (i * AK + t) * 3 + part * 32;
+                    _tile_loadd(4, x, AK * 6);
+                    _tile_loadd(5, x + 16 * AK * 3, AK * 6);
                     _tile_dpbf16ps(0, 4, 6);
                     _tile_dpbf16ps(1, 4, 7);
                     _tile_dpbf16ps(2, 5, 6);
@@ -613,8 +614,8 @@ WIDE static RedwoodStatus packed_prefill(void *opaque, size_t lane, size_t worke
     size_t first = p->n / 32 * lane / work->lanes * 32;
     size_t end = p->n / 32 * (lane + 1) / work->lanes * 32;
     float *panel = work->panels[lane].packed;
-    for (size_t col = first; col < end; col += AN) {
-        size_t cols = end - col < AN ? end - col : AN;
+    for (size_t col = first; col < end; col += PACK_COLS) {
+        size_t cols = end - col < PACK_COLS ? end - col : PACK_COLS;
         for (size_t d = 0; d < p->k; d += PACK_DEPTH) {
             size_t length = p->k - d < PACK_DEPTH ? p->k - d : PACK_DEPTH;
             for (size_t j = 0; j < cols; j += 16) {
@@ -651,7 +652,7 @@ REDWOOD_KERNEL RedwoodStatus redwood_x86_dense_avx2(void *const *outputs, const 
     const RedwoodMatmulParameters *p = parameters;
     if (context->is_cancelled(context->cancellation_context)) return REDWOOD_CANCELLED;
     if (!p->m || !p->n) return REDWOOD_OK;
-    Task task = {outputs[0], inputs[0], inputs[1], p, context};
+    Task task = {outputs[0], inputs[0], inputs[1], p, context, 64};
     // F16C is optional; the portable path keeps the advertised requirements
     // sufficient.
     unsigned eax, ebx, ecx, edx;
@@ -659,7 +660,10 @@ REDWOOD_KERNEL RedwoodStatus redwood_x86_dense_avx2(void *const *outputs, const 
     bool bf16_weight_vector = p->b_dtype == REDWOOD_BF16 && p->b_col_stride == p->k &&
         (p->a_dtype == REDWOOD_BF16 || (p->a_dtype == REDWOOD_FP32 && p->out_dtype == REDWOOD_FP32));
     if (features && p->m == 1 && p->n >= 8 && p->k >= 64 && bf16_weight_vector) {
-        size_t tiles = p->n / 64 + (p->n % 64 != 0);
+        // Keep at least 8 tiles per worker when using longer streams on AMD.
+        size_t workers = context->thread_pool->worker_count;
+        if (workers > 1 && p->n / 4096 >= workers && __builtin_cpu_is("amd")) task.tile_width = 512;
+        size_t tiles = p->n / task.tile_width + (p->n % task.tile_width != 0);
         return context->thread_pool->run(context->thread_pool->context, tiles, decode_bf16, &task);
     }
     if (features && (ecx & (1u << 29))) {
