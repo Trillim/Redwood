@@ -80,6 +80,18 @@ static size_t block_m(const Parameters *p) {
 }
 
 
+static bool direct_activation(const Parameters *p) {
+    return p->a_dtype == REDWOOD_FP32 &&
+        ((p->a_col_stride == 1 && p->a_row_stride >= p->k && p->a_row_stride <= INT32_MAX) ||
+         (p->a_row_stride == 1 && p->a_col_stride >= p->m && p->a_col_stride <= INT32_MAX));
+}
+
+static bool direct_weight(const Parameters *p) {
+    return p->b_dtype == REDWOOD_FP32 &&
+        ((p->b_col_stride == 1 && p->b_row_stride >= p->n && p->b_row_stride <= INT32_MAX) ||
+         (p->b_row_stride == 1 && p->b_col_stride >= p->k && p->b_col_stride <= INT32_MAX));
+}
+
 static bool blas_shape(const Parameters *p, size_t workers) {
     if (precise(p) || p->n > INT32_MAX || p->n < 32 || p->k < 32) {
         return false;
@@ -88,17 +100,14 @@ static bool blas_shape(const Parameters *p, size_t workers) {
     bool medium = p->m >= 32 && p->n > 2097152 / p->k;
     bool vocabulary = p->m >= 16 && p->n >= 32768 && p->k >= 512;
     bool contiguous = p->b_col_stride == 1 && p->k >= 256 && p->n > 32767 / p->k;
-    bool a_direct = (p->a_col_stride == 1 && p->a_row_stride >= p->k && p->a_row_stride <= INT32_MAX) ||
-        (p->a_row_stride == 1 && p->a_col_stride >= p->m && p->a_col_stride <= INT32_MAX);
-    bool b_direct = (p->b_col_stride == 1 && p->b_row_stride >= p->n && p->b_row_stride <= INT32_MAX) ||
-        (p->b_row_stride == 1 && p->b_col_stride >= p->k && p->b_col_stride <= INT32_MAX);
     bool column_major = p->a_row_stride == 1 && p->a_col_stride != 1;
     bool small_direct = column_major ? p->m >= 8 && (p->m >= 32 || workers <= 8) :
-        (p->m >= 8 && workers == 1) || (p->m >= 16 && workers <= 8);
-    bool singleton_direct = p->m == 1 && workers == 1 && p->n >= 1024 && p->k >= 1024;
-    bool direct = p->a_dtype == REDWOOD_FP32 && p->b_dtype == REDWOOD_FP32 && a_direct && b_direct &&
-        (small_direct || singleton_direct) && p->k >= 256 && p->n > 262143 / p->k;
-    return large || medium || vocabulary || contiguous || direct;
+        p->m >= 16 && workers <= 8;
+    bool direct = small_direct && direct_activation(p) && direct_weight(p) &&
+        p->k >= 256 && p->n > 262143 / p->k;
+    bool single = workers == 1 && p->k >= 256 && p->n > 32767 / p->k &&
+        (direct_weight(p) || (p->m >= 8 && direct_activation(p)));
+    return large || medium || vocabulary || contiguous || direct || single;
 }
 
 static bool reserve_blas(const Parameters *p) {
@@ -1302,6 +1311,7 @@ typedef struct {
     size_t count;
     size_t lanes;
     size_t row_reuse;
+    size_t height, width, depth;
 } BlasTask;
 
 static RedwoodStatus ungrouped_project_impl(void *opaque, size_t index, size_t worker) {
@@ -1309,10 +1319,10 @@ static RedwoodStatus ungrouped_project_impl(void *opaque, size_t index, size_t w
     const BlasTask *job = opaque;
     const Task *t = &job->task;
     const Parameters *p = t->p;
-    size_t width = block_n(p);
-    size_t depth = block_k(p);
+    size_t width = job->width;
+    size_t depth = job->depth;
     size_t columns = p->n / width + (p->n % width != 0);
-    size_t row_tiles = p->m / block_m(p) + (p->m % block_m(p) != 0);
+    size_t row_tiles = p->m / job->height + (p->m % job->height != 0);
     float *a_pack = job->scratch + index * WORKSPACE;
     float *b_pack = a_pack + BLOCK_M * BLOCK_K;
     float *c_pack = b_pack + BLOCK_K * BLOCK_N;
@@ -1321,9 +1331,9 @@ static RedwoodStatus ungrouped_project_impl(void *opaque, size_t index, size_t w
             return REDWOOD_CANCELLED;
         }
         size_t batch = tile / columns / row_tiles;
-        size_t row = tile / columns % row_tiles * block_m(p);
+        size_t row = tile / columns % row_tiles * job->height;
         size_t column = tile % columns * width;
-        size_t m = p->m - row < block_m(p) ? p->m - row : block_m(p);
+        size_t m = p->m - row < job->height ? p->m - row : job->height;
         size_t n = p->n - column < width ? p->n - column : width;
         size_t a_base = redwood_offset(batch, p->rank, p->batch_shape, p->a_batch_strides) + row * p->a_row_stride;
         size_t b_base = redwood_offset(batch, p->rank, p->batch_shape, p->b_batch_strides) + column * p->b_col_stride;
@@ -1399,9 +1409,9 @@ static RedwoodStatus grouped_project_impl(void *opaque, size_t index, size_t wor
     const BlasTask *job = opaque;
     const Task *t = &job->task;
     const Parameters *p = t->p;
-    size_t width = block_n(p), depth = block_k(p);
+    size_t width = job->width, depth = job->depth;
     size_t columns = p->n / width + (p->n % width != 0);
-    size_t rows = p->m / block_m(p) + (p->m % block_m(p) != 0);
+    size_t rows = p->m / job->height + (p->m % job->height != 0);
     size_t groups = rows / job->row_reuse + (rows % job->row_reuse != 0);
     float *a_pack = job->scratch + index * WORKSPACE;
     float *b_pack = a_pack + BLOCK_M * BLOCK_K;
@@ -1440,8 +1450,8 @@ static RedwoodStatus grouped_project_impl(void *opaque, size_t index, size_t wor
                 if (t->context->is_cancelled(t->context->cancellation_context)) {
                     return REDWOOD_CANCELLED;
                 }
-                size_t row = block * block_m(p);
-                size_t m = p->m - row < block_m(p) ? p->m - row : block_m(p);
+                size_t row = block * job->height;
+                size_t m = p->m - row < job->height ? p->m - row : job->height;
                 size_t a_index = a_base + row * p->a_row_stride + first * p->a_col_stride;
                 const float *a = a_pack;
                 int a_trans = 111, lda = (int)k;
@@ -1500,13 +1510,32 @@ REDWOOD_KERNEL RedwoodStatus redwood_neon_matmul(void *const *outputs, const voi
     }
     Task task = {outputs[0], inputs[0], inputs[1], p, context};
     if (use_blas(p, context)) {
-        size_t rows = p->m / block_m(p) + (p->m % block_m(p) != 0);
-        size_t columns = p->n / block_n(p) + (p->n % block_n(p) != 0);
-        size_t reuse = row_reuse(p, context);
+        size_t height = block_m(p), width = block_n(p), depth = block_k(p);
+        bool single = context->thread_pool->worker_count == 1 && p->out_dtype == REDWOOD_FP32;
+        bool direct_input = single && direct_activation(p);
+        bool direct_weights = single && direct_weight(p);
+        if (direct_weights) {
+            /* Direct weights need no packing buffer. Bound each call for cancellation. */
+            width = 1024;
+            if (direct_input) {
+                height = 256;
+                depth = 4096;
+            } else if (p->m <= 16) {
+                depth = BLOCK_M * BLOCK_K / 16;
+            }
+        } else if (direct_input) {
+            /* Reuse each packed weight panel across a full group of rows. */
+            height = 512;
+            width = BLOCK_N;
+            depth = BLOCK_K;
+        }
+        size_t rows = p->m / height + (p->m % height != 0);
+        size_t columns = p->n / width + (p->n % width != 0);
+        size_t reuse = direct_input || direct_weights ? 1 : row_reuse(p, context);
         size_t groups = rows / reuse + (rows % reuse != 0);
         size_t count = p->batches * groups * columns;
-        size_t lanes = count < LANES ? count : LANES;
-        BlasTask job = {task, scratch, count, lanes, reuse};
+        size_t lanes = direct_input ? 1 : (count < LANES ? count : LANES);
+        BlasTask job = {task, scratch, count, lanes, reuse, height, width, depth};
         return context->thread_pool->run(context->thread_pool->context, lanes, blas_project, &job);
     }
     size_t height = tile_rows(p, context->thread_pool->worker_count);

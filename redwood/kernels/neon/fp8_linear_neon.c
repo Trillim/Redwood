@@ -1,5 +1,6 @@
 #include "common.h"
 #include <arm_neon.h>
+#include <float.h>
 #if defined(__APPLE__)
 #include <dlfcn.h>
 #include <stdatomic.h>
@@ -8,6 +9,7 @@
 #define SCALE_BLOCK 128
 #define DIRECT_COLUMNS 32
 #define BLAS_COLUMNS 64
+#define SINGLE_COLUMNS 512
 #define BLAS_DEPTH 512
 #define BLAS_ROWS 256
 #define BLAS_LANES 32
@@ -85,8 +87,8 @@ static bool blas_shape(const Parameters *p) {
         p->outputs >= BLAS_COLUMNS && p->outputs <= INT32_MAX;
 }
 
-static size_t blas_tiles(const Parameters *p) {
-    return ceil_div(p->tokens, BLAS_ROWS) * ceil_div(p->outputs, BLAS_COLUMNS);
+static size_t blas_tiles(const Parameters *p, size_t columns) {
+    return ceil_div(p->tokens, BLAS_ROWS) * ceil_div(p->outputs, columns);
 }
 #endif
 
@@ -111,7 +113,7 @@ static RedwoodStatus requirements(const void *parameters, size_t *inputs,
     outputs[0] = p->tokens * p->outputs * output_size;
 #if defined(__APPLE__)
     if (blas_shape(p)) {
-        size_t tiles = blas_tiles(p);
+        size_t tiles = blas_tiles(p, BLAS_COLUMNS);
         size_t lanes = tiles < BLAS_LANES ? tiles : BLAS_LANES;
         *scratch = lanes * BLAS_WORKSPACE * sizeof(float);
     }
@@ -146,13 +148,12 @@ static inline Values16 load_activation(const void *input, size_t index, uint32_t
 
 static inline Values16 load_weight(const uint8_t *weight, float32x4_t scale) {
     uint8x16_t code = vld1q_u8(weight);
+    /* Align E4M3 with FP16, including subnormals. The block scale absorbs the
+       exponent bias difference of eight. Both 0x7f and 0xff represent NaN. */
     uint8x16_t magnitude = vandq_u8(code, vdupq_n_u8(127));
-    uint8x16_t high = vaddq_u8(vsriq_n_u8(code, magnitude, 1), vdupq_n_u8(0x20));
-    uint8x16_t low = vandq_u8(vshlq_n_u8(code, 7), vcgeq_u8(magnitude, vdupq_n_u8(8)));
-    /* Normal FP16 bits need only a bias adjustment. The table normalizes FP8 subnormals. */
-    const uint8x16_t subnormal_xor = {0x20, 0x38, 0x3d, 0x3f, 2, 3, 1, 0};
-    high = veorq_u8(high, vqtbl1q_u8(subnormal_xor, magnitude));
-    high = vbslq_u8(vceqq_u8(magnitude, vdupq_n_u8(127)), vdupq_n_u8(0x7e), high);
+    uint8x16_t low = vshlq_n_u8(code, 7);
+    uint8x16_t high = vsriq_n_u8(code, magnitude, 1);
+    high = vorrq_u8(high, vceqq_u8(magnitude, vdupq_n_u8(127)));
     float16x8_t first = vreinterpretq_f16_u8(vzip1q_u8(low, high));
     float16x8_t last = vreinterpretq_f16_u8(vzip2q_u8(low, high));
     return (Values16){vmulq_f32(vcvt_f32_f16(vget_low_f16(first)), scale),
@@ -190,7 +191,40 @@ static inline __attribute__((always_inline)) RedwoodStatus project_direct(
     size_t first = tile % columns * DIRECT_COLUMNS;
     size_t last = p->outputs - first < DIRECT_COLUMNS ? p->outputs : first + DIRECT_COLUMNS;
     size_t input = row * p->width;
-    for (size_t column = first; column < last; ++column) {
+    size_t column = first;
+    /* Four neighboring rows of the weight matrix share one scale per depth block. */
+    if (p->tokens == 1 && p->width % SCALE_BLOCK == 0) {
+        for (; last - column >= 4; column += 4) {
+            Values16 sums[4] = {0};
+            for (size_t k = 0; k < p->width; k += SCALE_BLOCK) {
+                if ((k & 2047) == 0 && cancelled(task)) {
+                    return REDWOOD_CANCELLED;
+                }
+                float scale = weight_scale(task, column, k);
+                if (!(fabsf(scale) <= FLT_MAX / 256.0f)) {
+                    goto remainder;
+                }
+                float32x4_t multiplier = vdupq_n_f32(scale * 256.0f);
+                for (size_t j = 0; j < SCALE_BLOCK; j += 16) {
+                    Values16 x = load_activation(task->input, k + j, dtype);
+                    for (size_t c = 0; c < 4; ++c) {
+                        Values16 w = load_weight(task->weight + (column + c) * p->width + k + j, multiplier);
+                        sums[c].v0 = vfmaq_f32(sums[c].v0, w.v0, x.v0);
+                        sums[c].v1 = vfmaq_f32(sums[c].v1, w.v1, x.v1);
+                        sums[c].v2 = vfmaq_f32(sums[c].v2, w.v2, x.v2);
+                        sums[c].v3 = vfmaq_f32(sums[c].v3, w.v3, x.v3);
+                    }
+                }
+            }
+            for (size_t c = 0; c < 4; ++c) {
+                Values16 sum = sums[c];
+                float value = vaddvq_f32(vaddq_f32(vaddq_f32(sum.v0, sum.v1), vaddq_f32(sum.v2, sum.v3)));
+                store_output(task->output, column + c, p->output_dtype, value);
+            }
+        }
+    }
+remainder:
+    for (; column < last; ++column) {
         if (cancelled(task)) {
             return REDWOOD_CANCELLED;
         }
@@ -202,9 +236,10 @@ static inline __attribute__((always_inline)) RedwoodStatus project_direct(
                 return REDWOOD_CANCELLED;
             }
             float scale = weight_scale(task, column, k);
-            float32x4_t vector_scale = vdupq_n_f32(scale);
             size_t end = p->width - k < SCALE_BLOCK ? p->width : k + SCALE_BLOCK;
-            for (; end - k >= 16; k += 16) {
+            size_t vector_end = fabsf(scale) <= FLT_MAX / 256.0f ? end : k;
+            float32x4_t vector_scale = vdupq_n_f32(scale * 256.0f);
+            for (; vector_end - k >= 16; k += 16) {
                 Values16 x = load_activation(task->input, input + k, dtype);
                 Values16 w = load_weight(weights + k, vector_scale);
                 sum.v0 = vfmaq_f32(sum.v0, w.v0, x.v0);
@@ -246,9 +281,10 @@ static void pack_weights(const Task *task, size_t first_column, size_t columns,
         size_t k = 0;
         while (k < depth) {
             float scale = weight_scale(task, output, first_depth + k);
-            float32x4_t vector_scale = vdupq_n_f32(scale);
             size_t end = depth - k < SCALE_BLOCK ? depth : k + SCALE_BLOCK;
-            for (; end - k >= 16; k += 16) {
+            size_t vector_end = fabsf(scale) <= FLT_MAX / 256.0f ? end : k;
+            float32x4_t vector_scale = vdupq_n_f32(scale * 256.0f);
+            for (; vector_end - k >= 16; k += 16) {
                 Values16 w = load_weight(weights + k, vector_scale);
                 vst1q_f32(row + k, w.v0);
                 vst1q_f32(row + k + 4, w.v1);
@@ -284,16 +320,18 @@ static void pack_activations(const Task *task, size_t first_row, size_t rows,
 
 static RedwoodStatus project_blas(const Task *task, size_t lane) {
     const Parameters *p = task->p;
-    size_t tiles = blas_tiles(p);
-    size_t column_tiles = ceil_div(p->outputs, BLAS_COLUMNS);
+    /* A single worker can reuse the other lanes' scratch for wider tiles. */
+    size_t block = task->lanes == 1 && p->outputs >= SINGLE_COLUMNS ? SINGLE_COLUMNS : BLAS_COLUMNS;
+    size_t tiles = blas_tiles(p, block);
+    size_t column_tiles = ceil_div(p->outputs, block);
     float *a_pack = task->scratch + lane * BLAS_WORKSPACE;
     float *b_pack = a_pack + BLAS_ROWS * BLAS_DEPTH;
-    float *c_pack = b_pack + BLAS_COLUMNS * BLAS_DEPTH;
+    float *c_pack = b_pack + block * BLAS_DEPTH;
     for (size_t tile = lane; tile < tiles; tile += task->lanes) {
         size_t row = tile / column_tiles * BLAS_ROWS;
-        size_t column = tile % column_tiles * BLAS_COLUMNS;
+        size_t column = tile % column_tiles * block;
         size_t rows = p->tokens - row < BLAS_ROWS ? p->tokens - row : BLAS_ROWS;
-        size_t columns = p->outputs - column < BLAS_COLUMNS ? p->outputs - column : BLAS_COLUMNS;
+        size_t columns = p->outputs - column < block ? p->outputs - column : block;
         size_t output = row * p->outputs + column;
         bool direct_output = p->output_dtype == REDWOOD_FP32;
         float *c = direct_output ? (float *)task->output + output : c_pack;
@@ -363,7 +401,11 @@ REDWOOD_KERNEL RedwoodStatus redwood_neon_fp8_linear(
     const RedwoodThreadPool *pool = context->thread_pool;
 #if defined(__APPLE__)
     if (blas_shape(p) && initialize_blas()) {
-        size_t tiles = blas_tiles(p);
+        if (pool->worker_count == 1) {
+            task.lanes = 1;
+            return blas(&task, 0, 0);
+        }
+        size_t tiles = blas_tiles(p, BLAS_COLUMNS);
         task.lanes = tiles < BLAS_LANES ? tiles : BLAS_LANES;
         return pool->run(pool->context, task.lanes, blas, &task);
     }

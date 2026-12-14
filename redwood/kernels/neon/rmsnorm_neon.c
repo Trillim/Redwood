@@ -312,6 +312,16 @@ static RedwoodStatus normalize(void *opaque, size_t row, size_t worker) {
     float denominator = sqrtf(sum / (float)p->width + p->eps);
     float32x4_t divisor = vdupq_n_f32(denominator);
     float32x4_t offset = vdupq_n_f32(p->weight_offset);
+    if (p->input_dtype == REDWOOD_FP32 && p->weight_dtype == REDWOOD_BF16 &&
+        p->output_dtype == REDWOOD_BF16 && p->column_stride == 1 && p->width % 4 == 0) {
+        for (size_t i = 0; i < p->width; i += 4) {
+            if ((i & 1023) == 0 && task->context->is_cancelled(task->context->cancellation_context)) return REDWOOD_CANCELLED;
+            float32x4_t weight = vaddq_f32(load4(task->weight, i, REDWOOD_BF16), offset);
+            float32x4_t value = vdivq_f32(load4(task->input, start + i, REDWOOD_FP32), divisor);
+            store4(task->output, output_start + i, REDWOOD_BF16, vmulq_f32(value, weight));
+        }
+        return REDWOOD_OK;
+    }
     column = 0;
     for (; p->width - column >= 4; column += 4) {
         if ((column & 1023) == 0 && task->context->is_cancelled(task->context->cancellation_context)) {
