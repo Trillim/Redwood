@@ -1,0 +1,193 @@
+#include "common.h"
+#include <immintrin.h>
+#define FAST __attribute__((target("avx2,fma,f16c")))
+typedef struct {
+    size_t batches;
+    size_t m;
+    size_t n;
+    size_t k;
+    size_t rank;
+    const size_t *batch_shape;
+    const size_t *a_batch_strides;
+    const size_t *b_batch_strides;
+    size_t a_row_stride;
+    size_t a_col_stride;
+    size_t b_row_stride;
+    size_t b_col_stride;
+    uint32_t a_dtype;
+    uint32_t b_dtype;
+    uint32_t out_dtype;
+    size_t a_storage_rows;
+    size_t a_storage_columns;
+    size_t b_storage_rows;
+    size_t b_storage_columns;
+} RedwoodMatmulParameters;
+
+typedef struct {
+    void *output;
+    const void *input, *weight;
+    const RedwoodMatmulParameters *p;
+    const RedwoodKernelContext *context;
+} Task;
+
+static bool floating(uint32_t dtype) { return dtype == REDWOOD_FP16 || dtype == REDWOOD_BF16 || dtype == REDWOOD_FP32; }
+static RedwoodStatus requirements(const void *parameters, size_t *inputs, size_t *outputs, size_t *scratch) {
+    const RedwoodMatmulParameters *p = parameters;
+    inputs[0] = inputs[1] = outputs[0] = *scratch = 0;
+    if (p->rank || p->batches != 1 || p->a_col_stride != 1 || p->b_row_stride != 1 || !floating(p->a_dtype) ||
+        !floating(p->b_dtype) || !floating(p->out_dtype))
+        return REDWOOD_ERROR;
+    if (!p->m || !p->n) return REDWOOD_OK;
+    if (p->m > SIZE_MAX / p->n || p->m * p->n > SIZE_MAX / redwood_itemsize(p->out_dtype)) return REDWOOD_ERROR;
+    size_t rows[] = {p->a_storage_rows, p->b_storage_rows}, columns[] = {p->a_storage_columns, p->b_storage_columns};
+    uint32_t types[] = {p->a_dtype, p->b_dtype};
+    for (size_t i = 0; i < 2; ++i) {
+        if (columns[i] && rows[i] > SIZE_MAX / redwood_itemsize(types[i]) / columns[i]) return REDWOOD_ERROR;
+        inputs[i] = rows[i] * columns[i] * redwood_itemsize(types[i]);
+    }
+    if (p->k) {
+        if (p->a_row_stride && p->m - 1 > (SIZE_MAX - p->k) / p->a_row_stride) return REDWOOD_ERROR;
+        if (p->b_col_stride && p->n - 1 > (SIZE_MAX - p->k) / p->b_col_stride) return REDWOOD_ERROR;
+        if ((p->m - 1) * p->a_row_stride + p->k > rows[0] * columns[0] ||
+            (p->n - 1) * p->b_col_stride + p->k > rows[1] * columns[1])
+            return REDWOOD_ERROR;
+    }
+    if (p->a_dtype != REDWOOD_FP16 && p->b_dtype != REDWOOD_FP16) return REDWOOD_ERROR;
+    outputs[0] = p->m * p->n * redwood_itemsize(p->out_dtype);
+    return REDWOOD_OK;
+}
+FAST static inline __attribute__((always_inline)) __m256 load8(const void *data, size_t index, uint32_t dtype) {
+    if (dtype == REDWOOD_FP32) return _mm256_loadu_ps((const float *)data + index);
+    __m128i v = _mm_loadu_si128((const __m128i *)((const uint16_t *)data + index));
+    if (dtype == REDWOOD_FP16) return _mm256_cvtph_ps(v);
+    return _mm256_castsi256_ps(_mm256_slli_epi32(_mm256_cvtepu16_epi32(v), 16));
+}
+FAST static float sum8(__m256 v) {
+    __m128 s = _mm_add_ps(_mm256_castps256_ps128(v), _mm256_extractf128_ps(v, 1));
+    s = _mm_hadd_ps(s, s);
+    return _mm_cvtss_f32(_mm_hadd_ps(s, s));
+}
+static void store(const Task *t, size_t row, size_t col, float x) {
+    RedwoodValue value = {.f = x};
+    redwood_store(t->output, row * t->p->n + col, t->p->out_dtype, value);
+}
+FAST static inline __attribute__((always_inline)) RedwoodStatus project_rows(
+    const Task *t, size_t row, size_t rows, size_t first, size_t end,
+    uint32_t input_type, uint32_t weight_type) {
+    const RedwoodMatmulParameters *p = t->p;
+    for (size_t column = first; column < end; column += 2) {
+        if (t->context->is_cancelled(t->context->cancellation_context)) return REDWOOD_CANCELLED;
+        size_t second = column + 1 < end ? column + 1 : column;
+        __m256 a0 = _mm256_setzero_ps(), a1 = a0, b0 = a0, b1 = a0, c0 = a0, c1 = a0, d0 = a0, d1 = a0;
+        size_t k = 0;
+        for (; p->k - k >= 8; k += 8) {
+            if ((k & 1023) == 0 && t->context->is_cancelled(t->context->cancellation_context)) return REDWOOD_CANCELLED;
+            __m256 w0 = load8(t->weight, column * p->b_col_stride + k, weight_type),
+                   w1 = load8(t->weight, second * p->b_col_stride + k, weight_type);
+            __m256 x = load8(t->input, row * p->a_row_stride + k, input_type);
+            a0 = _mm256_fmadd_ps(x, w0, a0);
+            a1 = _mm256_fmadd_ps(x, w1, a1);
+            if (rows > 1) {
+                x = load8(t->input, (row + 1) * p->a_row_stride + k, input_type);
+                b0 = _mm256_fmadd_ps(x, w0, b0);
+                b1 = _mm256_fmadd_ps(x, w1, b1);
+            }
+            if (rows > 2) {
+                x = load8(t->input, (row + 2) * p->a_row_stride + k, input_type);
+                c0 = _mm256_fmadd_ps(x, w0, c0);
+                c1 = _mm256_fmadd_ps(x, w1, c1);
+            }
+            if (rows > 3) {
+                x = load8(t->input, (row + 3) * p->a_row_stride + k, input_type);
+                d0 = _mm256_fmadd_ps(x, w0, d0);
+                d1 = _mm256_fmadd_ps(x, w1, d1);
+            }
+        }
+        float sums[4][2] = {{sum8(a0), sum8(a1)}, {sum8(b0), sum8(b1)}, {sum8(c0), sum8(c1)}, {sum8(d0), sum8(d1)}};
+        for (; k < p->k; ++k)
+            for (size_t r = 0; r < rows; ++r) {
+                float x = redwood_load(t->input, (row + r) * p->a_row_stride + k, input_type).f;
+                sums[r][0] += x * redwood_load(t->weight, column * p->b_col_stride + k, weight_type).f;
+                sums[r][1] += x * redwood_load(t->weight, second * p->b_col_stride + k, weight_type).f;
+            }
+        for (size_t r = 0; r < rows; ++r) {
+            store(t, row + r, column, sums[r][0]);
+            if (second != column) store(t, row + r, second, sums[r][1]);
+        }
+    }
+    return REDWOOD_OK;
+}
+
+FAST static RedwoodStatus project(void *opaque, size_t tile, size_t worker) {
+    (void)worker;
+    const Task *t = opaque;
+    const RedwoodMatmulParameters *p = t->p;
+    size_t tiles = p->n / 64 + (p->n % 64 != 0), row = tile / tiles * 4, first = tile % tiles * 64;
+    size_t rows = p->m - row < 4 ? p->m - row : 4, end = p->n - first < 64 ? p->n : first + 64;
+    return project_rows(t, row, rows, first, end, p->a_dtype, p->b_dtype);
+}
+
+REDWOOD_KERNEL RedwoodStatus redwood_x86_dense_avx2_f16c(void *const *outputs, const void *const *inputs, void *scratch,
+                                                    const void *parameters, const RedwoodKernelContext *context) {
+    const RedwoodMatmulParameters *p = parameters;
+    if (context->is_cancelled(context->cancellation_context)) return REDWOOD_CANCELLED;
+    if (!p->m || !p->n) return REDWOOD_OK;
+    (void)scratch;
+    Task task = {outputs[0], inputs[0], inputs[1], p, context};
+    size_t rows = p->m / 4 + (p->m % 4 != 0), tiles = p->n / 64 + (p->n % 64 != 0);
+    return context->thread_pool->run(context->thread_pool->context, rows * tiles, project, &task);
+}
+REDWOOD_KERNEL const char *redwood_x86_dense_avx2_f16c_rdl(void) {
+    return "from redwood.rdl import *\n"
+           "from redwood.compiler.kernels.bindings import _linear\n"
+           "def bind(context):\n"
+           "    if context.inputs['x'].dtype != 'fp16' and context.inputs['weight'].dtype != 'fp16':\n"
+           "        raise ValueError('requires an FP16 operand')\n"
+           "    return _linear(context)\n"
+           "def pattern(x: Tensor, weight: Tensor) -> tuple[Tensor, ...]:\n"
+           "    return (Linear(x, weight),)\n";
+}
+REDWOOD_KERNEL const RedwoodParameterSchema *redwood_x86_dense_avx2_f16c_parameters(void) {
+    static const RedwoodParameter fields[] = {
+        {"batches", "size_t", offsetof(RedwoodMatmulParameters, batches), NULL},
+        {"m", "size_t", offsetof(RedwoodMatmulParameters, m), NULL},
+        {"n", "size_t", offsetof(RedwoodMatmulParameters, n), NULL},
+        {"k", "size_t", offsetof(RedwoodMatmulParameters, k), NULL},
+        {"rank", "size_t", offsetof(RedwoodMatmulParameters, rank), NULL},
+        {"batch_shape", "size_t", offsetof(RedwoodMatmulParameters, batch_shape), "rank"},
+        {"a_batch_strides", "size_t", offsetof(RedwoodMatmulParameters, a_batch_strides), "rank"},
+        {"b_batch_strides", "size_t", offsetof(RedwoodMatmulParameters, b_batch_strides), "rank"},
+        {"a_row_stride", "size_t", offsetof(RedwoodMatmulParameters, a_row_stride), NULL},
+        {"a_col_stride", "size_t", offsetof(RedwoodMatmulParameters, a_col_stride), NULL},
+        {"b_row_stride", "size_t", offsetof(RedwoodMatmulParameters, b_row_stride), NULL},
+        {"b_col_stride", "size_t", offsetof(RedwoodMatmulParameters, b_col_stride), NULL},
+        {"a_dtype", "uint32_t", offsetof(RedwoodMatmulParameters, a_dtype), NULL},
+        {"b_dtype", "uint32_t", offsetof(RedwoodMatmulParameters, b_dtype), NULL},
+        {"out_dtype", "uint32_t", offsetof(RedwoodMatmulParameters, out_dtype), NULL},
+        {"a_storage_rows", "size_t", offsetof(RedwoodMatmulParameters, a_storage_rows), NULL},
+        {"a_storage_columns", "size_t", offsetof(RedwoodMatmulParameters, a_storage_columns), NULL},
+        {"b_storage_rows", "size_t", offsetof(RedwoodMatmulParameters, b_storage_rows), NULL},
+        {"b_storage_columns", "size_t", offsetof(RedwoodMatmulParameters, b_storage_columns), NULL}};
+    static const size_t inputs[] = {1, 1};
+    static const size_t outputs[] = {1};
+    static const RedwoodParameterSchema schema = {sizeof(RedwoodMatmulParameters),
+                                                  REDWOOD_ALIGNOF(RedwoodMatmulParameters),
+                                                  sizeof(fields) / sizeof(fields[0]),
+                                                  fields,
+                                                  2,
+                                                  1,
+                                                  requirements,
+                                                  NULL,
+                                                  inputs,
+                                                  outputs,
+                                                  REDWOOD_ALIGNOF(float)};
+    return &schema;
+}
+
+REDWOOD_KERNEL const RedwoodCapabilities *redwood_x86_dense_avx2_f16c_capabilities(void) {
+    static const RedwoodCapabilities caps = {
+        REDWOOD_KERNEL_ABI_VERSION,
+        REDWOOD_CAP_X86_AVX2 | REDWOOD_CAP_X86_FMA | REDWOOD_CAP_X86_F16C | REDWOOD_CAP_LIBM
+    };
+    return &caps;
+}
