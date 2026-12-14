@@ -40,6 +40,27 @@ static inline void write_result(
     else reinterpret_cast<device ushort *>(output)[index] = round_bf16(value);
 }
 
+#if __METAL_VERSION__ >= 310
+template <typename T>
+kernel void project_wide(
+    device const T *x [[buffer(0)]], device const bfloat4 *w [[buffer(1)]],
+    device uchar *out [[buffer(2)]], constant Projection &p [[buffer(3)]],
+    uint tid [[thread_position_in_grid]], uint lane [[thread_index_in_simdgroup]]
+) {
+    uint col = tid / 32, k = p.k / 4, offset = col * k;
+    float sum = 0;
+    #pragma clang loop unroll_count(4)
+    for (uint i = lane; i < k; i += 32) {
+        sum += dot(float4(x[i]), float4(w[offset + i]));
+    }
+    sum = simd_sum(sum);
+    if (!lane) write_result(out, p, 0, col, sum);
+}
+
+template [[host_name("wide_bf16")]] kernel decltype(project_wide<bfloat4>) project_wide<bfloat4>;
+template [[host_name("wide_fp32")]] kernel decltype(project_wide<float4>) project_wide<float4>;
+#endif
+
 template <bool split>
 kernel void project_vector(
     device const uchar *x [[buffer(0)]], device const uchar *w [[buffer(1)]],
@@ -85,17 +106,19 @@ static inline float4 load_tile(
     return result;
 }
 
-template <bool aligned_bf16>
+template <bool aligned_bf16, typename A = float, typename B = float>
 kernel void project_matrix(
     device const uchar *x [[buffer(0)]], device const uchar *w [[buffer(1)]],
     device uchar *out [[buffer(2)]], constant Projection &p [[buffer(3)]],
     uint2 group [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
     uint simd [[simdgroup_index_in_threadgroup]]
 ) {
-    constexpr uint tm = 64, tn = 32, depth = 16, stride = 20;
-    threadgroup float memory[tm * tn];
-    auto left = memory;
-    auto right = memory + tm * stride;
+    constexpr bool native = sizeof(B) == 2;
+    constexpr uint tm = 64, tn = 32;
+    constexpr uint depth = sizeof(A) == 2 ? 32 : 16, stride = native ? depth : 20;
+    constexpr uint buffers = native ? 2 : 1;
+    alignas(16) threadgroup A a_tiles[buffers][tm * stride];
+    alignas(16) threadgroup B b_tiles[buffers][tn * stride];
     uint m = group.y * tm, n = group.x * tn;
     uint row = (simd / 2) * (tm / 2), col = (simd % 2) * (tn / 2);
     simdgroup_float8x8 sum[tm / 16][tn / 16];
@@ -103,31 +126,47 @@ kernel void project_matrix(
         for (uint j = 0; j < tn / 16; ++j) sum[i][j] = simdgroup_float8x8(0);
     }
 
-    // Each SIMD group updates a quadrant of the shared tile.
+    // Alternate tiles so the next load can overlap the previous multiply.
     for (uint k = 0; k < p.k; k += depth) {
-        for (uint pos = tid * 4; pos < tm * depth; pos += 128 * 4) {
-            uint r = pos / depth, t = pos % depth;
-            *reinterpret_cast<threadgroup float4 *>(left + r * stride + t) =
-                aligned_bf16 ? (m + r < p.m ? load_four(x, size_t(m + r) * p.a_row + k + t, BFloat) : 0)
-                             : load_tile(x, m + r, k + t, p.m, p.k, p.input, p.a_row, p.a_col);
-        }
-        for (uint pos = tid * 4; pos < tn * depth; pos += 128 * 4) {
-            uint r = pos / depth, t = pos % depth;
-            *reinterpret_cast<threadgroup float4 *>(right + r * stride + t) =
-                aligned_bf16 ? load_four(w, size_t(n + r) * p.b_col + k + t, BFloat)
-                             : load_tile(w, n + r, k + t, p.n, p.k, p.weight, p.b_col, p.b_row);
+        auto left = a_tiles[k / depth % buffers];
+        auto right = b_tiles[k / depth % buffers];
+        if (native) {
+            constexpr uint aw = depth * tm / 128, bw = depth * tn / 128;
+            uint ar = tid / (depth / aw), ac = tid * aw % depth;
+            uint br = tid / (depth / bw), bc = tid * bw % depth;
+            size_t ai = size_t(min(m + ar, p.m - 1)) * p.a_row + k + ac;
+            size_t bi = size_t(min(n + br, p.n - 1)) * p.b_col + k + bc;
+            auto a = reinterpret_cast<device const packed_vec<A, 4> *>(x + ai * sizeof(A));
+            auto b = reinterpret_cast<device const packed_vec<B, 4> *>(w + bi * sizeof(B));
+            auto dst_a = reinterpret_cast<threadgroup vec<A, 4> *>(left + ar * stride + ac);
+            auto dst_b = reinterpret_cast<threadgroup vec<B, 4> *>(right + br * stride + bc);
+            for (uint i = 0; i < aw / 4; ++i) dst_a[i] = a[i];
+            for (uint i = 0; i < bw / 4; ++i) dst_b[i] = b[i];
+        } else {
+            for (uint pos = tid * 4; pos < tm * depth; pos += 128 * 4) {
+                uint r = pos / depth, t = pos % depth;
+                *reinterpret_cast<threadgroup float4 *>(left + r * stride + t) =
+                    aligned_bf16 ? load_four(x, size_t(min(m + r, p.m - 1)) * p.a_row + k + t, BFloat)
+                                 : load_tile(x, m + r, k + t, p.m, p.k, p.input, p.a_row, p.a_col);
+            }
+            for (uint pos = tid * 4; pos < tn * depth; pos += 128 * 4) {
+                uint r = pos / depth, t = pos % depth;
+                *reinterpret_cast<threadgroup float4 *>(right + r * stride + t) =
+                    aligned_bf16 ? load_four(w, size_t(min(n + r, p.n - 1)) * p.b_col + k + t, BFloat)
+                                 : load_tile(w, n + r, k + t, p.n, p.k, p.weight, p.b_col, p.b_row);
+            }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
         #pragma clang loop unroll(full)
         for (uint d = 0; d < depth; d += 8) {
-            simdgroup_float8x8 b[tn / 16];
+            simdgroup_matrix<B, 8, 8> b[tn / 16];
             #pragma clang loop unroll(full)
             for (uint j = 0; j < tn / 16; ++j) {
                 simdgroup_load(b[j], right + (col + j * 8) * stride + d, stride, ulong2(0), true);
             }
             #pragma clang loop unroll(full)
             for (uint i = 0; i < tm / 16; ++i) {
-                simdgroup_float8x8 a;
+                simdgroup_matrix<A, 8, 8> a;
                 simdgroup_load(a, left + (row + i * 8) * stride + d, stride);
                 #pragma clang loop unroll(full)
                 for (uint j = 0; j < tn / 16; ++j) {
@@ -135,29 +174,37 @@ kernel void project_matrix(
                 }
             }
         }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (!native) threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 
+    // Each Apple GPU lane owns two adjacent columns in the 8 x 8 fragment.
+    uint lane = tid % 32;
+    row += m + ((lane & 16) >> 2) + ((lane >> 1) & 3);
+    col += n + ((lane & 8) >> 1) + ((lane & 1) << 1);
     for (uint i = 0; i < tm / 16; ++i) {
         for (uint j = 0; j < tn / 16; ++j) {
-            simdgroup_store(sum[i][j], memory + (row + i * 8) * tn + col + j * 8, tn);
+            uint r = row + i * 8, c = col + j * 8;
+            for (uint l = 0; l < 2; ++l) {
+                if (r < p.m && c + l < p.n) write_result(out, p, r, c + l, sum[i][j].thread_elements()[l]);
+            }
         }
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    for (uint i = tid; i < tm * tn; i += 128) {
-        uint r = m + i / tn, c = n + i % tn;
-        if (r < p.m && c < p.n) write_result(out, p, r, c, memory[i]);
     }
 }
 
 template [[host_name("project_matrix")]] kernel decltype(project_matrix<false>) project_matrix<false>;
+#if __METAL_VERSION__ >= 310
+template [[host_name("project_bf16")]] kernel decltype(project_matrix<true, bfloat, bfloat>) project_matrix<true, bfloat, bfloat>;
+template [[host_name("project_mixed")]] kernel decltype(project_matrix<true, float, bfloat>) project_matrix<true, float, bfloat>;
+#else
 template [[host_name("project_bf16")]] kernel decltype(project_matrix<true>) project_matrix<true>;
+#endif
 
 #else
 
 #include "common.h"
 
 REDWOOD_METAL_LIBRARY(redwood_metal_linear);
+REDWOOD_METAL_LIBRARY(redwood_metal_linear_v31);
 
 typedef struct {
     size_t m, n, k;
@@ -212,6 +259,15 @@ REDWOOD_KERNEL RedwoodStatus redwood_metal_linear(
     };
     bool contiguous_k = p->a_col_stride == 1 && p->b_row_stride == 1;
     if (contiguous_k && p->m <= 4 && p->n <= UINT32_MAX / 256) {
+        if (p->m == 1 && p->n >= 16384 && p->b_col_stride == p->k && p->k % 4 == 0 &&
+            p->n * p->k <= UINT32_MAX && p->b_dtype == REDWOOD_BF16 && p->a_dtype != REDWOOD_FP16 &&
+            (((uintptr_t)inputs[0] | (uintptr_t)inputs[1]) & 15) == 0) {
+            if (__builtin_available(macOS 14.0, *)) {
+                const RedwoodMetalGrid grid = {{p->n * 32, 1, 1}, {128, 1, 1}};
+                const char *entry = p->a_dtype == REDWOOD_BF16 ? "wide_bf16" : "wide_fp32";
+                return REDWOOD_METAL_DISPATCH(context, redwood_metal_linear_v31, entry, bindings, grid);
+            }
+        }
         // Split long reductions across SIMD groups when output parallelism is limited.
         size_t width = 32;
         if (p->n < 16384 && p->k >= 2048) {
@@ -226,6 +282,12 @@ REDWOOD_KERNEL RedwoodStatus redwood_metal_linear(
     };
     bool aligned_bf16 = contiguous_k && p->a_dtype == REDWOOD_BF16 && p->b_dtype == REDWOOD_BF16 &&
         p->k % 16 == 0 && p->n % 32 == 0;
+    if (contiguous_k && p->a_dtype != REDWOOD_FP16 && p->b_dtype == REDWOOD_BF16 && p->k % 32 == 0) {
+        if (__builtin_available(macOS 14.0, *)) {
+            const char *entry = p->a_dtype == REDWOOD_BF16 ? "project_bf16" : "project_mixed";
+            return REDWOOD_METAL_DISPATCH(context, redwood_metal_linear_v31, entry, bindings, grid);
+        }
+    }
     const char *name = aligned_bf16 ? "project_bf16" : "project_matrix";
     return REDWOOD_METAL_DISPATCH(context, redwood_metal_linear, name, bindings, grid);
 }

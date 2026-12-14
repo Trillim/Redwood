@@ -91,7 +91,7 @@ static inline float4 load_tile(
     return result;
 }
 
-template <bool aligned_bf16>
+template <bool aligned_bf16, typename A = float, typename B = float, uint tm = 64, uint tn = 32>
 kernel void project_matrix(
     device const uchar *x [[buffer(0)]], device const uchar *w [[buffer(1)]],
     device uchar *out [[buffer(2)]], constant Projection &p [[buffer(3)]],
@@ -99,10 +99,11 @@ kernel void project_matrix(
     uint2 group [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
     uint simd [[simdgroup_index_in_threadgroup]]
 ) {
-    constexpr uint tm = 64, tn = 32, depth = 16, stride = 20;
-    threadgroup float memory[tm * tn];
-    auto left = memory;
-    auto right = memory + tm * stride;
+    constexpr bool native = sizeof(B) == 2;
+    constexpr uint depth = sizeof(A) == 2 ? 32 : 16, stride = native ? depth : 20;
+    constexpr uint buffers = native ? 2 : 1;
+    alignas(16) threadgroup A a_tiles[buffers][tm * stride];
+    alignas(16) threadgroup B b_tiles[buffers][tn * stride];
     uint m = group.y * tm, n = group.x * tn;
     uint row = (simd / 2) * (tm / 2), col = (simd % 2) * (tn / 2);
     simdgroup_float8x8 sum[tm / 16][tn / 16];
@@ -110,31 +111,47 @@ kernel void project_matrix(
         for (uint j = 0; j < tn / 16; ++j) sum[i][j] = simdgroup_float8x8(0);
     }
 
-    // Each SIMD group updates a quadrant of the shared tile.
+    // Alternate tiles so the next load can overlap the previous multiply.
     for (uint k = 0; k < p.k; k += depth) {
-        for (uint pos = tid * 4; pos < tm * depth; pos += 128 * 4) {
-            uint r = pos / depth, t = pos % depth;
-            *reinterpret_cast<threadgroup float4 *>(left + r * stride + t) =
-                aligned_bf16 ? (m + r < p.m ? load_four(x, size_t(m + r) * p.a_row + k + t, BFloat) : 0)
-                             : load_tile(x, m + r, k + t, p.m, p.k, p.input, p.a_row, p.a_col);
-        }
-        for (uint pos = tid * 4; pos < tn * depth; pos += 128 * 4) {
-            uint r = pos / depth, t = pos % depth;
-            *reinterpret_cast<threadgroup float4 *>(right + r * stride + t) =
-                aligned_bf16 ? load_four(w, size_t(n + r) * p.b_col + k + t, BFloat)
-                             : load_tile(w, n + r, k + t, p.n, p.k, p.weight, p.b_col, p.b_row);
+        auto left = a_tiles[k / depth % buffers];
+        auto right = b_tiles[k / depth % buffers];
+        if (native) {
+            constexpr uint aw = depth * tm / 128, bw = depth * tn / 128;
+            uint ar = tid / (depth / aw), ac = tid * aw % depth;
+            uint br = tid / (depth / bw), bc = tid * bw % depth;
+            size_t ai = size_t(min(m + ar, p.m - 1)) * p.a_row + k + ac;
+            size_t bi = size_t(min(n + br, p.n - 1)) * p.b_col + k + bc;
+            auto a = reinterpret_cast<device const packed_vec<A, 4> *>(x + ai * sizeof(A));
+            auto b = reinterpret_cast<device const packed_vec<B, 4> *>(w + bi * sizeof(B));
+            auto dst_a = reinterpret_cast<threadgroup vec<A, 4> *>(left + ar * stride + ac);
+            auto dst_b = reinterpret_cast<threadgroup vec<B, 4> *>(right + br * stride + bc);
+            for (uint i = 0; i < aw / 4; ++i) dst_a[i] = a[i];
+            for (uint i = 0; i < bw / 4; ++i) dst_b[i] = b[i];
+        } else {
+            for (uint pos = tid * 4; pos < tm * depth; pos += 128 * 4) {
+                uint r = pos / depth, t = pos % depth;
+                *reinterpret_cast<threadgroup float4 *>(left + r * stride + t) =
+                    aligned_bf16 ? load_four(x, size_t(min(m + r, p.m - 1)) * p.a_row + k + t, BFloat)
+                                 : load_tile(x, m + r, k + t, p.m, p.k, p.input, p.a_row, p.a_col);
+            }
+            for (uint pos = tid * 4; pos < tn * depth; pos += 128 * 4) {
+                uint r = pos / depth, t = pos % depth;
+                *reinterpret_cast<threadgroup float4 *>(right + r * stride + t) =
+                    aligned_bf16 ? load_four(w, size_t(min(n + r, p.n - 1)) * p.b_col + k + t, BFloat)
+                                 : load_tile(w, n + r, k + t, p.n, p.k, p.weight, p.b_col, p.b_row);
+            }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
         #pragma clang loop unroll(full)
         for (uint d = 0; d < depth; d += 8) {
-            simdgroup_float8x8 b[tn / 16];
+            simdgroup_matrix<B, 8, 8> b[tn / 16];
             #pragma clang loop unroll(full)
             for (uint j = 0; j < tn / 16; ++j) {
                 simdgroup_load(b[j], right + (col + j * 8) * stride + d, stride, ulong2(0), true);
             }
             #pragma clang loop unroll(full)
             for (uint i = 0; i < tm / 16; ++i) {
-                simdgroup_float8x8 a;
+                simdgroup_matrix<A, 8, 8> a;
                 simdgroup_load(a, left + (row + i * 8) * stride + d, stride);
                 #pragma clang loop unroll(full)
                 for (uint j = 0; j < tn / 16; ++j) {
@@ -142,29 +159,40 @@ kernel void project_matrix(
                 }
             }
         }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (!native) threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 
+    // Each Apple GPU lane owns two adjacent columns in the 8 x 8 fragment.
+    uint lane = tid % 32;
+    row += m + ((lane & 16) >> 2) + ((lane >> 1) & 3);
+    col += n + ((lane & 8) >> 1) + ((lane & 1) << 1);
     for (uint i = 0; i < tm / 16; ++i) {
         for (uint j = 0; j < tn / 16; ++j) {
-            simdgroup_store(sum[i][j], memory + (row + i * 8) * tn + col + j * 8, tn);
+            uint r = row + i * 8, c = col + j * 8;
+            for (uint l = 0; l < 2; ++l) {
+                if (r < p.m && c + l < p.n) write_result(out, p, r, c + l, sum[i][j].thread_elements()[l], bias);
+            }
         }
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    for (uint i = tid; i < tm * tn; i += 128) {
-        uint r = m + i / tn, c = n + i % tn;
-        if (r < p.m && c < p.n) write_result(out, p, r, c, memory[i], bias);
     }
 }
 
 template [[host_name("project_matrix")]] kernel decltype(project_matrix<false>) project_matrix<false>;
+#if __METAL_VERSION__ >= 310
+template [[host_name("project_bf16")]] kernel decltype(project_matrix<true, bfloat, bfloat>) project_matrix<true, bfloat, bfloat>;
+template [[host_name("project_wide")]]
+kernel decltype(project_matrix<true, bfloat, bfloat, 64, 64>) project_matrix<true, bfloat, bfloat, 64, 64>;
+template [[host_name("project_small")]] kernel decltype(project_matrix<true, bfloat, bfloat, 32>) project_matrix<true, bfloat, bfloat, 32>;
+template [[host_name("project_mixed")]] kernel decltype(project_matrix<true, float, bfloat>) project_matrix<true, float, bfloat>;
+#else
 template [[host_name("project_bf16")]] kernel decltype(project_matrix<true>) project_matrix<true>;
+#endif
 
 #else
 
 #include "common.h"
 
 REDWOOD_METAL_LIBRARY(redwood_metal_linear_bias);
+REDWOOD_METAL_LIBRARY(redwood_metal_linear_bias_v31);
 
 typedef struct {
     size_t m, n, k;
@@ -240,26 +268,51 @@ REDWOOD_KERNEL RedwoodStatus redwood_metal_linear_bias(
         const char *name = width == 32 ? "project_vector" : "project_split";
         return REDWOOD_METAL_DISPATCH(context, redwood_metal_linear_bias, name, bindings, grid);
     }
-    const RedwoodMetalGrid grid = {
+    RedwoodMetalGrid grid = {
         {((p->n + 31) / 32) * 128, (p->m + 63) / 64, 1}, {128, 1, 1}
     };
     bool aligned_bf16 = contiguous_k && p->a_dtype == REDWOOD_BF16 && p->b_dtype == REDWOOD_BF16 &&
         p->k % 16 == 0 && p->n % 32 == 0;
+    if (contiguous_k && p->a_dtype != REDWOOD_FP16 && p->b_dtype == REDWOOD_BF16 && p->k % 32 == 0) {
+        if (__builtin_available(macOS 14.0, *)) {
+            const char *entry = p->a_dtype == REDWOOD_BF16 ? "project_bf16" : "project_mixed";
+            // Smaller row tiles expose more parallelism when there are few threadgroups.
+            if (p->a_dtype == REDWOOD_BF16 && grid.threads[0] * grid.threads[1] <= 1024 * 128) {
+                entry = "project_small";
+                grid.threads[1] = (p->m + 31) / 32;
+            } else if (p->a_dtype == REDWOOD_BF16 && p->m >= 16384 && grid.threads[0] * grid.threads[1] >= 32768 * 128) {
+                entry = "project_wide";
+                grid.threads[0] = (p->n + 63) / 64 * 128;
+            }
+            return REDWOOD_METAL_DISPATCH(context, redwood_metal_linear_bias_v31, entry, bindings, grid);
+        }
+    }
     const char *name = aligned_bf16 ? "project_bf16" : "project_matrix";
     return REDWOOD_METAL_DISPATCH(context, redwood_metal_linear_bias, name, bindings, grid);
 }
 
 REDWOOD_KERNEL const char *redwood_metal_linear_bias_rdl(void) {
-    return "from redwood.rdl import Linear, Tensor\n"
+    return "from redwood.rdl import Add, Cast, Linear, Tensor\n"
            "from redwood.compiler.kernels.bindings import _linear, _DTYPE_IDS, _contiguous_strides\n"
            "from redwood.compiler.passes.infer import _promote\n"
            "def pattern(x: Tensor, weight: Tensor, bias: Tensor) -> tuple[Tensor, ...]:\n"
            "    return (Linear(x, weight, bias=bias),)\n"
+           "def with_residual(x: Tensor, weight: Tensor, residual: Tensor) -> tuple[Tensor, ...]:\n"
+           "    return (Add(residual, Cast(Linear(x, weight), 'bf16')),)\n"
+           "pattern_variants = {with_residual: ('x', 'weight', 'residual')}\n"
            "def bind(context):\n"
            "    for tensor in context.inputs.values():\n"
            "        if tensor.dtype not in ('bf16', 'fp16', 'fp32'):\n"
            "            raise ValueError('Metal Linear requires floating tensors')\n"
-           "    x, weight, bias = (context.inputs[key] for key in ('x', 'weight', 'bias'))\n"
+           "    x, weight = context.inputs['x'], context.inputs['weight']\n"
+           "    linear_dtype = _promote(x.dtype, weight.dtype)\n"
+           "    if 'residual' in context.inputs:\n"
+           "        if x.dtype != 'fp32' or weight.dtype != 'bf16':\n"
+           "            raise ValueError('expected FP32 activations and BF16 weights')\n"
+           "        bias = context.inputs['residual']\n"
+           "        linear_dtype = 'bf16'\n"
+           "    else:\n"
+           "        bias = context.inputs['bias']\n"
            "    params = _linear(context)\n"
            "    strides = bias.strides or _contiguous_strides(bias.shape)\n"
            "    if bias.shape == weight.shape[:1]:\n"
@@ -269,7 +322,7 @@ REDWOOD_KERNEL const char *redwood_metal_linear_bias_rdl(void) {
            "    else:\n"
            "        raise ValueError('expected a channel vector or residual matrix')\n"
            "    params['bias_dtype'] = _DTYPE_IDS[bias.dtype]\n"
-           "    params['linear_dtype'] = _DTYPE_IDS[_promote(x.dtype, weight.dtype)]\n"
+           "    params['linear_dtype'] = _DTYPE_IDS[linear_dtype]\n"
            "    params['bias_stride'] = strides[-1]\n"
            "    return {k: v for k, v in params.items() if k.endswith(('_stride', '_dtype')) or k in ('m', 'n', 'k')}\n";
 }
