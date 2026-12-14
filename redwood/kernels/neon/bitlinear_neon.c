@@ -1,43 +1,6 @@
 #include "common.h"
 #include <arm_neon.h>
 #include <math.h>
-#include <stdatomic.h>
-#if defined(__APPLE__)
-#include <sys/sysctl.h>
-#elif defined(__linux__)
-#include <sys/auxv.h>
-#endif
-
-#if defined(__apple_build_version__) && __clang_major__ <= 17
-/* Apple's older assembly printer drops operands on optional ARM instructions. */
-__asm__(
-    ".irp reg,0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31\n"
-    ".set redwood_asm_v\\reg,\\reg\n"
-    ".endr\n"
-);
-#define DOTPROD
-#define I8MM
-static inline int32x4_t dot_product(int32x4_t sum, int8x16_t a, int8x16_t b) {
-    __asm__ volatile(".inst 0x4e809400 | redwood_asm_%0 | (redwood_asm_%1 << 5) | (redwood_asm_%2 << 16)"
-        : "+w"(sum) : "w"(a), "w"(b));
-    return sum;
-}
-
-#else
-/* Assembly is rebuilt with baseline flags after function target attributes vanish. */
-__asm__(".arch armv8.6-a+dotprod+i8mm");
-#if defined(__clang__)
-#define DOTPROD __attribute__((target("dotprod")))
-#define I8MM __attribute__((target("i8mm")))
-#else
-#define DOTPROD __attribute__((target("+dotprod")))
-#define I8MM __attribute__((target("+i8mm")))
-#endif
-DOTPROD static inline int32x4_t dot_product(int32x4_t sum, int8x16_t a, int8x16_t b) {
-    return vdotq_s32(sum, a, b);
-}
-
-#endif
 
 typedef struct {
     size_t tokens, width, outputs;
@@ -53,38 +16,6 @@ typedef struct {
     float gamma;
     const RedwoodKernelContext *context;
 } Task;
-
-static unsigned features(void) {
-    static atomic_uint cached;
-    unsigned value = atomic_load_explicit(&cached, memory_order_relaxed);
-    if (value) {
-        return value;
-    }
-    value = 1;
-#if defined(__APPLE__)
-    int enabled = 0;
-    size_t size = sizeof(enabled);
-    if (sysctlbyname("hw.optional.arm.FEAT_DotProd", &enabled, &size, NULL, 0) == 0 && enabled) {
-        value |= 2;
-    }
-    enabled = 0;
-    size = sizeof(enabled);
-    if (sysctlbyname("hw.optional.arm.FEAT_I8MM", &enabled, &size, NULL, 0) == 0 && enabled) {
-        value |= 4;
-    }
-#elif defined(__linux__) && defined(__aarch64__)
-    if (getauxval(AT_HWCAP) & (1UL << 20)) {
-        value |= 2;
-    }
-    if (getauxval(AT_HWCAP2) & (1UL << 13)) {
-        value |= 4;
-    }
-#elif defined(__ARM_FEATURE_DOTPROD)
-    value |= 2;
-#endif
-    atomic_store_explicit(&cached, value, memory_order_relaxed);
-    return value;
-}
 
 typedef struct {
     size_t tokens, width, outputs;
@@ -387,207 +318,6 @@ static RedwoodStatus project_neon(void *opaque, size_t tile, size_t worker) {
     return REDWOOD_OK;
 }
 
-DOTPROD static RedwoodStatus project_dotprod(void *opaque, size_t tile, size_t worker) {
-    (void)worker;
-    const Task *task = opaque;
-    const Parameters *p = task->p;
-    size_t tiles = (p->outputs + task->columns - 1) / task->columns;
-    size_t row = tile / tiles * 4;
-    size_t rows = p->tokens - row < 4 ? p->tokens - row : 4;
-    size_t first = tile % tiles * task->columns;
-    size_t end = p->outputs - first < task->columns ? p->outputs : first + task->columns;
-    size_t stride = (p->width / 128 + (p->width % 128 != 0)) * 32;
-    const int8_t *x0 = task->input + row * p->width;
-    const int8_t *x1 = rows > 1 ? x0 + p->width : x0;
-    const int8_t *x2 = rows > 2 ? x1 + p->width : x0;
-    const int8_t *x3 = rows > 3 ? x2 + p->width : x0;
-    const uint8x16_t mask = vdupq_n_u8(3);
-    const int8x16_t one = vdupq_n_s8(1);
-    for (size_t column = first; column < end; column += 2) {
-        if (task->context->is_cancelled(task->context->cancellation_context)) {
-            return REDWOOD_CANCELLED;
-        }
-        size_t second = column + 1 < end ? column + 1 : column;
-        const uint8_t *w0 = (const uint8_t *)task->weight + column * stride;
-        const uint8_t *w1 = (const uint8_t *)task->weight + second * stride;
-        int32x4_t s00 = vdupq_n_s32(0), s01 = s00, s10 = s00, s11 = s00;
-        int32x4_t s20 = s00, s21 = s00, s30 = s00, s31 = s00;
-        uint8x16_t invalid = vdupq_n_u8(0);
-        size_t k = 0;
-        for (; k + 128 <= p->width; k += 128) {
-            if ((k & 4095) == 0 && task->context->is_cancelled(task->context->cancellation_context)) {
-                return REDWOOD_CANCELLED;
-            }
-            for (size_t half = 0; half < 32; half += 16) {
-                uint8x16_t p0 = vld1q_u8(w0 + k / 4 + half);
-                uint8x16_t p1 = vld1q_u8(w1 + k / 4 + half);
-                invalid = vorrq_u8(invalid, vandq_u8(p0, vshrq_n_u8(p0, 1)));
-                invalid = vorrq_u8(invalid, vandq_u8(p1, vshrq_n_u8(p1, 1)));
-                int8x16_t b00 = vsubq_s8(vreinterpretq_s8_u8(vandq_u8(vshrq_n_u8(p0, 6), mask)), one);
-                int8x16_t b01 = vsubq_s8(vreinterpretq_s8_u8(vandq_u8(vshrq_n_u8(p1, 6), mask)), one);
-                int8x16_t b10 = vsubq_s8(vreinterpretq_s8_u8(vandq_u8(vshrq_n_u8(p0, 4), mask)), one);
-                int8x16_t b11 = vsubq_s8(vreinterpretq_s8_u8(vandq_u8(vshrq_n_u8(p1, 4), mask)), one);
-                int8x16_t b20 = vsubq_s8(vreinterpretq_s8_u8(vandq_u8(vshrq_n_u8(p0, 2), mask)), one);
-                int8x16_t b21 = vsubq_s8(vreinterpretq_s8_u8(vandq_u8(vshrq_n_u8(p1, 2), mask)), one);
-                int8x16_t b30 = vsubq_s8(vreinterpretq_s8_u8(vandq_u8(p0, mask)), one);
-                int8x16_t b31 = vsubq_s8(vreinterpretq_s8_u8(vandq_u8(p1, mask)), one);
-                int8x16_t a0 = vld1q_s8(x0 + k + half + 0);
-                s00 = dot_product(s00, a0, b00);
-                s01 = dot_product(s01, a0, b01);
-                int8x16_t a1 = vld1q_s8(x0 + k + half + 32);
-                s00 = dot_product(s00, a1, b10);
-                s01 = dot_product(s01, a1, b11);
-                int8x16_t a2 = vld1q_s8(x0 + k + half + 64);
-                s00 = dot_product(s00, a2, b20);
-                s01 = dot_product(s01, a2, b21);
-                int8x16_t a3 = vld1q_s8(x0 + k + half + 96);
-                s00 = dot_product(s00, a3, b30);
-                s01 = dot_product(s01, a3, b31);
-                if (rows > 1) {
-                    int8x16_t a0 = vld1q_s8(x1 + k + half + 0);
-                    s10 = dot_product(s10, a0, b00);
-                    s11 = dot_product(s11, a0, b01);
-                    int8x16_t a1 = vld1q_s8(x1 + k + half + 32);
-                    s10 = dot_product(s10, a1, b10);
-                    s11 = dot_product(s11, a1, b11);
-                    int8x16_t a2 = vld1q_s8(x1 + k + half + 64);
-                    s10 = dot_product(s10, a2, b20);
-                    s11 = dot_product(s11, a2, b21);
-                    int8x16_t a3 = vld1q_s8(x1 + k + half + 96);
-                    s10 = dot_product(s10, a3, b30);
-                    s11 = dot_product(s11, a3, b31);
-                }
-                if (rows > 2) {
-                    int8x16_t a0 = vld1q_s8(x2 + k + half + 0);
-                    s20 = dot_product(s20, a0, b00);
-                    s21 = dot_product(s21, a0, b01);
-                    int8x16_t a1 = vld1q_s8(x2 + k + half + 32);
-                    s20 = dot_product(s20, a1, b10);
-                    s21 = dot_product(s21, a1, b11);
-                    int8x16_t a2 = vld1q_s8(x2 + k + half + 64);
-                    s20 = dot_product(s20, a2, b20);
-                    s21 = dot_product(s21, a2, b21);
-                    int8x16_t a3 = vld1q_s8(x2 + k + half + 96);
-                    s20 = dot_product(s20, a3, b30);
-                    s21 = dot_product(s21, a3, b31);
-                }
-                if (rows > 3) {
-                    int8x16_t a0 = vld1q_s8(x3 + k + half + 0);
-                    s30 = dot_product(s30, a0, b00);
-                    s31 = dot_product(s31, a0, b01);
-                    int8x16_t a1 = vld1q_s8(x3 + k + half + 32);
-                    s30 = dot_product(s30, a1, b10);
-                    s31 = dot_product(s31, a1, b11);
-                    int8x16_t a2 = vld1q_s8(x3 + k + half + 64);
-                    s30 = dot_product(s30, a2, b20);
-                    s31 = dot_product(s31, a2, b21);
-                    int8x16_t a3 = vld1q_s8(x3 + k + half + 96);
-                    s30 = dot_product(s30, a3, b30);
-                    s31 = dot_product(s31, a3, b31);
-                }
-            }
-        }
-        if (vmaxvq_u8(vandq_u8(invalid, vdupq_n_u8(0x55)))) {
-            return REDWOOD_ERROR;
-        }
-        int32_t total0 = vaddvq_s32(s00);
-        for (size_t j = k; j < p->width; ++j) {
-            uint8_t packed = w0[(j / 128) * 32 + j % 32];
-            int32_t code = (packed >> (6 - ((j % 128) / 32) * 2)) & 3;
-            if (code == 3) {
-                return REDWOOD_ERROR;
-            }
-            total0 += (int32_t)x0[j] * (code - 1);
-        }
-        store(task, row + 0, column, total0);
-        int32_t total1 = vaddvq_s32(s01);
-        for (size_t j = k; j < p->width; ++j) {
-            uint8_t packed = w1[(j / 128) * 32 + j % 32];
-            int32_t code = (packed >> (6 - ((j % 128) / 32) * 2)) & 3;
-            if (code == 3) {
-                return REDWOOD_ERROR;
-            }
-            total1 += (int32_t)x0[j] * (code - 1);
-        }
-        if (second != column) {
-            store(task, row + 0, second, total1);
-        }
-        if (rows > 1) {
-            int32_t total0 = vaddvq_s32(s10);
-            for (size_t j = k; j < p->width; ++j) {
-                uint8_t packed = w0[(j / 128) * 32 + j % 32];
-                int32_t code = (packed >> (6 - ((j % 128) / 32) * 2)) & 3;
-                if (code == 3) {
-                    return REDWOOD_ERROR;
-                }
-                total0 += (int32_t)x1[j] * (code - 1);
-            }
-            store(task, row + 1, column, total0);
-            int32_t total1 = vaddvq_s32(s11);
-            for (size_t j = k; j < p->width; ++j) {
-                uint8_t packed = w1[(j / 128) * 32 + j % 32];
-                int32_t code = (packed >> (6 - ((j % 128) / 32) * 2)) & 3;
-                if (code == 3) {
-                    return REDWOOD_ERROR;
-                }
-                total1 += (int32_t)x1[j] * (code - 1);
-            }
-            if (second != column) {
-                store(task, row + 1, second, total1);
-            }
-        }
-        if (rows > 2) {
-            int32_t total0 = vaddvq_s32(s20);
-            for (size_t j = k; j < p->width; ++j) {
-                uint8_t packed = w0[(j / 128) * 32 + j % 32];
-                int32_t code = (packed >> (6 - ((j % 128) / 32) * 2)) & 3;
-                if (code == 3) {
-                    return REDWOOD_ERROR;
-                }
-                total0 += (int32_t)x2[j] * (code - 1);
-            }
-            store(task, row + 2, column, total0);
-            int32_t total1 = vaddvq_s32(s21);
-            for (size_t j = k; j < p->width; ++j) {
-                uint8_t packed = w1[(j / 128) * 32 + j % 32];
-                int32_t code = (packed >> (6 - ((j % 128) / 32) * 2)) & 3;
-                if (code == 3) {
-                    return REDWOOD_ERROR;
-                }
-                total1 += (int32_t)x2[j] * (code - 1);
-            }
-            if (second != column) {
-                store(task, row + 2, second, total1);
-            }
-        }
-        if (rows > 3) {
-            int32_t total0 = vaddvq_s32(s30);
-            for (size_t j = k; j < p->width; ++j) {
-                uint8_t packed = w0[(j / 128) * 32 + j % 32];
-                int32_t code = (packed >> (6 - ((j % 128) / 32) * 2)) & 3;
-                if (code == 3) {
-                    return REDWOOD_ERROR;
-                }
-                total0 += (int32_t)x3[j] * (code - 1);
-            }
-            store(task, row + 3, column, total0);
-            int32_t total1 = vaddvq_s32(s31);
-            for (size_t j = k; j < p->width; ++j) {
-                uint8_t packed = w1[(j / 128) * 32 + j % 32];
-                int32_t code = (packed >> (6 - ((j % 128) / 32) * 2)) & 3;
-                if (code == 3) {
-                    return REDWOOD_ERROR;
-                }
-                total1 += (int32_t)x3[j] * (code - 1);
-            }
-            if (second != column) {
-                store(task, row + 3, second, total1);
-            }
-        }
-    }
-    return REDWOOD_OK;
-}
-
 REDWOOD_KERNEL RedwoodStatus redwood_neon_bitlinear(
     void *const *outputs, const void *const *inputs, void *scratch,
     const void *parameters, const RedwoodKernelContext *context
@@ -633,18 +363,17 @@ REDWOOD_KERNEL RedwoodStatus redwood_neon_bitlinear(
     Task task = {outputs[0], scratch, inputs[1], scales, &projection, columns, gamma, context};
     size_t rows = p->tokens / 4 + (p->tokens % 4 != 0);
     size_t tiles = p->outputs / columns + (p->outputs % columns != 0);
-    RedwoodTask project = (features() & 2) ? project_dotprod : project_neon;
     if (p->width <= 65536 / (p->tokens * p->outputs)) {
         task.columns = p->outputs;
         for (size_t tile = 0; tile < rows; ++tile) {
-            RedwoodStatus status = project(&task, tile, 0);
+            RedwoodStatus status = project_neon(&task, tile, 0);
             if (status != REDWOOD_OK) {
                 return status;
             }
         }
         return REDWOOD_OK;
     }
-    return context->thread_pool->run(context->thread_pool->context, rows * tiles, project, &task);
+    return context->thread_pool->run(context->thread_pool->context, rows * tiles, project_neon, &task);
 }
 
 REDWOOD_KERNEL const char *redwood_neon_bitlinear_rdl(void) {
@@ -676,6 +405,8 @@ REDWOOD_KERNEL const RedwoodParameterSchema *redwood_neon_bitlinear_parameters(v
 }
 
 REDWOOD_KERNEL const RedwoodCapabilities *redwood_neon_bitlinear_capabilities(void) {
-    static const RedwoodCapabilities capabilities = {REDWOOD_KERNEL_ABI_VERSION, REDWOOD_CAP_LIBM};
+    static const RedwoodCapabilities capabilities = {
+        REDWOOD_KERNEL_ABI_VERSION, REDWOOD_CAP_NEON | REDWOOD_CAP_LIBM
+    };
     return &capabilities;
 }
