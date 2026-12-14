@@ -258,6 +258,328 @@ ATTENTION(256, false, false, attention_256)
 ATTENTION(64, true, false, attention_64_bf16_sinks)
 ATTENTION(64, true, true, decode_64_bf16_sinks)
 
+#if __METAL_VERSION__ >= 310
+
+static inline float mask_scores(
+    thread simdgroup_float8x8 &scores, uint key, uint2 limits, float scale
+) {
+    thread auto &s = scores.thread_elements();
+    // Round the dot product before applying the attention scale.
+    s[0] = key >= limits.x && key < limits.y ? float(bfloat(s[0])) * scale : -INFINITY;
+    s[1] = key + 1 >= limits.x && key + 1 < limits.y ? float(bfloat(s[1])) * scale : -INFINITY;
+    return max(s[0], s[1]);
+}
+
+static inline float exponentiate(thread simdgroup_float8x8 &scores, float pivot) {
+    thread auto &s = scores.thread_elements();
+    s[0] = fast::exp2(s[0] - pivot);
+    s[1] = fast::exp2(s[1] - pivot);
+    return s[0] + s[1];
+}
+
+template <uint tile>
+static inline float normalize_scores(
+    thread simdgroup_float8x8 &a, thread simdgroup_float8x8 &b,
+    thread simdgroup_float8x8 &c, thread simdgroup_float8x8 &d,
+    uint key, uint2 limits, float scale, thread float &high, thread float &mass
+) {
+    float next = max(mask_scores(a, key, limits, scale), mask_scores(b, key + 8, limits, scale));
+    if (tile == 32) {
+        float other = max(mask_scores(c, key + 16, limits, scale), mask_scores(d, key + 24, limits, scale));
+        next = max(next, other);
+    }
+    next = max(next, simd_shuffle_xor(next, ushort(1)));
+    next = max(next, simd_shuffle_xor(next, ushort(8)));
+    next = max(high, next);
+    float pivot = next == -INFINITY ? 0 : next;
+    float old = fast::exp2(high - pivot);
+    high = next;
+    float sum = exponentiate(a, pivot) + exponentiate(b, pivot);
+    if (tile == 32) sum += exponentiate(c, pivot) + exponentiate(d, pivot);
+    sum += simd_shuffle_xor(sum, ushort(1));
+    sum += simd_shuffle_xor(sum, ushort(8));
+    mass = fma(mass, old, sum);
+    return old;
+}
+
+// Pack a 32-key tile for direct, coalesced loads by every query SIMD group.
+// Each lane reads four BF16 pairs, one per 8x8 fragment. K is transposed.
+kernel void pack_kv(
+    device const bfloat *k [[buffer(0)]], device const bfloat *v [[buffer(1)]],
+    device bfloat *packed [[buffer(2)]], constant Attention &p [[buffer(3)]],
+    uint2 id [[thread_position_in_grid]]
+) {
+    uint lane = id.x % 32, tile = id.x / 256, channel = id.x / 32 % 8;
+    uint row = ((lane & 16) >> 2) + ((lane >> 1) & 3);
+    uint col = ((lane & 8) >> 1) + ((lane & 1) << 1);
+    uint offset = (id.y * ((p.length + 31) / 32) + tile) * 4096 + channel * 256 + lane * 8;
+    k += size_t(id.y) * p.k_head + channel * 8 + row;
+    v += size_t(id.y) * p.v_head + channel * 8 + col;
+    #pragma unroll
+    for (uint j = 0; j < 4; ++j) {
+        uint start = tile * 32 + j * 8;
+        for (uint x = 0; x < 2; ++x) {
+            packed[offset + 2 * j + x] = k[size_t(min(start + col + x, p.length - 1)) * p.k_token];
+            packed[offset + 2048 + 2 * j + x] = v[size_t(min(start + row, p.length - 1)) * p.v_token + x];
+        }
+    }
+}
+
+using Fragment = simdgroup_matrix<bfloat, 8, 8>;
+
+static inline void load_pair(thread Fragment &matrix, uint bits) {
+    auto pair = as_type<bfloat2>(bits);
+    matrix.thread_elements()[0] = pair.x;
+    matrix.thread_elements()[1] = pair.y;
+}
+
+static inline void add_scores(
+    Fragment input, uint4 data, thread simdgroup_float8x8 &a, thread simdgroup_float8x8 &b,
+    thread simdgroup_float8x8 &c, thread simdgroup_float8x8 &d
+) {
+    Fragment ka, kb, kc, kd;
+    load_pair(ka, data.x);
+    load_pair(kb, data.y);
+    load_pair(kc, data.z);
+    load_pair(kd, data.w);
+    simdgroup_multiply_accumulate(a, input, ka, a);
+    simdgroup_multiply_accumulate(b, input, kb, b);
+    simdgroup_multiply_accumulate(c, input, kc, c);
+    simdgroup_multiply_accumulate(d, input, kd, d);
+}
+
+// Each SIMD group handles eight queries. Form the next score tile while
+// applying the current probabilities to V, keeping the two products independent.
+kernel void prefill_packed(
+    device const bfloat *q [[buffer(0)]], device const uint4 *tiles [[buffer(1)]],
+    device const uchar *bias [[buffer(3)]], device uchar *out [[buffer(4)]],
+    constant Attention &p [[buffer(5)]], uint2 group [[threadgroup_position_in_grid]],
+    uint simd [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]
+) {
+    uint head = group.x, kv = head / (p.heads / p.kv_heads);
+    uint start = ((p.queries - 1) / 16 - group.y) * 16;
+    uint row = ((lane & 16) >> 2) + ((lane >> 1) & 3);
+    uint col = ((lane & 8) >> 1) + ((lane & 1) << 1);
+    uint qi = start + simd * 8 + row, query = min(qi, p.queries - 1);
+    uint2 limits = bounds(p, query);
+    uint last = bounds(p, min(start + 15, p.queries - 1)).y;
+    size_t source = size_t(query) * p.q_token + size_t(head) * p.q_head;
+    float high = read_value(bias, head, p.bias_dtype) * 1.44269504089f;
+    float mass = high > -INFINITY ? 1 : 0;
+    tiles += kv * ((p.length + 31) / 32) * 512 + lane;
+    Fragment input[8];
+    simdgroup_float8x8 acc[8];
+    simdgroup_float8x8 a(0), b(0), c(0), d(0);
+    #pragma unroll
+    for (uint i = 0; i < 8; ++i) {
+        thread auto &elements = input[i].thread_elements();
+        elements[0] = q[source + size_t(i * 8 + col) * p.q_channel];
+        elements[1] = q[source + size_t(i * 8 + col + 1) * p.q_channel];
+        acc[i] = simdgroup_float8x8(0);
+    }
+    #pragma unroll
+    for (uint i = 0; i < 8; ++i) {
+        add_scores(input[i], tiles[i * 32], a, b, c, d);
+    }
+    for (uint token = 0; token < last; token += 32) {
+        // Repeat the final tile to keep the last iteration in bounds.
+        auto next = tiles + (token + 32 < last ? 512 : 0);
+        uint4 keys[4];
+        #pragma unroll
+        for (uint i = 0; i < 4; ++i) keys[i] = next[i * 32];
+        float old = normalize_scores<32>(a, b, c, d, token + col, limits, p.scale, high, mass);
+        simdgroup_float8x8 na(0), nb(0), nc(0), nd(0);
+        #pragma unroll
+        for (uint i = 0; i < 8; ++i) {
+            uint4 data = tiles[256 + i * 32];
+            Fragment va, vb, vc, vd;
+            load_pair(va, data.x);
+            load_pair(vb, data.y);
+            load_pair(vc, data.z);
+            load_pair(vd, data.w);
+            thread auto &result = acc[i].thread_elements();
+            result[0] *= old;
+            result[1] *= old;
+            simdgroup_multiply_accumulate(acc[i], a, va, acc[i]);
+            simdgroup_multiply_accumulate(acc[i], b, vb, acc[i]);
+            simdgroup_multiply_accumulate(acc[i], c, vc, acc[i]);
+            simdgroup_multiply_accumulate(acc[i], d, vd, acc[i]);
+            add_scores(input[i], i < 4 ? keys[i] : next[i * 32], na, nb, nc, nd);
+        }
+        tiles = next;
+        a = na;
+        b = nb;
+        c = nc;
+        d = nd;
+    }
+    if (qi >= p.queries) return;
+    size_t target = (size_t(qi) * p.heads + head) * 64 + col;
+    float inv = mass > 0 ? 1.0f / mass : 0;
+    #pragma unroll
+    for (uint i = 0; i < 8; ++i) {
+        thread auto &result = acc[i].thread_elements();
+        write_value(out, target + i * 8, p.output_dtype, result[0] * inv);
+        write_value(out, target + i * 8 + 1, p.output_dtype, result[1] * inv);
+    }
+}
+
+template <uint tile>
+static inline void prefill_sinks(
+    device const bfloat *q, device const bfloat *k, device const bfloat *v,
+    device const uchar *bias, device uchar *out, constant Attention &p, uint2 group, uint tid,
+    uint simd, uint lane, threadgroup bfloat *keys, threadgroup bfloat *values
+) {
+    // Full attention reuses each K/V fragment across two groups of eight queries.
+    constexpr bool paired = tile == 32;
+    constexpr uint rows = 32, width = 64, quads = paired ? 4 : 2;
+    constexpr uint threads = paired ? 64 : 128;
+    uint head = group.x, kv = head / (p.heads / p.kv_heads);
+    // Run the longest causal tiles first and keep heads sharing K and V together.
+    uint start = ((p.queries - 1) / rows - group.y) * rows;
+    // Each lane owns two adjacent columns of one row of the 8x8 fragment.
+    uint row = ((lane & 16) >> 2) + ((lane >> 1) & 3);
+    uint col = ((lane & 8) >> 1) + ((lane & 1) << 1);
+    uint qi = start + simd * (paired ? 16 : 8) + row, query = min(qi, p.queries - 1);
+    uint query2 = min(qi + 8, p.queries - 1);
+    uint2 limits = bounds(p, query), limits2 = bounds(p, query2);
+    uint first = bounds(p, start).x, last = bounds(p, min(start + rows - 1, p.queries - 1)).y;
+    size_t source = size_t(query) * p.q_token + size_t(head) * p.q_head;
+    size_t source2 = size_t(query2) * p.q_token + size_t(head) * p.q_head;
+    Fragment input[width / 8], input2[width / 8];
+    simdgroup_float8x8 acc[width / 8], acc2[width / 8];
+    #pragma unroll
+    for (uint i = 0; i < width / 8; ++i) {
+        acc[i] = simdgroup_float8x8(0);
+        if (paired) {
+            acc2[i] = simdgroup_float8x8(0);
+            thread auto &elements2 = input2[i].thread_elements();
+            elements2[0] = q[source2 + size_t(i * 8 + col) * p.q_channel];
+            elements2[1] = q[source2 + size_t(i * 8 + col + 1) * p.q_channel];
+        }
+        thread auto &elements = input[i].thread_elements();
+        elements[0] = q[source + size_t(i * 8 + col) * p.q_channel];
+        elements[1] = q[source + size_t(i * 8 + col + 1) * p.q_channel];
+    }
+    float high = read_value(bias, head, p.bias_dtype) * 1.44269504089f;
+    float mass = high > -INFINITY ? 1 : 0;
+    float high2 = high, mass2 = mass;
+    for (uint token = first; token < last; token += tile) {
+        #pragma unroll
+        for (uint chunk = tid * quads; chunk < tile * width / 4; chunk += threads * quads) {
+            uint r = chunk / (width / 4), d = chunk * 4 % width;
+            // A partial tile repeats the last valid key. The score mask excludes the extra lanes.
+            uint index = min(token + r, last - 1);
+            size_t ki = size_t(index) * p.k_token + size_t(kv) * p.k_head + d;
+            size_t vi = size_t(index) * p.v_token + size_t(kv) * p.v_head + d;
+            #pragma unroll
+            for (uint i = 0; i < quads; ++i) {
+                auto key = *reinterpret_cast<device const packed_ushort4 *>(k + ki + 4 * i);
+                auto val = *reinterpret_cast<device const packed_ushort4 *>(v + vi + 4 * i);
+                reinterpret_cast<threadgroup bfloat4 *>(keys)[chunk + i] = as_type<bfloat4>(ushort4(key));
+                reinterpret_cast<threadgroup bfloat4 *>(values)[chunk + i] = as_type<bfloat4>(ushort4(val));
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        // A-D hold scores for the first eight queries, E-H for the next eight.
+        // Explicit fragments benchmark faster than indexing an array in this loop.
+        simdgroup_float8x8 a(0), b(0), c, d;
+        simdgroup_float8x8 e, f, g, h;
+        if (paired) {
+            c = simdgroup_float8x8(0);
+            d = simdgroup_float8x8(0);
+            e = simdgroup_float8x8(0);
+            f = simdgroup_float8x8(0);
+            g = simdgroup_float8x8(0);
+            h = simdgroup_float8x8(0);
+        }
+        #pragma unroll
+        for (uint i = 0; i < width / 8; ++i) {
+            Fragment ka, kb, kc, kd;
+            auto data = keys + i * 8;
+            simdgroup_load(ka, data, width, ulong2(0), true);
+            simdgroup_load(kb, data + 8 * width, width, ulong2(0), true);
+            simdgroup_multiply_accumulate(a, input[i], ka, a);
+            simdgroup_multiply_accumulate(b, input[i], kb, b);
+            if (paired) {
+                simdgroup_multiply_accumulate(e, input2[i], ka, e);
+                simdgroup_multiply_accumulate(f, input2[i], kb, f);
+                simdgroup_load(kc, data + 16 * width, width, ulong2(0), true);
+                simdgroup_load(kd, data + 24 * width, width, ulong2(0), true);
+                simdgroup_multiply_accumulate(c, input[i], kc, c);
+                simdgroup_multiply_accumulate(g, input2[i], kc, g);
+                simdgroup_multiply_accumulate(d, input[i], kd, d);
+                simdgroup_multiply_accumulate(h, input2[i], kd, h);
+            }
+        }
+        float old = normalize_scores<tile>(a, b, c, d, token + col, limits, p.scale, high, mass);
+        float old2;
+        if (paired) old2 = normalize_scores<tile>(e, f, g, h, token + col, limits2, p.scale, high2, mass2);
+        #pragma unroll
+        for (uint i = 0; i < width / 8; ++i) {
+            Fragment va, vb, vc, vd;
+            auto data = values + i * 8;
+            simdgroup_load(va, data, width);
+            simdgroup_load(vb, data + 8 * width, width);
+            thread auto &result = acc[i].thread_elements();
+            result[0] *= old;
+            result[1] *= old;
+            simdgroup_multiply_accumulate(acc[i], a, va, acc[i]);
+            simdgroup_multiply_accumulate(acc[i], b, vb, acc[i]);
+            if (paired) {
+                thread auto &result2 = acc2[i].thread_elements();
+                result2[0] *= old2;
+                result2[1] *= old2;
+                simdgroup_multiply_accumulate(acc2[i], e, va, acc2[i]);
+                simdgroup_multiply_accumulate(acc2[i], f, vb, acc2[i]);
+                simdgroup_load(vc, data + 16 * width, width);
+                simdgroup_load(vd, data + 24 * width, width);
+                simdgroup_multiply_accumulate(acc[i], c, vc, acc[i]);
+                simdgroup_multiply_accumulate(acc2[i], g, vc, acc2[i]);
+                simdgroup_multiply_accumulate(acc[i], d, vd, acc[i]);
+                simdgroup_multiply_accumulate(acc2[i], h, vd, acc2[i]);
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    if (qi >= p.queries) return;
+    size_t target = (size_t(qi) * p.heads + head) * width + col;
+    float inv = mass > 0 ? 1.0f / mass : 0;
+    #pragma unroll
+    for (uint i = 0; i < width / 8; ++i) {
+        thread auto &result = acc[i].thread_elements();
+        write_value(out, target + i * 8, p.output_dtype, result[0] * inv);
+        write_value(out, target + i * 8 + 1, p.output_dtype, result[1] * inv);
+    }
+    if (!paired || qi + 8 >= p.queries) return;
+    target += 8ul * p.heads * width;
+    inv = mass2 > 0 ? 1.0f / mass2 : 0;
+    #pragma unroll
+    for (uint i = 0; i < width / 8; ++i) {
+        thread auto &result = acc2[i].thread_elements();
+        write_value(out, target + i * 8, p.output_dtype, result[0] * inv);
+        write_value(out, target + i * 8 + 1, p.output_dtype, result[1] * inv);
+    }
+}
+
+#define SINKS(tile) \
+    kernel void prefill_sinks_##tile( \
+        device const bfloat *q [[buffer(0)]], device const bfloat *k [[buffer(1)]], \
+        device const bfloat *v [[buffer(2)]], device const uchar *bias [[buffer(3)]], \
+        device uchar *out [[buffer(4)]], constant Attention &p [[buffer(5)]], \
+        constant uint &blocks [[buffer(6)]], uint2 group [[threadgroup_position_in_grid]], \
+        uint tid [[thread_index_in_threadgroup]], uint simd [[simdgroup_index_in_threadgroup]], \
+        uint lane [[thread_index_in_simdgroup]] \
+    ) { \
+        threadgroup bfloat4 keys[tile * 64 / 4], values[tile * 64 / 4]; \
+        prefill_sinks<tile>(q, k, v, bias, out, p, group, tid, simd, lane, \
+            reinterpret_cast<threadgroup bfloat *>(keys), reinterpret_cast<threadgroup bfloat *>(values)); \
+    }
+
+SINKS(16)
+SINKS(32)
+
+#endif
+
 kernel void merge(
     device const float *partial [[buffer(0)]], device uchar *out [[buffer(1)]],
     constant Attention &p [[buffer(2)]], constant uint &blocks [[buffer(3)]],
@@ -299,12 +621,26 @@ kernel void merge(
 #include "common.h"
 
 REDWOOD_METAL_LIBRARY(redwood_metal_attention_bias);
+REDWOOD_METAL_LIBRARY(redwood_metal_attention_bias_v31);
 
 // Allocation uses maximum shapes. Reserve split-query scratch even when the
 // maximum query count selects the prefill path.
 static uint32_t block_count(const Attention *p) {
     uint32_t n = p->windowed && p->window < p->length ? p->window : p->length;
     return n < 128 ? 0 : n >= 32768 ? 512 : (n + 63) / 64;
+}
+
+// The packed layout uses 32-bit element offsets. Larger buffers use the
+// unpacked shader. Keep the scratch bound monotonic for dynamic lengths.
+enum { MAX_PACKED_TILES = UINT32_MAX / 4096 };
+
+static size_t packed_tiles(const Attention *p) {
+    // A dynamic head width can shrink to 64 at runtime. Dispatch checks
+    // the actual width, while allocation sees the upper bound.
+    if (!p->sinks || p->windowed || p->queries < 1024 || !p->length ||
+        p->key_dim < 64 || p->value_dim < 64 || p->q_dtype != REDWOOD_BF16 ||
+        p->k_dtype != REDWOOD_BF16 || p->v_dtype != REDWOOD_BF16) return 0;
+    return (size_t)p->kv_heads * ((p->length + 31) / 32);
 }
 
 static RedwoodStatus requirements(
@@ -350,6 +686,9 @@ static RedwoodStatus requirements(
         partials > SIZE_MAX / (p->value_dim + 4ull) / sizeof(float)) return REDWOOD_ERROR;
     outputs[0] = rows * p->value_dim * redwood_itemsize(p->output_dtype);
     *scratch = partials * (p->value_dim + 4ull) * sizeof(float);
+    size_t count = packed_tiles(p);
+    size_t packed = (count < MAX_PACKED_TILES ? count : MAX_PACKED_TILES) * 8192;
+    if (packed > *scratch) *scratch = packed;
     return REDWOOD_OK;
 }
 
@@ -362,7 +701,7 @@ REDWOOD_KERNEL RedwoodStatus redwood_metal_attention_bias(
     p.scale = (p.default_scale ? 1.0f / sqrtf((float)p.key_dim) : p.scale) * 1.44269504089f;
 
     uint32_t blocks = p.queries == 1 ? block_count(&p) : 0;
-    const RedwoodMetalBinding bindings[] = {
+    RedwoodMetalBinding bindings[] = {
         {inputs[0], 0}, {p.length ? inputs[1] : inputs[0], 0}, {p.length ? inputs[2] : inputs[0], 0},
         {p.sinks || p.length ? inputs[3] : inputs[0], 0}, {blocks ? scratch : outputs[0], 0},
         {&p, sizeof(p)}, {&blocks, sizeof(blocks)}
@@ -371,6 +710,29 @@ REDWOOD_KERNEL RedwoodStatus redwood_metal_attention_bias(
     const char *entry = width <= 64 ? "attention_64" : width <= 128 ? "attention_128" : "attention_256";
     if (p.sinks && p.key_dim == 64 && p.value_dim == 64 && p.k_channel == 1 && p.v_channel == 1 &&
         p.q_dtype == REDWOOD_BF16 && p.k_dtype == REDWOOD_BF16 && p.v_dtype == REDWOOD_BF16) {
+        if (!blocks) {
+            if (__builtin_available(macOS 14.0, *)) {
+                size_t threads = p.windowed ? 128 : 64;
+                RedwoodMetalGrid grid = {
+                    {p.heads * threads, (p.queries + 31ull) / 32, 1}, {threads, 1, 1}
+                };
+                // Smaller tiles waste less work at both ends of a sliding window.
+                const char *shader = p.windowed ? "prefill_sinks_16" : "prefill_sinks_32";
+                size_t count = packed_tiles(&p);
+                if (count && count <= MAX_PACKED_TILES) {
+                    const RedwoodMetalBinding pack[] = {bindings[1], bindings[2], {scratch, 0}, bindings[5]};
+                    const RedwoodMetalGrid tiles = {{((p.length + 31) / 32) * 256, p.kv_heads, 1}, {256, 1, 1}};
+                    RedwoodStatus status = REDWOOD_METAL_DISPATCH(
+                        context, redwood_metal_attention_bias_v31, "pack_kv", pack, tiles
+                    );
+                    if (status != REDWOOD_OK) return status;
+                    bindings[1].data = scratch;
+                    grid.threads[1] = (p.queries + 15ull) / 16;
+                    shader = "prefill_packed";
+                }
+                return REDWOOD_METAL_DISPATCH(context, redwood_metal_attention_bias_v31, shader, bindings, grid);
+            }
+        }
         int aligned = !((p.k_token | p.k_head | p.v_token | p.v_head) & 3);
         entry = blocks >= 128 && aligned ? "decode_64_bf16_sinks" : "attention_64_bf16_sinks";
     }
@@ -437,7 +799,7 @@ REDWOOD_KERNEL const RedwoodParameterSchema *redwood_metal_attention_bias_parame
     static const size_t inputs[] = {2, 2, 2, 2}, outputs[] = {2};
     static const RedwoodParameterSchema schema = {
         sizeof(Attention), REDWOOD_ALIGNOF(Attention), sizeof(fields) / sizeof(fields[0]),
-        fields, 4, 1, requirements, NULL, inputs, outputs, 4
+        fields, 4, 1, requirements, NULL, inputs, outputs, 16
     };
     return &schema;
 }
