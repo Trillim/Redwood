@@ -607,6 +607,8 @@ REDWOOD_KERNEL const RedwoodParameterSchema *redwood_scalar_accelerated_attentio
 }
 
 REDWOOD_KERNEL const RedwoodCapabilities *redwood_scalar_accelerated_attention_capabilities(void) {
-    static const RedwoodCapabilities capabilities = {REDWOOD_KERNEL_ABI_VERSION, REDWOOD_CAP_LIBM};
+    static const RedwoodCapabilities capabilities = {
+        REDWOOD_KERNEL_ABI_VERSION, REDWOOD_CAP_LIBM | REDWOOD_CAP_PLATFORM_BLAS
+    };
     return &capabilities;
 }

@@ -707,6 +707,12 @@ REDWOOD_KERNEL const RedwoodParameterSchema *redwood_scalar_auto_ternary_linear_
 }
 
 REDWOOD_KERNEL const RedwoodCapabilities *redwood_scalar_auto_ternary_linear_capabilities(void) {
-    static const RedwoodCapabilities caps = {REDWOOD_KERNEL_ABI_VERSION, REDWOOD_CAP_LIBM};
+    static const RedwoodCapabilities caps = {
+        REDWOOD_KERNEL_ABI_VERSION,
+        REDWOOD_CAP_LIBM
+#if defined(__APPLE__)
+        | REDWOOD_CAP_ACCELERATE
+#endif
+    };
     return &caps;
 }
