@@ -25,11 +25,7 @@ static inline float read_value(device const uchar *data, size_t index, uint dtyp
 static inline float4 read_four(device const uchar *data, size_t index, uint dtype) {
     if (dtype == FP32) return *reinterpret_cast<device const packed_float4 *>(data + index * 4);
     ushort4 bits = *reinterpret_cast<device const packed_ushort4 *>(data + index * 2);
-#if __METAL_VERSION__ >= 310
-    return dtype == BF16 ? float4(as_type<bfloat4>(bits)) : float4(as_type<half4>(bits));
-#else
     return dtype == BF16 ? as_type<float4>(uint4(bits) << 16) : float4(as_type<half4>(bits));
-#endif
 }
 
 static inline ushort to_bf16(float value) {
@@ -250,18 +246,10 @@ kernel void merge(
 // exactly. Staging queries leaves registers available for the FP32 accumulator.
 template <typename Fragment>
 static inline auto expand_bf16(Fragment bits) {
-#if __METAL_VERSION__ >= 310
-    simdgroup_matrix<bfloat, 8, 8> result;
-#else
     simdgroup_float8x8 result;
-#endif
     for (uint i = 0; i < 2; ++i) {
         half value = bits.thread_elements()[i];
-#if __METAL_VERSION__ >= 310
-        result.thread_elements()[i] = as_type<bfloat>(value);
-#else
         result.thread_elements()[i] = as_type<float>(uint(as_type<ushort>(value)) << 16);
-#endif
     }
     return result;
 }
@@ -459,7 +447,6 @@ PREFILL(256, 2, 8, false, float, float)
 #include "common.h"
 
 REDWOOD_METAL_LIBRARY(redwood_metal_attention);
-REDWOOD_METAL_LIBRARY(redwood_metal_attention_v31);
 
 // Allocation uses maximum shapes. Reserve split-query scratch even when the
 // maximum query count selects the prefill path.
@@ -551,12 +538,7 @@ REDWOOD_KERNEL RedwoodStatus redwood_metal_attention(
             }
             const RedwoodMetalGrid grid = {{32 * groups, blocks, p.queries}, {32 * simds, 1, 1}};
             const char *entry = decode_programs[size][format][rows - 1];
-            RedwoodStatus status;
-            if (__builtin_available(macOS 14.0, *)) {
-                status = REDWOOD_METAL_DISPATCH(context, redwood_metal_attention_v31, entry, split, grid);
-            } else {
-                status = REDWOOD_METAL_DISPATCH(context, redwood_metal_attention, entry, split, grid);
-            }
+            RedwoodStatus status = REDWOOD_METAL_DISPATCH(context, redwood_metal_attention, entry, split, grid);
             if (status != REDWOOD_OK) return status;
             const RedwoodMetalBinding merge[] = {split[3], bindings[3], bindings[4], split[5]};
             const RedwoodMetalGrid reduce = {{width * 16, p.heads, p.queries}, {512, 1, 1}};
@@ -575,11 +557,6 @@ REDWOOD_KERNEL RedwoodStatus redwood_metal_attention(
                 {(size_t)p.heads * threads, (p.queries + rows - 1ull) / rows, 1}, {threads, 1, 1}
             };
             const char *entry = entries[format][size];
-            if (format == 1) {
-                if (__builtin_available(macOS 14.0, *)) {
-                    return REDWOOD_METAL_DISPATCH(context, redwood_metal_attention_v31, entry, bindings, grid);
-                }
-            }
             return REDWOOD_METAL_DISPATCH(context, redwood_metal_attention, entry, bindings, grid);
         }
     }

@@ -25,17 +25,11 @@ static inline float4 read_four(device const ushort *data) {
     return as_type<float4>(uint4(*reinterpret_cast<device const packed_ushort4 *>(data)) << 16);
 }
 
-template<typename T>
-static inline void stage(threadgroup T *dest, device const ushort *src) {
-    if (sizeof(T) == 2) {
-        *reinterpret_cast<threadgroup ushort4 *>(dest) =
-            ushort4(*reinterpret_cast<device const packed_ushort4 *>(src));
-    } else {
-        *reinterpret_cast<threadgroup float4 *>(dest) = read_four(src);
-    }
+static inline void stage(threadgroup float *dest, device const ushort *src) {
+    *reinterpret_cast<threadgroup float4 *>(dest) = read_four(src);
 }
 
-template<bool matrix, typename T = float, uint group_size = 0, uint depth = 16, uint rows = 64, uint columns = 32>
+template<bool matrix, uint group_size = 0>
 kernel void project(
     device const ushort *x [[buffer(0)]],
     device const ushort *a [[buffer(1)]], device const ushort *b [[buffer(2)]],
@@ -47,6 +41,7 @@ kernel void project(
     uint tid [[thread_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]],
     uint simd [[simdgroup_index_in_threadgroup]]
 ) {
+    constexpr uint depth = 16, rows = 64, columns = 32;
     constexpr bool split = group_size > 0;
     // The entire threadgroup projects into one of three independent destinations.
     uint col = group.x * (matrix ? columns : split ? 1 : 4);
@@ -60,7 +55,7 @@ kernel void project(
         constexpr uint loaders = 128 / rows, weight_loaders = 128 / columns;
         uint row = group.y * rows;
         uint r = simd / 2 * (rows / 2), s = simd % 2 * (columns / 2);
-        alignas(16) threadgroup T a_tiles[2][rows * depth], b_tiles[2][columns * depth];
+        alignas(16) threadgroup float a_tiles[2][rows * depth], b_tiles[2][columns * depth];
         simdgroup_float8x8 sums[rows / 16][columns / 16];
         for (uint i = 0; i < rows / 16; ++i) {
             for (uint j = 0; j < columns / 16; ++j) sums[i][j] = simdgroup_float8x8(0);
@@ -84,14 +79,14 @@ kernel void project(
             threadgroup_barrier(mem_flags::mem_threadgroup);
             #pragma clang loop unroll(full)
             for (uint d = 0; d < depth; d += 8) {
-                simdgroup_matrix<T, 8, 8> v[columns / 16];
+                simdgroup_matrix<float, 8, 8> v[columns / 16];
                 #pragma clang loop unroll(full)
                 for (uint j = 0; j < columns / 16; ++j) {
                     simdgroup_load(v[j], right + (s + j * 8) * depth + d, depth, ulong2(0), true);
                 }
                 #pragma clang loop unroll(full)
                 for (uint i = 0; i < rows / 16; ++i) {
-                    simdgroup_matrix<T, 8, 8> u;
+                    simdgroup_matrix<float, 8, 8> u;
                     simdgroup_load(u, left + (r + i * 8) * depth + d, depth);
                     #pragma clang loop unroll(full)
                     for (uint j = 0; j < columns / 16; ++j) {
@@ -138,24 +133,15 @@ kernel void project(
 }
 
 template [[host_name("vector_proj")]] kernel decltype(project<false>) project<false>;
-template [[host_name("split_proj64")]] kernel decltype(project<false, float, 64>) project<false, float, 64>;
-template [[host_name("split_proj128")]] kernel decltype(project<false, float, 128>) project<false, float, 128>;
-#if __METAL_VERSION__ >= 310
-template [[host_name("matrix_proj")]] kernel decltype(project<true, bfloat>) project<true, bfloat>;
-template [[host_name("matrix_small")]] kernel decltype(project<true, bfloat, 0, 32, 32>) project<true, bfloat, 0, 32, 32>;
-template [[host_name("matrix_wide")]]
-kernel decltype(project<true, bfloat, 0, 32, 64, 64>) project<true, bfloat, 0, 32, 64, 64>;
-template [[host_name("matrix_deep")]] kernel decltype(project<true, bfloat, 0, 32>) project<true, bfloat, 0, 32>;
-#else
+template [[host_name("split_proj64")]] kernel decltype(project<false, 64>) project<false, 64>;
+template [[host_name("split_proj128")]] kernel decltype(project<false, 128>) project<false, 128>;
 template [[host_name("matrix_proj")]] kernel decltype(project<true>) project<true>;
-#endif
 
 #else
 
 #include "common.h"
 
 REDWOOD_METAL_LIBRARY(redwood_metal_parallel_linear);
-REDWOOD_METAL_LIBRARY(redwood_metal_parallel_linear_v31);
 
 static RedwoodStatus requirements(
     const void *parameters, size_t *inputs, size_t *outputs, size_t *scratch
@@ -189,20 +175,7 @@ REDWOOD_KERNEL RedwoodStatus redwood_metal_parallel_linear(
     };
     size_t columns = p->a + p->b + p->c;
     if (p->rows > 4) {
-        RedwoodMetalGrid grid = {{columns * 4, ((size_t)p->rows + 63) / 64, 1}, {128, 1, 1}};
-        if (__builtin_available(macOS 14.0, *)) {
-            const char *name = p->width % 32 ? "matrix_proj" : "matrix_deep";
-            if (p->width % 32 == 0 && grid.threads[0] * grid.threads[1] <= 1024 * 128) {
-                name = "matrix_small";
-                grid.threads[1] = ((size_t)p->rows + 31) / 32;
-            } else if (p->width % 32 == 0 && p->rows >= 16384 &&
-                       grid.threads[0] * grid.threads[1] >= 32768 * 128 &&
-                       p->a % 64 == 0 && p->b % 64 == 0 && p->c % 64 == 0) {
-                name = "matrix_wide";
-                grid.threads[0] = columns / 64 * 128;
-            }
-            return REDWOOD_METAL_DISPATCH(context, redwood_metal_parallel_linear_v31, name, bindings, grid);
-        }
+        const RedwoodMetalGrid grid = {{columns * 4, ((size_t)p->rows + 63) / 64, 1}, {128, 1, 1}};
         return REDWOOD_METAL_DISPATCH(context, redwood_metal_parallel_linear, "matrix_proj", bindings, grid);
     }
     if (p->width >= 2048) {

@@ -101,11 +101,11 @@ kernel void project_vector(
     else vector_gate<false, false>(x, gate, up, out, p, pos, tid, partial);
 }
 
-template <bool BF, bool Cast, typename A, typename B>
+template <bool BF, bool Cast>
 static void matrix_gate(
     device const ushort *input, device const uchar4 *gate, device const uchar4 *up,
     device float *out, constant Gate &p, uint2 pos, uint tid, uint sg, uint lane,
-    threadgroup A *left, threadgroup B *right
+    threadgroup float *left, threadgroup float *right
 ) {
     // A shared 64 x 32 activation panel feeds 32 gate and 32 up columns.
     constexpr uint depth = 32;
@@ -125,33 +125,25 @@ static void matrix_gate(
         for (uint d = offset; d < offset + 16; d += 4) {
             size_t index = (size_t(m) * p.width + k + d) / 4;
             uint dst = line * depth + d;
-            if (sizeof(A) == 2) {
-                ushort4 x = Cast
-                    ? as_type<ushort4>(half4(reinterpret_cast<device const packed_float4 *>(input)[index]))
-                    : ushort4(reinterpret_cast<device const packed_ushort4 *>(input)[index]);
-                *reinterpret_cast<threadgroup ushort4 *>(left + dst) = x;
-            } else {
-                *reinterpret_cast<threadgroup float4 *>(left + dst) = load4<BF, Cast>(input, index);
-            }
+            *reinterpret_cast<threadgroup float4 *>(left + dst) = load4<BF, Cast>(input, index);
             uchar4 bits = weight[block * 8 + d / 4];
             ushort4 codes = ushort4((bits >> (6 - (k / 32 % 4) * 2)) & 3);
             ushort4 scale(scales[block]);
             ushort4 w = select(scale, scale ^ 0x8000, codes == 0);
             w = select(w, ushort4(0), codes == 1);
             w = select(w, ushort4(0x7fc0), codes == 3);
-            if (sizeof(B) == 2) *reinterpret_cast<threadgroup ushort4 *>(right + dst) = w;
-            else *reinterpret_cast<threadgroup float4 *>(right + dst) = as_type<float4>(uint4(w) << 16);
+            *reinterpret_cast<threadgroup float4 *>(right + dst) = as_type<float4>(uint4(w) << 16);
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
         #pragma clang loop unroll(full)
         for (uint d = 0; d < depth; d += 8) {
-            simdgroup_matrix<B, 8, 8> y[4];
+            simdgroup_float8x8 y[4];
             for (uint j = 0; j < 4; ++j) {
                 uint col = tn + j % 2 * 8 + j / 2 * 32;
                 simdgroup_load(y[j], right + col * depth + d, depth, ulong2(0), true);
             }
             for (uint i = 0; i < 4; ++i) {
-                simdgroup_matrix<A, 8, 8> x;
+                simdgroup_float8x8 x;
                 simdgroup_load(x, left + (tm + 8 * i) * depth + d, depth);
                 for (uint j = 0; j < 4; ++j) {
                     simdgroup_multiply_accumulate(acc[i][j], x, y[j], acc[i][j]);
@@ -183,18 +175,10 @@ kernel void project_matrix(
     uint tid [[thread_index_in_threadgroup]], uint sg [[simdgroup_index_in_threadgroup]],
     uint lane [[thread_index_in_simdgroup]]
 ) {
-#if __METAL_VERSION__ >= 310
-    using H = half;
-    using B = bfloat;
-#else
-    using H = float;
-    using B = float;
-#endif
-    alignas(16) threadgroup B a[64 * 32], b[64 * 32];
-    auto h = reinterpret_cast<threadgroup H *>(a);
+    alignas(16) threadgroup float a[64 * 32], b[64 * 32];
     if (p.bf16) matrix_gate<true, false>(x, gate, up, out, p, pos, tid, sg, lane, a, b);
-    else if (p.cast_input) matrix_gate<false, true>(x, gate, up, out, p, pos, tid, sg, lane, h, b);
-    else matrix_gate<false, false>(x, gate, up, out, p, pos, tid, sg, lane, h, b);
+    else if (p.cast_input) matrix_gate<false, true>(x, gate, up, out, p, pos, tid, sg, lane, a, b);
+    else matrix_gate<false, false>(x, gate, up, out, p, pos, tid, sg, lane, a, b);
 }
 
 #else
@@ -202,7 +186,6 @@ kernel void project_matrix(
 #include "common.h"
 
 REDWOOD_METAL_LIBRARY(redwood_metal_ternary_gate);
-REDWOOD_METAL_LIBRARY(redwood_metal_ternary_gate_v31);
 
 typedef struct {
     size_t tokens, width, outputs;
@@ -247,9 +230,6 @@ REDWOOD_KERNEL RedwoodStatus redwood_metal_ternary_gate(
     const RedwoodMetalGrid grid = {
         {(p->outputs + 31) / 32 * 128, (p->tokens + 63) / 64, 1}, {128, 1, 1}
     };
-    if (__builtin_available(macOS 14.0, *)) {
-        return REDWOOD_METAL_DISPATCH(context, redwood_metal_ternary_gate_v31, "project_matrix", bindings, grid);
-    }
     return REDWOOD_METAL_DISPATCH(context, redwood_metal_ternary_gate, "project_matrix", bindings, grid);
 }
 

@@ -200,11 +200,10 @@ kernel void project_vector(
 // A threadgroup projects a 64 x 64 tile, with one 32 x 32 quadrant per SIMD group.
 enum : uint { Depth = 32 };
 
-template <typename A, typename W>
 static void matrix_tile(
     device const uchar *input, device const uchar *weight, device uchar *out,
     device const uchar *residual, constant Projection &p, uint2 tile, uint tid, uint sg, uint lane,
-    threadgroup A *a, threadgroup W *b
+    threadgroup float *a, threadgroup float *b
 ) {
     auto scales = reinterpret_cast<device const ushort *>(
         weight + size_t(p.outputs) * p.groups * (p.binary ? 16 : 32));
@@ -222,58 +221,39 @@ static void matrix_tile(
         for (uint d = offset; d < offset + Depth / 2; d += 4) {
             size_t index = size_t(m_row) * p.width + k + d;
             uint dst = line * Depth + d;
-            if (sizeof(W) == 2) {
-                // Full ternary groups have four 32-wide panels sharing the same bytes.
-                if (sizeof(A) == 2) {
-                    *reinterpret_cast<threadgroup ushort4 *>(a + dst) =
-                        reinterpret_cast<device const packed_ushort4 *>(input)[index / 4];
-                } else {
-                    *reinterpret_cast<threadgroup float4 *>(a + dst) =
-                        reinterpret_cast<device const packed_float4 *>(input)[index / 4];
-                }
-                auto bytes = reinterpret_cast<device const uchar4 *>(weight);
-                uchar4 bits = bytes[8 * block + d / 4];
-                ushort4 codes = ushort4((bits >> (6 - (k / 32 % 4) * 2)) & 3);
-                ushort4 amp(scales[block]);
-                ushort4 w = select(amp, amp ^ 0x8000, codes == 0);
-                w = select(w, ushort4(0), codes == 1);
-                w = select(w, ushort4(0x7fc0), codes == 3);
-                *reinterpret_cast<threadgroup ushort4 *>(b + dst) = w;
+            float4 x(0), w;
+            if (!(p.width & 3)) {
+                if (k + d < p.width) x = load4(input, index / 4, p.input_type);
             } else {
-                float4 x(0), w;
-                if (!(p.width & 3)) {
-                    if (k + d < p.width) x = load4(input, index / 4, p.input_type);
-                } else {
-                    for (uint i = 0; i < 4; ++i) {
-                        if (k + d + i < p.width) x[i] = load(input, index + i, p.input_type);
-                    }
+                for (uint i = 0; i < 4; ++i) {
+                    if (k + d + i < p.width) x[i] = load(input, index + i, p.input_type);
                 }
-                if (p.binary) {
-                    uint bits = weight[16 * block + (k % 128 + d) / 8];
-                    w = binary(bits << (d % 8));
-                } else {
-                    auto packed = reinterpret_cast<device const uchar4 *>(weight);
-                    w = ternary(uint4(packed[8 * block + d / 4]), 6 - (k / 32 % 4) * 2);
-                }
-                w *= scale(scales, block, p);
-                if (k + d + 4 > p.width) {
-                    w = select(w, float4(0), k + d + uint4(0, 1, 2, 3) >= p.width);
-                }
-                *reinterpret_cast<threadgroup float4 *>(a + dst) = x;
-                *reinterpret_cast<threadgroup float4 *>(b + dst) = w;
             }
+            if (p.binary) {
+                uint bits = weight[16 * block + (k % 128 + d) / 8];
+                w = binary(bits << (d % 8));
+            } else {
+                auto packed = reinterpret_cast<device const uchar4 *>(weight);
+                w = ternary(uint4(packed[8 * block + d / 4]), 6 - (k / 32 % 4) * 2);
+            }
+            w *= scale(scales, block, p);
+            if (k + d + 4 > p.width) {
+                w = select(w, float4(0), k + d + uint4(0, 1, 2, 3) >= p.width);
+            }
+            *reinterpret_cast<threadgroup float4 *>(a + dst) = x;
+            *reinterpret_cast<threadgroup float4 *>(b + dst) = w;
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
         #pragma clang loop unroll(full)
         for (uint inner = 0; inner < Depth; inner += 8) {
-            simdgroup_matrix<W, 8, 8> y[4];
+            simdgroup_float8x8 y[4];
             #pragma clang loop unroll(full)
             for (uint j = 0; j < 4; ++j) {
                 simdgroup_load(y[j], b + (tn + j * 8) * Depth + inner, Depth, ulong2(0), true);
             }
             #pragma clang loop unroll(full)
             for (uint i = 0; i < 4; ++i) {
-                simdgroup_matrix<A, 8, 8> x;
+                simdgroup_float8x8 x;
                 simdgroup_load(x, a + (tm + i * 8) * Depth + inner, Depth);
                 #pragma clang loop unroll(full)
                 for (uint j = 0; j < 4; ++j) {
@@ -314,19 +294,8 @@ kernel void project_matrix(
     uint lane [[thread_index_in_simdgroup]]
 ) {
     alignas(16) threadgroup float a[64 * Depth];
-#if __METAL_VERSION__ >= 310
-    alignas(16) threadgroup bfloat b[64 * Depth];
-    if (p.input_type == 0) {
-        matrix_tile(input, weight, out, residual, p, tile, tid, sg, lane, reinterpret_cast<threadgroup half *>(a), b);
-    } else if (p.input_type == 1) {
-        matrix_tile(input, weight, out, residual, p, tile, tid, sg, lane, reinterpret_cast<threadgroup bfloat *>(a), b);
-    } else {
-        matrix_tile(input, weight, out, residual, p, tile, tid, sg, lane, a, b);
-    }
-#else
     alignas(16) threadgroup float b[64 * Depth];
     matrix_tile(input, weight, out, residual, p, tile, tid, sg, lane, a, b);
-#endif
 }
 
 #else
@@ -334,7 +303,6 @@ kernel void project_matrix(
 #include "common.h"
 
 REDWOOD_METAL_LIBRARY(redwood_metal_auto_binary_ternary_linear);
-REDWOOD_METAL_LIBRARY(redwood_metal_auto_binary_ternary_linear_v31);
 
 typedef struct {
     size_t tokens, width, outputs;
@@ -389,13 +357,6 @@ REDWOOD_KERNEL RedwoodStatus redwood_metal_auto_binary_ternary_linear(
     const RedwoodMetalGrid grid = {
         {((p->outputs + 63) / 64) * 128, (p->tokens + 63) / 64, 1}, {128, 1, 1}
     };
-    if (full_ternary) {
-        if (__builtin_available(macOS 14.0, *)) {
-            return REDWOOD_METAL_DISPATCH(
-                context, redwood_metal_auto_binary_ternary_linear_v31, "project_matrix", bindings, grid
-            );
-        }
-    }
     return REDWOOD_METAL_DISPATCH(
         context, redwood_metal_auto_binary_ternary_linear, "project_matrix", bindings, grid
     );

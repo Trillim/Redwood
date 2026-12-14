@@ -121,22 +121,14 @@ template [[host_name("ffn_v2")]] kernel decltype(ffn_vector<2>) ffn_vector<2>;
 template [[host_name("ffn_v3")]] kernel decltype(ffn_vector<3>) ffn_vector<3>;
 template [[host_name("ffn_v4")]] kernel decltype(ffn_vector<4>) ffn_vector<4>;
 
-template<bool bf16, typename T>
-static inline void stage8(threadgroup T *tile, device const uchar *data, size_t index, uint remaining) {
-    if (sizeof(T) == 2) {
-        // Combine two BF16 loads without requiring wider alignment on device buffers.
-        auto values = reinterpret_cast<device const packed_ushort4 *>(data);
-        ushort4 lo = remaining ? ushort4(values[index]) : 0;
-        ushort4 hi = remaining > 4 ? ushort4(values[index + 1]) : 0;
-        *reinterpret_cast<threadgroup uint4 *>(tile) = uint4(as_type<uint2>(lo), as_type<uint2>(hi));
-    } else {
-        auto values = reinterpret_cast<threadgroup float4 *>(tile);
-        values[0] = remaining ? read4<bf16>(data, index) : 0;
-        values[1] = remaining > 4 ? read4<bf16>(data, index + 1) : 0;
-    }
+template<bool bf16>
+static inline void stage8(threadgroup float *tile, device const uchar *data, size_t index, uint remaining) {
+    auto values = reinterpret_cast<threadgroup float4 *>(tile);
+    values[0] = remaining ? read4<bf16>(data, index) : 0;
+    values[1] = remaining > 4 ? read4<bf16>(data, index + 1) : 0;
 }
 
-template<bool bf16, bool gated, bool full = false, uint tile = 64>
+template<bool bf16, bool gated>
 kernel void ffn_matrix(
     device const uchar *x [[buffer(0)]], device const uchar *weight [[buffer(1)]],
     device const uchar *gate [[buffer(2)]], device uchar *out [[buffer(3)]],
@@ -144,16 +136,8 @@ kernel void ffn_matrix(
     uint tid [[thread_index_in_threadgroup]], uint simd [[simdgroup_index_in_threadgroup]],
     uint lane [[thread_index_in_simdgroup]]
 ) {
-#if __METAL_VERSION__ >= 310
-    using B = conditional_t<bf16, bfloat, float>;
-#else
-    using B = float;
-#endif
-    // The down projection reads FP32 activations even with BF16 weights.
-    using A = conditional_t<gated, B, float>;
+    constexpr uint tile = 64, depth = 32;
     constexpr uint columns = gated ? tile / 2 : tile;
-    constexpr uint depth = full && !gated && tile == 64 ? 16 : 32;
-    constexpr uint buffers = full ? 2 : 1;
     // Four SIMD groups each cover a square of (tile / 2) x (tile / 2).
     constexpr uint fragments = tile / 16;
     constexpr uint threads_per_row = 128 / tile;
@@ -162,28 +146,24 @@ kernel void ffn_matrix(
     uint r = tid / threads_per_row, offset = tid % threads_per_row * (depth / threads_per_row);
     uint a_row = min(m + r, p.rows - 1), b_row = min(n + r % columns, p.columns - 1);
     auto b = gated && r >= columns ? gate : weight;
-    alignas(16) threadgroup A a_tiles[buffers][tile * depth];
-    alignas(16) threadgroup B b_tiles[buffers][tile * depth];
+    alignas(16) threadgroup float left[tile * depth], right[tile * depth];
     simdgroup_float8x8 sum[fragments][fragments];
     for (uint i = 0; i < fragments; ++i) {
         for (uint j = 0; j < fragments; ++j) sum[i][j] = simdgroup_float8x8(0);
     }
     for (uint k = 0; k < p.width; k += depth) {
-        // Alternate tiles so the next load can overlap the previous multiply.
-        auto left = a_tiles[k / depth % buffers];
-        auto right = b_tiles[k / depth % buffers];
         #pragma clang loop unroll(full)
         for (uint d = offset; d < offset + depth / threads_per_row; d += 8) {
             size_t a_index = (size_t(a_row) * p.width + k + d) / 4;
             size_t b_index = (size_t(b_row) * p.width + k + d) / 4;
-            uint remaining = full ? 8 : p.width - min(k + d, p.width);
+            uint remaining = p.width - min(k + d, p.width);
             stage8<bf16 && gated>(left + r * depth + d, x, a_index, remaining);
             stage8<bf16>(right + r * depth + d, b, b_index, remaining);
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
         #pragma clang loop unroll(full)
         for (uint d = 0; d < depth; d += 8) {
-            simdgroup_matrix<B, 8, 8> weights[fragments];
+            simdgroup_float8x8 weights[fragments];
             #pragma clang loop unroll(full)
             for (uint j = 0; j < fragments; ++j) {
                 // Place matching up and gate fragments in the same SIMD group.
@@ -192,7 +172,7 @@ kernel void ffn_matrix(
             }
             #pragma clang loop unroll(full)
             for (uint i = 0; i < fragments; ++i) {
-                simdgroup_matrix<A, 8, 8> input;
+                simdgroup_float8x8 input;
                 simdgroup_load(input, left + (row + i * 8) * depth + d, depth);
                 #pragma clang loop unroll(full)
                 for (uint j = 0; j < fragments; ++j) {
@@ -200,7 +180,7 @@ kernel void ffn_matrix(
                 }
             }
         }
-        if (!full) threadgroup_barrier(mem_flags::mem_threadgroup);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 
     // Each SIMD lane owns two adjacent output columns per 8 x 8 fragment.
@@ -232,19 +212,11 @@ template [[host_name("ffn_down")]] kernel decltype(ffn_matrix<false, false>) ffn
 template [[host_name("bf16_up")]] kernel decltype(ffn_matrix<true, true>) ffn_matrix<true, true>;
 template [[host_name("bf16_down")]] kernel decltype(ffn_matrix<true, false>) ffn_matrix<true, false>;
 
-#if __METAL_VERSION__ >= 310
-template [[host_name("up_small")]] kernel decltype(ffn_matrix<true, true, true, 32>) ffn_matrix<true, true, true, 32>;
-template [[host_name("down_small")]] kernel decltype(ffn_matrix<true, false, true, 32>) ffn_matrix<true, false, true, 32>;
-template [[host_name("up_full")]] kernel decltype(ffn_matrix<true, true, true>) ffn_matrix<true, true, true>;
-template [[host_name("down_full")]] kernel decltype(ffn_matrix<true, false, true>) ffn_matrix<true, false, true>;
-#endif
-
 #else
 
 #include "common.h"
 
 REDWOOD_METAL_LIBRARY(redwood_metal_ffn);
-REDWOOD_METAL_LIBRARY(redwood_metal_ffn_v31);
 
 typedef struct {
     size_t rows, width, hidden, columns;
@@ -288,22 +260,13 @@ static RedwoodStatus project(
         const char *entries[] = {"ffn_v1", "ffn_v2", "ffn_v3", "ffn_v4"};
         return REDWOOD_METAL_DISPATCH(context, redwood_metal_ffn, entries[p.rows - 1], bindings, grid);
     }
-    bool native = false;
-    if (__builtin_available(macOS 14.0, *)) native = p.bf16;
-    // Use smaller tiles to expose more parallel work on small projections.
-    bool small = native && p.width % 32 == 0 && (size_t)p.rows * p.columns <= 2 * 1024 * 1024;
-    size_t tile = small ? 32 : 64;
+    const size_t tile = 64;
     size_t cols = p.gated ? tile / 2 : tile;
     const RedwoodMetalGrid grid = {
         {(p.columns + cols - 1) / cols * 128, ((size_t)p.rows + tile - 1) / tile, 1}, {128, 1, 1}
     };
     const char *name = p.gated ? "ffn_up" : "ffn_down";
     if (p.bf16) name = p.gated ? "bf16_up" : "bf16_down";
-    if (native) {
-        if (small) name = p.gated ? "up_small" : "down_small";
-        else if (p.width % (p.gated ? 32 : 16) == 0) name = p.gated ? "up_full" : "down_full";
-        return REDWOOD_METAL_DISPATCH(context, redwood_metal_ffn_v31, name, bindings, grid);
-    }
     return REDWOOD_METAL_DISPATCH(context, redwood_metal_ffn, name, bindings, grid);
 }
 

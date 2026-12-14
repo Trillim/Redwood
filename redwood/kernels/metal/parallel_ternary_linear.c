@@ -74,18 +74,10 @@ static void vector_tile(
     }
 }
 
-#if __METAL_VERSION__ >= 310
-using Element = bfloat;
-#else
 using Element = float;
-#endif
 
 static inline void stage(threadgroup Element *dst, ushort4 values) {
-#if __METAL_VERSION__ >= 310
-    *reinterpret_cast<threadgroup ushort4 *>(dst) = values;
-#else
     *reinterpret_cast<threadgroup float4 *>(dst) = as_type<float4>(uint4(values) << 16);
-#endif
 }
 
 template<bool aligned>
@@ -208,7 +200,6 @@ template [[host_name("matrix_proj")]] kernel decltype(project<true>) project<tru
 #include "common.h"
 
 REDWOOD_METAL_LIBRARY(redwood_metal_parallel_ternary_linear);
-REDWOOD_METAL_LIBRARY(redwood_metal_parallel_ternary_linear_v31);
 
 static size_t tiles(const Projections *p, size_t width) {
     return (p->a + width - 1) / width + (p->b + width - 1) / width + (p->c + width - 1) / width;
@@ -247,12 +238,6 @@ REDWOOD_KERNEL RedwoodStatus redwood_metal_parallel_ternary_linear(
     const RedwoodMetalGrid grid = {
         {groups * threads, p->rows < 8 ? p->rows : (p->rows + 63) / 64, 1}, {threads, 1, 1}
     };
-    if (p->rows >= 8) {
-        if (__builtin_available(macOS 14.0, *)) {
-            return REDWOOD_METAL_DISPATCH(context, redwood_metal_parallel_ternary_linear_v31,
-                                          "matrix_proj", bindings, grid);
-        }
-    }
     return REDWOOD_METAL_DISPATCH(context, redwood_metal_parallel_ternary_linear,
                                   p->rows < 8 ? "vector_proj" : "matrix_proj", bindings, grid);
 }

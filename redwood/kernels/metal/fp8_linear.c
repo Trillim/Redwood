@@ -124,7 +124,7 @@ kernel void fp8_vector(
     }
 }
 
-template<uint type, typename A, bool gated>
+template<uint type, bool gated>
 kernel void fp8_matrix(
     device const uchar *input [[buffer(0)]],
     device const uchar *weight [[buffer(1)]],
@@ -138,7 +138,7 @@ kernel void fp8_matrix(
 ) {
     constexpr bool aligned = type != 0;
     constexpr uint depth = 16;
-    threadgroup A a[64 * depth];
+    threadgroup float a[64 * depth];
     threadgroup float b[64 * depth];
     uint row = tile.y * 64;
     constexpr uint columns = gated ? 32 : 64;
@@ -161,14 +161,7 @@ kernel void fp8_matrix(
             uint offset = tid % 2 * 8 + i * 4;
             uint k = base + offset;
             uint dst = line * depth + offset;
-            if (sizeof(A) == 2) {
-                size_t index = size_t(src_row) * p.row_stride + k;
-                auto bits = *reinterpret_cast<device const packed_ushort4 *>(input + index * 2);
-                *reinterpret_cast<threadgroup packed_ushort4 *>(a + dst) = bits;
-            } else {
-                float4 values = load_input<type>(input, p, src_row, k);
-                *reinterpret_cast<threadgroup packed_float4 *>(a + dst) = values;
-            }
+            *reinterpret_cast<threadgroup packed_float4 *>(a + dst) = load_input<type>(input, p, src_row, k);
             float4 values = 0;
             if (aligned || src_column < p.outputs) {
                 values = load_weight<aligned>(matrix, p, src_column, k) * scale;
@@ -186,7 +179,7 @@ kernel void fp8_matrix(
             }
             #pragma clang loop unroll(full)
             for (uint i = 0; i < 4; ++i) {
-                simdgroup_matrix<A, 8, 8> ax;
+                simdgroup_float8x8 ax;
                 simdgroup_load(ax, a + (y + i * 8) * depth + d, depth);
                 #pragma clang loop unroll(full)
                 for (uint j = 0; j < 4; ++j) {
@@ -220,23 +213,18 @@ kernel void fp8_matrix(
     template [[host_name("fp8_" #name)]] kernel decltype(fn<__VA_ARGS__, false>) fn<__VA_ARGS__, false>; \
     template [[host_name("fp8_gate_" #name)]] kernel decltype(fn<__VA_ARGS__, true>) fn<__VA_ARGS__, true>;
 
-#if __METAL_VERSION__ >= 310
-FP8_KERNEL(matrix_bf16, fp8_matrix, BF16, bfloat)
-#else
 FP8_KERNEL(vector, fp8_vector, 0)
 FP8_KERNEL(vector_bf16, fp8_vector, BF16)
 FP8_KERNEL(vector_fp32, fp8_vector, FP32)
-FP8_KERNEL(matrix, fp8_matrix, 0, float)
-FP8_KERNEL(matrix_bf16, fp8_matrix, BF16, float)
-FP8_KERNEL(matrix_fp32, fp8_matrix, FP32, float)
-#endif
+FP8_KERNEL(matrix, fp8_matrix, 0)
+FP8_KERNEL(matrix_bf16, fp8_matrix, BF16)
+FP8_KERNEL(matrix_fp32, fp8_matrix, FP32)
 
 #else
 
 #include "common.h"
 
 REDWOOD_METAL_LIBRARY(redwood_metal_fp8_linear);
-REDWOOD_METAL_LIBRARY(redwood_metal_fp8_linear_v31);
 
 typedef struct {
     size_t tokens, width, outputs, down_outputs;
@@ -291,9 +279,6 @@ static RedwoodStatus project(
         if (aligned && p->outputs % columns == 0) {
             if (p->input_dtype == REDWOOD_BF16) {
                 entry = p->gated ? "fp8_gate_matrix_bf16" : "fp8_matrix_bf16";
-                if (__builtin_available(macOS 14.0, *)) {
-                    return REDWOOD_METAL_DISPATCH(context, redwood_metal_fp8_linear_v31, entry, bindings, grid);
-                }
             } else if (p->input_dtype == REDWOOD_FP32) {
                 entry = p->gated ? "fp8_gate_matrix_fp32" : "fp8_matrix_fp32";
             }
