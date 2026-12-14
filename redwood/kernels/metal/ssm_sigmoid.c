@@ -7,7 +7,7 @@ using namespace metal;
 
 typedef struct {
     size_t count;
-    unsigned int dtype;
+    unsigned int dtype, value_dtype;
 } Parameters;
 
 #if defined(__METAL_VERSION__)
@@ -39,12 +39,14 @@ static inline float sigmoid(float x, uint dtype) {
 
 kernel void apply(
     device const ushort *input [[buffer(0)]],
-    device float *output [[buffer(1)]],
-    constant Parameters &p [[buffer(2)]],
+    device const ushort *value [[buffer(1)]],
+    device float *output [[buffer(2)]],
+    constant Parameters &p [[buffer(3)]],
     uint i [[thread_position_in_grid]]
 ) {
     float x = load(input, i, p.dtype);
-    output[i] = sigmoid(x, p.dtype);
+    float gate = sigmoid(x, p.dtype);
+    output[i] = p.value_dtype ? load(value, i, p.value_dtype) * gate : gate;
 }
 
 #else
@@ -55,10 +57,12 @@ static RedwoodStatus requirements(
     const void *parameters, size_t *inputs, size_t *outputs, size_t *scratch
 ) {
     const Parameters *p = parameters;
-    if (p->count > UINT32_MAX || !redwood_float(p->dtype)) {
+    if (p->count > UINT32_MAX || !redwood_float(p->dtype) ||
+        (p->value_dtype && !redwood_float(p->value_dtype))) {
         return REDWOOD_ERROR;
     }
     inputs[0] = p->count * redwood_itemsize(p->dtype);
+    inputs[1] = p->value_dtype ? p->count * redwood_itemsize(p->value_dtype) : inputs[0];
     outputs[0] = p->count * sizeof(float);
     *scratch = 0;
     return REDWOOD_OK;
@@ -76,14 +80,14 @@ REDWOOD_KERNEL RedwoodStatus redwood_metal_sigmoid(
     (void)scratch;
     const Parameters *p = parameters;
     const RedwoodMetalBinding bindings[] = {
-        {inputs[0], 0}, {outputs[0], 0}, {p, sizeof(*p)}
+        {inputs[0], 0}, {inputs[1], 0}, {outputs[0], 0}, {p, sizeof(*p)}
     };
     const RedwoodMetalGrid grid = {{p->count, 1, 1}, {0, 1, 1}};
     return REDWOOD_METAL_DISPATCH(context, redwood_metal_sigmoid, "apply", bindings, grid);
 }
 
 REDWOOD_KERNEL const char *redwood_metal_sigmoid_rdl(void) {
-    return "from redwood.rdl import *\n"
+    return "from redwood.rdl import Cast, Mul, Sigmoid, Tensor\n"
            "from redwood.compiler.kernels.bindings import _contiguous_strides, _native_dtype, _product\n"
            "\n"
            "def bind(context):\n"
@@ -92,21 +96,31 @@ REDWOOD_KERNEL const char *redwood_metal_sigmoid_rdl(void) {
            "        raise ValueError('Sigmoid requires native floating tensors')\n"
            "    if x.strides and x.strides != _contiguous_strides(x.shape):\n"
            "        raise ValueError('Sigmoid requires contiguous input')\n"
-           "    return {'count': _product(x.shape), 'dtype': _native_dtype(x.dtype)}\n"
+           "    value = context.inputs.get('value')\n"
+           "    if value is not None and (value.dtype not in ('fp16', 'bf16', 'fp32') or value.shape != x.shape or\n"
+           "            (value.strides and value.strides != _contiguous_strides(value.shape))):\n"
+           "        raise ValueError('Sigmoid gate requires an equal contiguous value tensor')\n"
+           "    return dict(count=_product(x.shape), dtype=_native_dtype(x.dtype),\n"
+           "                value_dtype=_native_dtype(value.dtype) if value is not None else 0)\n"
            "\n"
            "def pattern(x: Tensor) -> tuple[Tensor, ...]:\n"
-           "    return (Sigmoid(x),)\n";
+           "    return (Sigmoid(x),)\n"
+           "def gated(x: Tensor, value: Tensor) -> tuple[Tensor, ...]:\n"
+           "    return (Mul(Cast(value, 'fp32'), Sigmoid(x)),)\n"
+           "physical_inputs = ('x', 'x')\n"
+           "pattern_variants = {gated: ('x', 'value')}\n";
 }
 
 REDWOOD_KERNEL const RedwoodParameterSchema *redwood_metal_sigmoid_parameters(void) {
     static const RedwoodParameter fields[] = {
         {"count", "size_t", offsetof(Parameters, count), NULL},
-        {"dtype", "uint32_t", offsetof(Parameters, dtype), NULL}
+        {"dtype", "uint32_t", offsetof(Parameters, dtype), NULL},
+        {"value_dtype", "uint32_t", offsetof(Parameters, value_dtype), NULL}
     };
-    static const size_t inputs[] = {2}, outputs[] = {2};
+    static const size_t inputs[] = {2, 2}, outputs[] = {2};
     static const RedwoodParameterSchema schema = {
         sizeof(Parameters), REDWOOD_ALIGNOF(Parameters), sizeof(fields) / sizeof(fields[0]),
-        fields, 1, 1, requirements, can_alias, inputs, outputs, 1
+        fields, 2, 1, requirements, can_alias, inputs, outputs, 1
     };
     return &schema;
 }

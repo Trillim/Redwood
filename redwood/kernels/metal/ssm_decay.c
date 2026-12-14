@@ -12,6 +12,7 @@ typedef struct {
     unsigned int input_dtype;
     unsigned int bias_dtype;
     unsigned int output_dtype;
+    unsigned int use_log_scale;
 } Parameters;
 
 #if defined(__METAL_VERSION__)
@@ -44,7 +45,7 @@ static inline void store(device ushort *data, size_t index, float x, uint dtype)
 }
 
 kernel void decay(
-    device const ushort *log_scale [[buffer(0)]],
+    device const ushort *scales [[buffer(0)]],
     device const ushort *input [[buffer(1)]],
     device const ushort *bias [[buffer(2)]],
     device ushort *output [[buffer(3)]],
@@ -53,12 +54,13 @@ kernel void decay(
 ) {
     uint channel = i % uint(p.channels);
     uint dtype = p.input_dtype == p.bias_dtype ? p.input_dtype : FP32;
-    float scale = rounded(precise::exp(load(log_scale, channel, p.scale_dtype)), p.scale_dtype);
+    float scale = load(scales, channel, p.scale_dtype);
+    if (p.use_log_scale) scale = -rounded(precise::exp(scale), p.scale_dtype);
     float x = rounded(load(input, i, p.input_dtype) + load(bias, channel, p.bias_dtype), dtype);
     float e = rounded(precise::exp(-abs(x)), dtype);
     float tail = rounded(precise::log(rounded(e + 1.0f, dtype)), dtype);
     float value = rounded(max(x, 0.0f) + tail, dtype);
-    store(output, i, -scale * value, p.output_dtype);
+    store(output, i, scale * value, p.output_dtype);
 }
 
 #else
@@ -71,7 +73,7 @@ static RedwoodStatus requirements(
     const Parameters *p = parameters;
     if (p->count > UINT32_MAX || !p->channels || p->channels > UINT32_MAX || p->count % p->channels
         || !redwood_float(p->scale_dtype) || !redwood_float(p->input_dtype)
-        || !redwood_float(p->bias_dtype) || !redwood_float(p->output_dtype)) {
+        || !redwood_float(p->bias_dtype) || !redwood_float(p->output_dtype) || p->use_log_scale > 1) {
         return REDWOOD_ERROR;
     }
     inputs[0] = p->channels * redwood_itemsize(p->scale_dtype);
@@ -100,17 +102,22 @@ REDWOOD_KERNEL const char *redwood_metal_ssm_decay_rdl(void) {
            "from redwood.compiler.kernels.bindings import _contiguous_strides, _native_dtype, _product\n"
            "def pattern(log_scale: Tensor, x: Tensor, bias: Tensor) -> tuple[Tensor, ...]:\n"
            "    return (Mul(Mul(Exp(log_scale), -1), Softplus(Add(x, bias))),)\n"
+           "def scaled(scale: Tensor, x: Tensor, bias: Tensor) -> tuple[Tensor, ...]:\n"
+           "    return (Mul(scale, Softplus(Add(x, bias))),)\n"
+           "pattern_variants = {scaled: ('scale', 'x', 'bias')}\n"
            "def bind(context):\n"
-           "    scale, x, bias = (context.inputs[k] for k in ('log_scale', 'x', 'bias'))\n"
+           "    use_log_scale = 'log_scale' in context.inputs\n"
+           "    scale = context.inputs['log_scale' if use_log_scale else 'scale']\n"
+           "    x, bias = context.inputs['x'], context.inputs['bias']\n"
            "    output = context.outputs[0]\n"
            "    if not x.shape or scale.shape != x.shape[-1:] or bias.shape != scale.shape or output.shape != x.shape:\n"
-           "        raise ValueError('Decay expects one log scale and bias per channel')\n"
+           "        raise ValueError('Decay expects one scale and bias per channel')\n"
            "    for tensor in (scale, x, bias, output):\n"
            "        if tensor.dtype not in ('fp16', 'bf16', 'fp32') or tensor.strides != _contiguous_strides(tensor.shape):\n"
            "            raise ValueError('Decay requires contiguous floating tensors')\n"
            "    return dict(count=_product(x.shape), channels=x.shape[-1], scale_dtype=_native_dtype(scale.dtype),\n"
            "                input_dtype=_native_dtype(x.dtype), bias_dtype=_native_dtype(bias.dtype),\n"
-           "                output_dtype=_native_dtype(output.dtype))\n";
+           "                output_dtype=_native_dtype(output.dtype), use_log_scale=int(use_log_scale))\n";
 }
 
 REDWOOD_KERNEL const RedwoodParameterSchema *redwood_metal_ssm_decay_parameters(void) {
@@ -120,7 +127,8 @@ REDWOOD_KERNEL const RedwoodParameterSchema *redwood_metal_ssm_decay_parameters(
         {"scale_dtype", "uint32_t", offsetof(Parameters, scale_dtype), NULL},
         {"input_dtype", "uint32_t", offsetof(Parameters, input_dtype), NULL},
         {"bias_dtype", "uint32_t", offsetof(Parameters, bias_dtype), NULL},
-        {"output_dtype", "uint32_t", offsetof(Parameters, output_dtype), NULL}
+        {"output_dtype", "uint32_t", offsetof(Parameters, output_dtype), NULL},
+        {"use_log_scale", "uint32_t", offsetof(Parameters, use_log_scale), NULL}
     };
     static const size_t inputs[] = {2, 2, 2}, outputs[] = {2};
     static const RedwoodParameterSchema schema = {

@@ -1,7 +1,7 @@
 typedef struct {
     unsigned int tokens, channels, taps;
     unsigned int token_stride, channel_stride, weight_stride, tap_stride;
-    unsigned int input_dtype, weight_dtype, state_dtype, output_dtype;
+    unsigned int input_dtype, weight_dtype, state_dtype, output_dtype, silu_dtype;
 } Parameters;
 
 #if defined(__METAL_VERSION__)
@@ -16,15 +16,30 @@ static inline float load(device const ushort *data, uint index, uint dtype) {
     return dtype == FP16 ? float(as_type<half>(data[index])) : as_type<float>(uint(data[index]) << 16);
 }
 
+static inline ushort bf16(float value) {
+    uint bits = as_type<uint>(value);
+    return (bits & 0x7fffffffu) > 0x7f800000u ? ushort((bits >> 16) | 64)
+        : ushort((bits + 0x7fffu + ((bits >> 16) & 1u)) >> 16);
+}
+
+static inline float rounded(float value, uint dtype) {
+    return dtype == FP16 ? float(half(value)) : as_type<float>(uint(bf16(value)) << 16);
+}
+
+static inline float silu(float value, uint dtype) {
+    float x = rounded(value, dtype);
+    float e = rounded(exp(-abs(x)), dtype);
+    float denominator = rounded(e + 1.0f, dtype);
+    return x * (x >= 0.0f ? 1.0f / denominator : rounded(e / denominator, dtype));
+}
+
 static inline void store(device ushort *data, uint index, float value, uint dtype) {
     if (dtype == FP32) {
         reinterpret_cast<device float *>(data)[index] = value;
     } else if (dtype == FP16) {
         data[index] = as_type<ushort>(half(value));
     } else {
-        uint bits = as_type<uint>(value);
-        data[index] = (bits & 0x7fffffffu) > 0x7f800000u ? ushort((bits >> 16) | 64)
-            : ushort((bits + 0x7fffu + ((bits >> 16) & 1u)) >> 16);
+        data[index] = bf16(value);
     }
 }
 
@@ -44,7 +59,8 @@ kernel void step(
     }
     float current = load(x, c * p.channel_stride, p.input_dtype);
     float last = load(weight, c * p.weight_stride + history * p.tap_stride, p.weight_dtype);
-    store(result, c, sum + current * last, p.output_dtype);
+    sum += current * last;
+    store(result, c, p.silu_dtype ? silu(sum, p.silu_dtype) : sum, p.output_dtype);
     store(next, base + history - 1, current, p.state_dtype);
 }
 
@@ -73,7 +89,14 @@ kernel void prefill(
                 if (start + i < p.tokens) sums[i] += sample(x, previous, p, c, start + i + k) * w;
             }
         }
-        for (uint i = 0; i < 8; ++i) tile[tid.y * 8 + i][tid.x] = sums[i];
+        for (uint i = 0; i < 8; ++i) {
+            if (!p.silu_dtype) {
+                tile[tid.y * 8 + i][tid.x] = sums[i];
+            } else if (start + i < p.tokens) {
+                reinterpret_cast<device float *>(result)[(start + i) * p.channels + c] =
+                    silu(sums[i], p.silu_dtype);
+            }
+        }
         if (!start) {
             for (uint i = 0; i < p.taps - 1; ++i) {
                 float tail = sample(x, previous, p, c, p.tokens + i);
@@ -81,6 +104,7 @@ kernel void prefill(
             }
         }
     }
+    if (p.silu_dtype) return;
     threadgroup_barrier(mem_flags::mem_threadgroup);
     uint t = group.y * 32 + tid.x;
     if (t < p.tokens) {
@@ -107,7 +131,9 @@ static RedwoodStatus requirements(
         p->channels > UINT32_MAX / p->tokens || p->channels > UINT32_MAX / (p->taps - 1) ||
         !redwood_float(p->input_dtype) || !redwood_float(p->weight_dtype) ||
         !redwood_float(p->state_dtype) || !redwood_float(p->output_dtype) ||
-        (p->state_dtype != REDWOOD_FP32 && p->state_dtype != p->input_dtype)) {
+        (p->state_dtype != REDWOOD_FP32 && p->state_dtype != p->input_dtype) ||
+        (p->silu_dtype && (p->output_dtype != REDWOOD_FP32 ||
+            (p->silu_dtype != REDWOOD_BF16 && p->silu_dtype != REDWOOD_FP16)))) {
         return REDWOOD_ERROR;
     }
     size_t x_shape[] = {p->tokens, p->channels}, w_shape[] = {p->channels, p->taps};
@@ -147,13 +173,17 @@ REDWOOD_KERNEL RedwoodStatus redwood_metal_causal_conv(
 }
 
 REDWOOD_KERNEL const char *redwood_metal_causal_conv_rdl(void) {
-    return "from redwood.rdl import Concat, Conv, Permute, Slice, Tensor\n"
+    return "from redwood.rdl import Cast, Concat, Conv, DType, Mul, Permute, Sigmoid, Slice, Tensor\n"
            "from redwood.compiler.kernels.bindings import _contiguous_strides, _DTYPE_IDS\n"
-           "def pattern(x: Tensor, weight: Tensor, previous: Tensor, *, kernel: int, groups: int) -> tuple[Tensor, ...]:\n"
+           "def pattern(x: Tensor, weight: Tensor, previous: Tensor, *, kernel: int, groups: int,\n"
+           "            silu_dtype: DType | None = None) -> tuple[Tensor, ...]:\n"
            "    if kernel < 2:\n"
            "        raise ValueError('causal convolution requires history')\n"
            "    sequence = Concat((previous, Permute(x, (1, 0))), axis=1, rank=2)\n"
            "    result = Conv(sequence, weight, kernel=(kernel,), groups=groups)\n"
+           "    if silu_dtype:\n"
+           "        gate = Cast(Permute(result, (1, 0)), silu_dtype)\n"
+           "        result = Mul(Cast(gate, 'fp32'), Sigmoid(gate))\n"
            "    tail = Slice(sequence, axis=1, start=-(kernel - 1), rank=2)\n"
            "    return result, tail\n"
            "def bind(c):\n"
@@ -173,7 +203,8 @@ REDWOOD_KERNEL const char *redwood_metal_causal_conv_rdl(void) {
            "    return dict(tokens=x.shape[0], channels=groups, taps=taps, token_stride=xs[0],\n"
            "                channel_stride=xs[1], weight_stride=ws[0], tap_stride=ws[2],\n"
            "                input_dtype=_DTYPE_IDS[x.dtype], weight_dtype=_DTYPE_IDS[w.dtype],\n"
-           "                state_dtype=_DTYPE_IDS[previous.dtype], output_dtype=_DTYPE_IDS[result.dtype])\n";
+           "                state_dtype=_DTYPE_IDS[previous.dtype], output_dtype=_DTYPE_IDS[result.dtype],\n"
+           "                silu_dtype=_DTYPE_IDS.get(c.attrs.get('silu_dtype'), 0))\n";
 }
 
 REDWOOD_KERNEL const RedwoodParameterSchema *redwood_metal_causal_conv_parameters(void) {
@@ -188,7 +219,8 @@ REDWOOD_KERNEL const RedwoodParameterSchema *redwood_metal_causal_conv_parameter
         {"input_dtype", "uint32_t", offsetof(Parameters, input_dtype), NULL},
         {"weight_dtype", "uint32_t", offsetof(Parameters, weight_dtype), NULL},
         {"state_dtype", "uint32_t", offsetof(Parameters, state_dtype), NULL},
-        {"output_dtype", "uint32_t", offsetof(Parameters, output_dtype), NULL}
+        {"output_dtype", "uint32_t", offsetof(Parameters, output_dtype), NULL},
+        {"silu_dtype", "uint32_t", offsetof(Parameters, silu_dtype), NULL}
     };
     static const size_t inputs[] = {2, 2, 2}, outputs[] = {2, 2};
     static const RedwoodParameterSchema schema = {
