@@ -126,7 +126,7 @@ static void load_blas(void) {
 #endif
 }
 
-static bool initialize_blas(const RedwoodKernelContext *context) {
+static RedwoodStatus initialize_blas(const RedwoodKernelContext *context) {
     if (atomic_load_explicit(&blas_state, memory_order_acquire) != 2) {
         unsigned expected = 0;
         if (atomic_compare_exchange_strong_explicit(&blas_state, &expected, 1,
@@ -136,13 +136,13 @@ static bool initialize_blas(const RedwoodKernelContext *context) {
         } else {
             while (atomic_load_explicit(&blas_state, memory_order_acquire) != 2) {
                 if (context->is_cancelled(context->cancellation_context)) {
-                    return false;
+                    return REDWOOD_CANCELLED;
                 }
                 atomic_signal_fence(memory_order_acquire);
             }
         }
     }
-    return sgemm != NULL;
+    return sgemm ? REDWOOD_OK : REDWOOD_ERROR;
 }
 
 static bool payload(size_t rows, size_t columns, size_t *bytes) {
@@ -150,7 +150,6 @@ static bool payload(size_t rows, size_t columns, size_t *bytes) {
     *bytes = rows * columns * 2;
     return true;
 }
-
 
 static bool use_long_tile(const RedwoodAttentionParameters *p) {
     size_t visible = p->windowed && p->window < p->length ? p->window : p->length;
@@ -492,7 +491,11 @@ REDWOOD_KERNEL RedwoodStatus redwood_x86_attention_16bit_blas_avx2(
     bool standard = (_mm_getcsr() & 0xffc0) == 0x1f80;
     bool decode_bf16 = standard && p->queries == 1 && p->q_dtype == REDWOOD_BF16 &&
                        p->key_dim % 16 == 0 && p->value_dim % 8 == 0;
-    bool use_blas = standard && !decode_bf16 && initialize_blas(context);
+    bool use_blas = standard && !decode_bf16;
+    if (use_blas) {
+        RedwoodStatus status = initialize_blas(context);
+        if (status != REDWOOD_OK) return status;
+    }
     AttentionTile tile = use_blas && use_long_tile(p) ? long_tile : short_tile;
     RedwoodAttentionTask task = {outputs[0], inputs[0], inputs[1], inputs[2], scratch, p, context,
                                  use_blas, decode_bf16, tile};

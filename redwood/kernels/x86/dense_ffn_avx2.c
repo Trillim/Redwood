@@ -1,9 +1,7 @@
 #include "common.h"
-#include <cpuid.h>
 #include <immintrin.h>
 #include <math.h>
 
-#define MODE 3
 #define VECTOR __attribute__((target("avx2")))
 
 typedef struct {
@@ -12,9 +10,6 @@ typedef struct {
     size_t a_row_stride, a_col_stride, b_row_stride, b_col_stride;
     uint32_t a_dtype, b_dtype, out_dtype;
     size_t a_storage_rows, a_storage_columns, b_storage_rows, b_storage_columns;
-#if MODE != 3
-    uint32_t linear_dtype, bias_dtype;
-#endif
 } Projection;
 
 typedef struct {
@@ -22,8 +17,6 @@ typedef struct {
     const void *input, *weight, *third;
     const Projection *p;
     const RedwoodKernelContext *context;
-    bool f16c;
-    bool fma;
 } Task;
 
 static bool matrix_span(size_t base, size_t rows, size_t columns, size_t row_stride, size_t col_stride, size_t capacity) {
@@ -41,16 +34,8 @@ static RedwoodStatus projection_requirements(const void *parameters, size_t *inp
     const Projection *p = parameters;
     inputs[0] = inputs[1] = inputs[2] = outputs[0] = *scratch = 0;
     if (!redwood_float(p->a_dtype) || !redwood_float(p->b_dtype) || !redwood_float(p->out_dtype)
-#if MODE != 3
-        || !redwood_float(p->bias_dtype) || !redwood_float(p->linear_dtype)
-#endif
-#if MODE == 1 || MODE == 2
-        || p->a_dtype != REDWOOD_FP32 || p->out_dtype != REDWOOD_FP32
-#endif
-#if MODE == 3
         || p->out_dtype != REDWOOD_FP32 || (p->a_dtype == p->b_dtype && p->a_dtype != REDWOOD_FP32)
         || p->rank || p->batches != 1 || p->a_col_stride != 1 || p->b_row_stride != 1 || p->b_col_stride != p->k
-#endif
     ) {
         return REDWOOD_ERROR;
     }
@@ -87,37 +72,18 @@ static RedwoodStatus projection_requirements(const void *parameters, size_t *inp
         inputs[0] = a_count * redwood_itemsize(p->a_dtype);
         inputs[1] = b_count * redwood_itemsize(p->b_dtype);
     }
-#if MODE == 3
     inputs[2] = inputs[1];
-#else
-    if (p->n > SIZE_MAX / redwood_itemsize(p->bias_dtype)) {
-        return REDWOOD_ERROR;
-    }
-    inputs[2] = p->n * redwood_itemsize(p->bias_dtype);
-#endif
     outputs[0] = p->batches * p->m * p->n * redwood_itemsize(p->out_dtype);
     return REDWOOD_OK;
 }
 
-static unsigned optional_features(void) {
-    unsigned eax, ebx, ecx, edx;
-    return __get_cpuid(1, &eax, &ebx, &ecx, &edx) ? ecx : 0;
-}
-
-__attribute__((target("avx2,f16c"))) static __m256 load_half(const uint16_t *source) {
-    return _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *)source));
-}
-
-VECTOR static inline __attribute__((always_inline)) __m256 load8(const void *data, size_t index, uint32_t dtype, bool f16c) {
+VECTOR static inline __attribute__((always_inline)) __m256 load8(const void *data, size_t index, uint32_t dtype) {
     if (dtype == REDWOOD_FP32) {
         return _mm256_loadu_ps((const float *)data + index);
     }
     const uint16_t *source = (const uint16_t *)data + index;
     if (dtype == REDWOOD_BF16) {
         return _mm256_castsi256_ps(_mm256_slli_epi32(_mm256_cvtepu16_epi32(_mm_loadu_si128((const __m128i *)source)), 16));
-    }
-    if (f16c) {
-        return load_half(source);
     }
     float values[8];
     for (size_t lane = 0; lane < 8; ++lane) {
@@ -134,222 +100,15 @@ VECTOR static float sum8(__m256 value) {
 
 VECTOR static void store(const Task *task, size_t index, size_t column, float value, float up) {
     const Projection *p = task->p;
-#if MODE == 3
     (void)column;
     if (task->third != NULL) {
         float decay = expf(-fabsf(value));
         float sigmoid = value >= 0 ? 1.0f / (1.0f + decay) : decay / (1.0f + decay);
         value = value * sigmoid * up;
     }
-#else
-    (void)up;
-    if (p->linear_dtype == REDWOOD_FP16) {
-        value = redwood_fp16(redwood_to_fp16(value));
-    } else if (p->linear_dtype == REDWOOD_BF16) {
-        value = redwood_bf16(redwood_to_bf16(value));
-    }
-    value += redwood_load(task->third, column, p->bias_dtype).f;
-#if MODE == 1
-    float decay = expf(-fabsf(value));
-    float sigmoid = value >= 0 ? 1.0f / (1.0f + decay) : decay / (1.0f + decay);
-    value *= sigmoid;
-#elif MODE == 2
-    value = value * (0.5f * (1.0f + erff(value * 0.70710678118654752440f)));
-#endif
-#endif
     RedwoodValue result = {.f = value};
     redwood_store(task->output, index, p->out_dtype, result);
 }
-
-
-#define DENSE_FAST __attribute__((target("avx2,fma,f16c")))
-
-DENSE_FAST static inline __attribute__((always_inline)) __m256 fast_load8(const void *data, size_t index, uint32_t dtype) {
-    if (dtype == REDWOOD_FP32) {
-        return _mm256_loadu_ps((const float *)data + index);
-    }
-    __m128i bits = _mm_loadu_si128((const __m128i *)((const uint16_t *)data + index));
-    if (dtype == REDWOOD_FP16) {
-        return _mm256_cvtph_ps(bits);
-    }
-    return _mm256_castsi256_ps(_mm256_slli_epi32(_mm256_cvtepu16_epi32(bits), 16));
-}
-
-DENSE_FAST static RedwoodStatus fast_dense_project(void *opaque, size_t tile, size_t worker) {
-    (void)worker;
-    const Task *task = opaque;
-    const Projection *p = task->p;
-    size_t row_tiles = p->m / 4 + (p->m % 4 != 0);
-    size_t column_tiles = p->n / 32 + (p->n % 32 != 0);
-    size_t batch = tile / column_tiles / row_tiles;
-    size_t row = tile / column_tiles % row_tiles * 4;
-    size_t rows = p->m - row < 4 ? p->m - row : 4;
-    size_t first = tile % column_tiles * 32, end = p->n - first < 32 ? p->n : first + 32;
-    size_t a_base = redwood_offset(batch, p->rank, p->batch_shape, p->a_batch_strides) + row * p->a_row_stride;
-    size_t b_base = redwood_offset(batch, p->rank, p->batch_shape, p->b_batch_strides);
-    for (size_t column = first; column < end; column += 2) {
-        size_t second = column + 1 < end ? column + 1 : column;
-        __m256 a0 = _mm256_setzero_ps(), a1 = a0, b0 = a0, b1 = a0, c0 = a0, c1 = a0, d0 = a0, d1 = a0;
-        size_t k = 0;
-        for (; p->k - k >= 8; k += 8) {
-            if ((k & 1023) == 0 && task->context->is_cancelled(task->context->cancellation_context)) {
-                return REDWOOD_CANCELLED;
-            }
-            __m256 w0 = fast_load8(task->weight, b_base + column * p->b_col_stride + k, p->b_dtype);
-            __m256 w1 = fast_load8(task->weight, b_base + second * p->b_col_stride + k, p->b_dtype);
-            __m256 x = fast_load8(task->input, a_base + k, p->a_dtype);
-            a0 = _mm256_fmadd_ps(x, w0, a0);
-            a1 = _mm256_fmadd_ps(x, w1, a1);
-            if (rows > 1) {
-                x = fast_load8(task->input, a_base + p->a_row_stride + k, p->a_dtype);
-                b0 = _mm256_fmadd_ps(x, w0, b0);
-                b1 = _mm256_fmadd_ps(x, w1, b1);
-            }
-            if (rows > 2) {
-                x = fast_load8(task->input, a_base + 2 * p->a_row_stride + k, p->a_dtype);
-                c0 = _mm256_fmadd_ps(x, w0, c0);
-                c1 = _mm256_fmadd_ps(x, w1, c1);
-            }
-            if (rows > 3) {
-                x = fast_load8(task->input, a_base + 3 * p->a_row_stride + k, p->a_dtype);
-                d0 = _mm256_fmadd_ps(x, w0, d0);
-                d1 = _mm256_fmadd_ps(x, w1, d1);
-            }
-        }
-        float sums[4][2] = {{sum8(a0), sum8(a1)}, {sum8(b0), sum8(b1)}, {sum8(c0), sum8(c1)}, {sum8(d0), sum8(d1)}};
-        for (; k < p->k; ++k) {
-            for (size_t r = 0; r < rows; ++r) {
-                float x = redwood_load(task->input, a_base + r * p->a_row_stride + k, p->a_dtype).f;
-                sums[r][0] += x * redwood_load(task->weight, b_base + column * p->b_col_stride + k, p->b_dtype).f;
-                sums[r][1] += x * redwood_load(task->weight, b_base + second * p->b_col_stride + k, p->b_dtype).f;
-            }
-        }
-        for (size_t r = 0; r < rows; ++r) {
-            size_t index = (batch * p->m + row + r) * p->n;
-            store(task, index + column, column, sums[r][0], 0);
-            if (second != column) {
-                store(task, index + second, second, sums[r][1], 0);
-            }
-        }
-    }
-    return task->context->is_cancelled(task->context->cancellation_context) ? REDWOOD_CANCELLED : REDWOOD_OK;
-}
-
-#if MODE == 3
-DENSE_FAST static RedwoodStatus fast_glu_project(void *opaque, size_t tile, size_t worker) {
-    (void)worker;
-    const Task *task = opaque;
-    const Projection *p = task->p;
-    size_t row_tiles = p->m / 2 + (p->m % 2 != 0);
-    size_t column_tiles = p->n / 32 + (p->n % 32 != 0);
-    size_t batch = tile / column_tiles / row_tiles;
-    size_t row = tile / column_tiles % row_tiles * 2;
-    size_t rows = p->m - row < 2 ? p->m - row : 2;
-    size_t first = tile % column_tiles * 32, end = p->n - first < 32 ? p->n : first + 32;
-    size_t a_base = redwood_offset(batch, p->rank, p->batch_shape, p->a_batch_strides) + row * p->a_row_stride;
-    size_t b_base = redwood_offset(batch, p->rank, p->batch_shape, p->b_batch_strides);
-    for (size_t column = first; column < end; column += 2) {
-        size_t second = column + 1 < end ? column + 1 : column;
-        __m256 a0 = _mm256_setzero_ps(), a1 = a0, b0 = a0, b1 = a0, c0 = a0, c1 = a0, d0 = a0, d1 = a0;
-        size_t k = 0;
-        for (; p->k - k >= 8; k += 8) {
-            if ((k & 1023) == 0 && task->context->is_cancelled(task->context->cancellation_context)) {
-                return REDWOOD_CANCELLED;
-            }
-            size_t first_weight = b_base + column * p->b_col_stride + k;
-            size_t second_weight = b_base + second * p->b_col_stride + k;
-            __m256 w0 = fast_load8(task->weight, first_weight, p->b_dtype);
-            __m256 w1 = fast_load8(task->weight, second_weight, p->b_dtype);
-            __m256 u0 = fast_load8(task->third, first_weight, p->b_dtype);
-            __m256 u1 = fast_load8(task->third, second_weight, p->b_dtype);
-            __m256 x = fast_load8(task->input, a_base + k, p->a_dtype);
-            a0 = _mm256_fmadd_ps(x, w0, a0);
-            a1 = _mm256_fmadd_ps(x, w1, a1);
-            c0 = _mm256_fmadd_ps(x, u0, c0);
-            c1 = _mm256_fmadd_ps(x, u1, c1);
-            if (rows > 1) {
-                x = fast_load8(task->input, a_base + p->a_row_stride + k, p->a_dtype);
-                b0 = _mm256_fmadd_ps(x, w0, b0);
-                b1 = _mm256_fmadd_ps(x, w1, b1);
-                d0 = _mm256_fmadd_ps(x, u0, d0);
-                d1 = _mm256_fmadd_ps(x, u1, d1);
-            }
-        }
-        float gates[2][2] = {{sum8(a0), sum8(a1)}, {sum8(b0), sum8(b1)}};
-        float ups[2][2] = {{sum8(c0), sum8(c1)}, {sum8(d0), sum8(d1)}};
-        for (; k < p->k; ++k) {
-            for (size_t r = 0; r < rows; ++r) {
-                float x = redwood_load(task->input, a_base + r * p->a_row_stride + k, p->a_dtype).f;
-                size_t first_weight = b_base + column * p->b_col_stride + k;
-                size_t second_weight = b_base + second * p->b_col_stride + k;
-                gates[r][0] += x * redwood_load(task->weight, first_weight, p->b_dtype).f;
-                gates[r][1] += x * redwood_load(task->weight, second_weight, p->b_dtype).f;
-                ups[r][0] += x * redwood_load(task->third, first_weight, p->b_dtype).f;
-                ups[r][1] += x * redwood_load(task->third, second_weight, p->b_dtype).f;
-            }
-        }
-        for (size_t r = 0; r < rows; ++r) {
-            size_t index = (batch * p->m + row + r) * p->n;
-            store(task, index + column, column, gates[r][0], ups[r][0]);
-            if (second != column) {
-                store(task, index + second, second, gates[r][1], ups[r][1]);
-            }
-        }
-    }
-    return task->context->is_cancelled(task->context->cancellation_context) ? REDWOOD_CANCELLED : REDWOOD_OK;
-}
-DENSE_FAST static RedwoodStatus fast_glu_prefill(void *opaque, size_t tile, size_t worker) {
-    (void)worker;
-    const Task *task = opaque;
-    const Projection *p = task->p;
-    size_t column_tiles = p->n / 32 + (p->n % 32 != 0);
-    size_t row = tile / column_tiles * 4;
-    size_t rows = p->m - row < 4 ? p->m - row : 4;
-    size_t first = tile % column_tiles * 32, end = p->n - first < 32 ? p->n : first + 32;
-    size_t a_base = row * p->a_row_stride;
-    size_t a1 = rows > 1 ? a_base + p->a_row_stride : a_base;
-    size_t a2 = rows > 2 ? a_base + 2 * p->a_row_stride : a_base;
-    size_t a3 = rows > 3 ? a_base + 3 * p->a_row_stride : a_base;
-    for (size_t column = first; column < end; ++column) {
-        __m256 gate0 = _mm256_setzero_ps(), gate1 = gate0, gate2 = gate0, gate3 = gate0;
-        __m256 up0 = gate0, up1 = gate0, up2 = gate0, up3 = gate0;
-        size_t weight = column * p->b_col_stride;
-        size_t k = 0;
-        for (; p->k - k >= 8; k += 8) {
-            if ((k & 1023) == 0 && task->context->is_cancelled(task->context->cancellation_context)) {
-                return REDWOOD_CANCELLED;
-            }
-            __m256 gate = fast_load8(task->weight, weight + k, p->b_dtype);
-            __m256 up = fast_load8(task->third, weight + k, p->b_dtype);
-            __m256 x = fast_load8(task->input, a_base + k, p->a_dtype);
-            gate0 = _mm256_fmadd_ps(x, gate, gate0);
-            up0 = _mm256_fmadd_ps(x, up, up0);
-            x = fast_load8(task->input, a1 + k, p->a_dtype);
-            gate1 = _mm256_fmadd_ps(x, gate, gate1);
-            up1 = _mm256_fmadd_ps(x, up, up1);
-            x = fast_load8(task->input, a2 + k, p->a_dtype);
-            gate2 = _mm256_fmadd_ps(x, gate, gate2);
-            up2 = _mm256_fmadd_ps(x, up, up2);
-            x = fast_load8(task->input, a3 + k, p->a_dtype);
-            gate3 = _mm256_fmadd_ps(x, gate, gate3);
-            up3 = _mm256_fmadd_ps(x, up, up3);
-        }
-        const __m256 gates[] = {gate0, gate1, gate2, gate3}, ups[] = {up0, up1, up2, up3};
-        for (size_t r = 0; r < rows; ++r) {
-            float gate = sum8(gates[r]), up = sum8(ups[r]);
-            size_t input = a_base + r * p->a_row_stride;
-            for (size_t depth = k; depth < p->k; ++depth) {
-                float x = redwood_load(task->input, input + depth, p->a_dtype).f;
-                gate += x * redwood_load(task->weight, weight + depth, p->b_dtype).f;
-                up += x * redwood_load(task->third, weight + depth, p->b_dtype).f;
-            }
-            store(task, (row + r) * p->n + column, column, gate, up);
-        }
-    }
-    return task->context->is_cancelled(task->context->cancellation_context) ? REDWOOD_CANCELLED : REDWOOD_OK;
-}
-
-#endif
 
 VECTOR static RedwoodStatus project_columns(const Task *task, size_t a_base, size_t b_base, size_t batch, size_t first_row, size_t rows, size_t first, size_t end) {
     const Projection *p = task->p;
@@ -366,17 +125,13 @@ VECTOR static RedwoodStatus project_columns(const Task *task, size_t a_base, siz
             size_t index = b_base + k * p->b_row_stride + column;
             __m256 weight, up_weight = _mm256_setzero_ps();
             if (count == 8) {
-                weight = load8(task->weight, index, p->b_dtype, task->f16c);
-#if MODE == 3
-                up_weight = task->third != NULL ? load8(task->third, index, p->b_dtype, task->f16c) : _mm256_setzero_ps();
-#endif
+                weight = load8(task->weight, index, p->b_dtype);
+                up_weight = task->third != NULL ? load8(task->third, index, p->b_dtype) : _mm256_setzero_ps();
             } else {
                 float lanes[8] = {0}, up_lanes[8] = {0};
                 for (size_t lane = 0; lane < count; ++lane) {
                     lanes[lane] = redwood_load(task->weight, index + lane, p->b_dtype).f;
-#if MODE == 3
                     up_lanes[lane] = task->third != NULL ? redwood_load(task->third, index + lane, p->b_dtype).f : 0;
-#endif
                 }
                 weight = _mm256_loadu_ps(lanes);
                 up_weight = _mm256_loadu_ps(up_lanes);
@@ -384,11 +139,7 @@ VECTOR static RedwoodStatus project_columns(const Task *task, size_t a_base, siz
             for (size_t row = 0; row < rows; ++row) {
                 __m256 input = _mm256_set1_ps(redwood_load(task->input, a_base + row * p->a_row_stride + k * p->a_col_stride, p->a_dtype).f);
                 sums[row] = _mm256_add_ps(sums[row], _mm256_mul_ps(input, weight));
-#if MODE == 3
                 ups[row] = _mm256_add_ps(ups[row], _mm256_mul_ps(input, up_weight));
-#else
-                (void)up_weight;
-#endif
             }
         }
         for (size_t row = 0; row < rows; ++row) {
@@ -407,15 +158,7 @@ VECTOR static RedwoodStatus project(void *opaque, size_t tile, size_t worker) {
     (void)worker;
     const Task *task = opaque;
     const Projection *p = task->p;
-    if (task->fma && task->f16c && p->a_col_stride == 1 && p->b_row_stride == 1) {
-#if MODE == 3
-        if (task->third != NULL) {
-            return fast_glu_project(opaque, tile, worker);
-        }
-#endif
-        return fast_dense_project(opaque, tile, worker);
-    }
-    const size_t tile_rows = MODE == 3 && task->third != NULL ? 2 : 4;
+    const size_t tile_rows = task->third != NULL ? 2 : 4;
     size_t row_tiles = p->m / tile_rows + (p->m % tile_rows != 0);
     size_t column_tiles = p->n / 32 + (p->n % 32 != 0);
     size_t batch = tile / column_tiles / row_tiles;
@@ -444,23 +187,17 @@ VECTOR static RedwoodStatus project(void *opaque, size_t tile, size_t worker) {
                     return REDWOOD_CANCELLED;
                 }
                 __m256 weights[2];
-#if MODE == 3
                 __m256 up_weights[2];
-#endif
                 for (size_t output = 0; output < columns; ++output) {
                     size_t index = b_base + (column + output) * p->b_col_stride + k;
-                    weights[output] = load8(task->weight, index, p->b_dtype, task->f16c);
-#if MODE == 3
-                    up_weights[output] = task->third != NULL ? load8(task->third, index, p->b_dtype, task->f16c) : _mm256_setzero_ps();
-#endif
+                    weights[output] = load8(task->weight, index, p->b_dtype);
+                    up_weights[output] = task->third != NULL ? load8(task->third, index, p->b_dtype) : _mm256_setzero_ps();
                 }
                 for (size_t row = 0; row < rows; ++row) {
-                    __m256 input = load8(task->input, a_base + row * p->a_row_stride + k, p->a_dtype, task->f16c);
+                    __m256 input = load8(task->input, a_base + row * p->a_row_stride + k, p->a_dtype);
                     for (size_t output = 0; output < columns; ++output) {
                         sums[row][output] = _mm256_add_ps(sums[row][output], _mm256_mul_ps(input, weights[output]));
-#if MODE == 3
                         ups[row][output] = _mm256_add_ps(ups[row][output], _mm256_mul_ps(input, up_weights[output]));
-#endif
                     }
                 }
             }
@@ -481,11 +218,9 @@ VECTOR static RedwoodStatus project(void *opaque, size_t tile, size_t worker) {
                 for (size_t output = 0; output < columns; ++output) {
                     size_t index = b_base + k * p->b_row_stride + (column + output) * p->b_col_stride;
                     values[row][output] += input * redwood_load(task->weight, index, p->b_dtype).f;
-#if MODE == 3
                     if (task->third != NULL) {
                         up_values[row][output] += input * redwood_load(task->third, index, p->b_dtype).f;
                     }
-#endif
                 }
             }
         }
@@ -498,7 +233,6 @@ VECTOR static RedwoodStatus project(void *opaque, size_t tile, size_t worker) {
     }
     return task->context->is_cancelled(task->context->cancellation_context) ? REDWOOD_CANCELLED : REDWOOD_OK;
 }
-
 
 typedef struct {
     size_t rows, input_width, hidden_width, output_width;
@@ -563,21 +297,14 @@ REDWOOD_KERNEL RedwoodStatus redwood_x86_dense_ffn(void *const *outputs, const v
     }
     Projection gate, down;
     projections(p, &gate, &down);
-    unsigned features = optional_features();
-    bool f16c = (features & (1u << 29)) != 0, fma = (features & (1u << 12)) != 0;
-    Task gate_task = {scratch, inputs[0], inputs[1], inputs[2], &gate, context, f16c, fma};
+    Task gate_task = {scratch, inputs[0], inputs[1], inputs[2], &gate, context};
     size_t row_tiles = p->rows / 2 + (p->rows % 2 != 0);
     size_t column_tiles = p->hidden_width / 32 + (p->hidden_width % 32 != 0);
-    RedwoodTask gate_project = project;
-    if (fma && f16c && p->rows >= 4) {
-        row_tiles = p->rows / 4 + (p->rows % 4 != 0);
-        gate_project = fast_glu_prefill;
-    }
-    status = context->thread_pool->run(context->thread_pool->context, row_tiles * column_tiles, gate_project, &gate_task);
+    status = context->thread_pool->run(context->thread_pool->context, row_tiles * column_tiles, project, &gate_task);
     if (status != REDWOOD_OK) {
         return status;
     }
-    Task down_task = {outputs[0], scratch, inputs[3], NULL, &down, context, f16c, fma};
+    Task down_task = {outputs[0], scratch, inputs[3], NULL, &down, context};
     row_tiles = p->rows / 4 + (p->rows % 4 != 0);
     column_tiles = p->output_width / 32 + (p->output_width % 32 != 0);
     return context->thread_pool->run(context->thread_pool->context, row_tiles * column_tiles, project, &down_task);
