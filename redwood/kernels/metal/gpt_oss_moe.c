@@ -1,8 +1,12 @@
-enum { MAX_EXPERTS = 256, MAX_ROUTES = 16, TILE = 32, PANEL_ROWS = 4096, ROUTER_THREADS = 256 };
+enum {
+    MAX_EXPERTS = 256, MAX_ROUTES = 16, TILE = 32, MIN_TILE_ROWS = 8,
+    PANEL_ROWS = 32768, MAX_MATRIX_FLOATS = 1 << 30, ROUTER_THREADS = 256
+};
 
 typedef struct {
     unsigned int rows, width, hidden, experts, routes;
     float limit;
+    unsigned int residual, first, stripe;
 } Layout;
 
 #if defined(__METAL_VERSION__)
@@ -20,9 +24,14 @@ static inline float bf16(ushort value) {
     return as_type<float>(uint(value) << 16);
 }
 
-static inline float rounded(float value) {
+static inline ushort pack_bf16(float value) {
     uint bits = as_type<uint>(value);
-    return as_type<float>((bits + 0x7fffu + ((bits >> 16) & 1)) & 0xffff0000u);
+    if ((bits & 0x7fffffffu) > 0x7f800000u) return ushort((bits >> 16) | 64u);
+    return ushort((bits + 0x7fffu + ((bits >> 16) & 1u)) >> 16);
+}
+
+static inline float rounded(float value) {
+    return bf16(pack_bf16(value));
 }
 
 // Refine the reciprocal near half-way INT8 rounding boundaries.
@@ -60,7 +69,12 @@ kernel void logits(
     for (uint i = expert * ROUTER_THREADS + tid; i < p.width; i += p.experts * ROUTER_THREADS) {
         uint at = token * p.width + i;
         float2 q = quantize(bf16(x[i]));
-        quantized[at] = q.x;
+        // INT8 codes and unquantized BF16 fallback values both fit exactly in BF16.
+        if (p.rows * p.routes >= p.experts * MIN_TILE_ROWS) {
+            reinterpret_cast<device ushort *>(quantized)[at] = ushort(as_type<uint>(q.x) >> 16);
+        } else {
+            quantized[at] = q.x;
+        }
         if (lane == 0) quantized[p.rows * p.width + at / 32] = q.y;
     }
 
@@ -135,6 +149,7 @@ kernel void bucket(
         if (match) order[expert * p.rows + index] = i;
         count += simd_sum(match);
     }
+    if (!count && lane == 0) order[expert * p.rows] = ~0u;
     uint size = (count + TILE - 1) / TILE;
     uint offset = lane == 0 ? atomic_fetch_add_explicit(tile_count, size, memory_order_relaxed) : 0;
     offset = simd_broadcast_first(offset);
@@ -160,6 +175,8 @@ struct Decoded {
 };
 
 static inline Decoded unpack(ushort2 pair) {
+    // Multiplying the E8M0 scale by 2^14 first can overflow a valid group.
+#pragma clang fp reassociate(off)
     // Align the E2M1 magnitude with the low exponent bits and the high
     // mantissa bit in FP16. Moving the signs separately yields the exact
     // E2M1 values scaled by 2^-14, including subnormals for magnitude 0.5.
@@ -252,15 +269,42 @@ kernel void name( \
 VECTOR_PROJECTION(gate_vector, true)
 VECTOR_PROJECTION(down_vector, false)
 
-// A threadgroup shares one 32x32 activation tile and a transposed expert tile.
-// Each simdgroup accumulates a 16x16 quadrant. Pairs of MXFP4 groups are
-// summed before adding them to the full projection, as in the scalar path.
-template<bool gate>
+#if __METAL_VERSION__ >= 310
+using Weight = bfloat;
+
+// Expand a stripe of gate/up columns once for all the expert's row tiles.
+kernel void expand_gate(
+    device const ushort *weights [[buffer(0)]], device ushort4 *out [[buffer(1)]],
+    constant Layout &p [[buffer(2)]], device atomic_uint *error [[buffer(3)]],
+    device const uint *order [[buffer(4)]], uint2 pos [[thread_position_in_grid]]
+) {
+    uint expert = pos.y / p.stripe;
+    if (order[expert * p.rows] == ~0u) return;
+    size_t n = p.hidden * 2;
+    size_t row = expert * n + p.first + pos.y % p.stripe;
+    size_t index = row * (p.width / 8) + pos.x;
+    auto scales = reinterpret_cast<device const uchar *>(weights + p.experts * n * (p.width / 4));
+    ushort2 codes = reinterpret_cast<device const packed_ushort2 *>(weights)[index];
+    float factor = scale(scales[index / 4], codes, error);
+    auto values = unpack(codes);
+    size_t dest = (size_t(pos.y) * (p.width / 8) + pos.x) * 2;
+    out[dest] = ushort4(as_type<uint4>(values.lo * factor) >> 16);
+    out[dest + 1] = ushort4(as_type<uint4>(values.hi * factor) >> 16);
+}
+#else
+using Weight = float;
+#endif
+
+// MXFP4 weights scaled by powers of two fit in BF16. The down projection
+// retains FP32 inputs because its activations already include their scales.
+// Each SIMD group accumulates 16 rows and 16 or 32 columns. MXFP4 groups are
+// added in pairs before accumulating the full projection, as in the scalar path.
+template<bool gate, bool expanded, typename A>
 static inline void project_tiled(
     device const float *x, device const ushort *w, device const ushort *bias,
     device const Route *routes, device float *y, constant Layout &p, device atomic_uint *error,
     device const uint *order, device const uint2 *tiles, device const uint *counter,
-    threadgroup float *a, threadgroup float *b, uint2 group, uint tid, uint simd, uint lane
+    threadgroup A *a, threadgroup Weight *b, uint2 group, uint tid, uint simd, uint lane
 ) {
     if (group.x >= *counter) return;
     uint2 tile = tiles[group.x];
@@ -268,56 +312,103 @@ static inline void project_tiled(
     order += tile.x;
     uint n = gate ? p.hidden * 2 : p.width;
     uint k = gate ? p.width : p.hidden;
-    uint col = group.y * TILE;
-    device const uchar *scales = reinterpret_cast<device const uchar *>(w + size_t(p.experts) * n * (k / 4));
-    size_t block = (size_t(expert) * n + col + tid / 4) * (k / 32);
+    constexpr uint columns = gate ? 64 : 32;
+    uint col = group.y * columns + (expanded ? p.first : 0);
+    size_t weight_rows = expanded ? p.stripe : n;
+    size_t first = expert * weight_rows + group.y * columns + tid / 4;
+    size_t block = first * (k / 32);
     device const float *steps = x + p.rows * k;
     uint slot = order[min(tid / 4, tile.y - 1)];
-    x += (gate ? slot / p.routes : slot) * k + (tid % 4) * 8;
-    constexpr uint stride = TILE + 4;
-    uint local = tid / 4 * stride + tid % 4 * 8;
+    auto codes = reinterpret_cast<device const ushort *>(x) + slot / p.routes * k + (tid % 4) * 8;
+    uint local = tid / 4 * TILE + tid % 4 * 8;
     uint row = simd / 2 * 16;
-    uint column = simd % 2 * 16;
+    uint column = simd % 2 * (columns / 2);
+    constexpr uint fragments = columns / 16;
     uint row_id = row + ((lane & 16) >> 2) + ((lane >> 1) & 3);
     uint column_id = column + col + ((lane & 8) >> 1) + ((lane & 1) << 1);
     uint source[2];
-    for (uint i = 0; i < 2; ++i) source[i] = order[min(row_id + i * 8, tile.y - 1)] / p.routes;
-    float2 sum[2][2], partial[2][2];
     for (uint i = 0; i < 2; ++i) {
-        for (uint j = 0; j < 2; ++j) sum[i][j] = 0;
+        uint id = order[min(row_id + i * 8, tile.y - 1)];
+        source[i] = gate ? id / p.routes : id;
+    }
+    float2 sum[2][fragments], partial[2][fragments];
+    for (uint i = 0; i < 2; ++i) {
+        for (uint j = 0; j < fragments; ++j) sum[i][j] = 0;
     }
     for (uint base = 0; base < k; base += TILE) {
-        simdgroup_float8x8 pair[2][2];
+        simdgroup_float8x8 pair[2][fragments];
         for (uint i = 0; i < 2; ++i) {
-            for (uint j = 0; j < 2; ++j) pair[i][j] = simdgroup_float8x8(0);
+            for (uint j = 0; j < fragments; ++j) pair[i][j] = simdgroup_float8x8(0);
         }
-        size_t offset = block + base / 32;
-        ushort2 packed = *reinterpret_cast<device const packed_ushort2 *>(w + offset * 8 + tid % 4 * 2);
-        float factor = scale(scales[offset], packed, error);
-        float4 lo = *reinterpret_cast<device const float4 *>(x + base);
-        float4 hi = *reinterpret_cast<device const float4 *>(x + base + 4);
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        *reinterpret_cast<threadgroup float4 *>(a + local) = lo;
-        *reinterpret_cast<threadgroup float4 *>(a + local + 4) = hi;
-        auto weights = unpack(packed);
-        *reinterpret_cast<threadgroup float4 *>(b + local) = weights.lo * factor;
-        *reinterpret_cast<threadgroup float4 *>(b + local + 4) = weights.hi * factor;
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        for (uint d = 0; d < TILE; d += 8) {
-            simdgroup_float8x8 left[2], right[2];
+        float4 down[2][2];
+        float2 factors = float2(1);
+        if (gate) {
+            factors.x = steps[source[0] * (k / 32) + base / 32];
+            factors.y = steps[source[1] * (k / 32) + base / 32];
+        } else {
+            uint pair_index = ((lane & 8) >> 2) + (lane & 1);
             for (uint i = 0; i < 2; ++i) {
-                simdgroup_load(left[i], a + (row + 8 * i) * stride + d, stride);
-                simdgroup_load(right[i], b + (column + 8 * i) * stride + d, stride, ulong2(0), true);
+                auto data = reinterpret_cast<device const float4 *>(x + source[i] * k + base + pair_index * 8);
+                down[i][0] = data[0];
+                down[i][1] = data[1];
+            }
+        }
+        auto data = reinterpret_cast<device const ushort4 *>(codes + base);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (gate && sizeof(A) == 2) {
+            *reinterpret_cast<threadgroup ushort4 *>(a + local) = data[0];
+            *reinterpret_cast<threadgroup ushort4 *>(a + local + 4) = data[1];
+        } else if (gate) {
+            float4 lo = as_type<float4>(uint4(data[0]) << 16);
+            float4 hi = as_type<float4>(uint4(data[1]) << 16);
+            *reinterpret_cast<threadgroup vec<A, 4> *>(a + local) = vec<A, 4>(lo);
+            *reinterpret_cast<threadgroup vec<A, 4> *>(a + local + 4) = vec<A, 4>(hi);
+        }
+        #pragma clang loop unroll(full)
+        for (uint r = 0; r < columns; r += TILE) {
+            auto dest = b + local + r * TILE;
+            if (expanded) {
+                size_t index = (first + r) * k + base + tid % 4 * 8;
+                auto src = reinterpret_cast<device const ushort4 *>(w + index);
+                *reinterpret_cast<threadgroup ushort4 *>(dest) = src[0];
+                *reinterpret_cast<threadgroup ushort4 *>(dest + 4) = src[1];
+            } else {
+                auto scales = reinterpret_cast<device const uchar *>(w + size_t(p.experts) * n * (k / 4));
+                size_t offset = block + r * (k / 32) + base / 32;
+                auto codes = reinterpret_cast<device const packed_ushort2 *>(w)[offset * 4 + tid % 4];
+                float factor = scale(scales[offset], codes, error);
+                auto weights = unpack(codes);
+                *reinterpret_cast<threadgroup vec<Weight, 4> *>(dest) = vec<Weight, 4>(weights.lo * factor);
+                *reinterpret_cast<threadgroup vec<Weight, 4> *>(dest + 4) = vec<Weight, 4>(weights.hi * factor);
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        #pragma clang loop unroll(full)
+        for (uint d = 0; d < TILE; d += 8) {
+            simdgroup_matrix<A, 8, 8> left[2];
+            simdgroup_matrix<Weight, 8, 8> right[fragments];
+            for (uint i = 0; i < 2; ++i) {
+                if (gate) {
+                    simdgroup_load(left[i], a + (row + 8 * i) * TILE + d, TILE);
+                } else {
+                    float4 values = down[i][d / 16];
+                    thread auto &elements = left[i].thread_elements();
+                    elements[0] = A(values[(d / 4) & 2]);
+                    elements[1] = A(values[((d / 4) & 2) + 1]);
+                }
+            }
+            for (uint i = 0; i < fragments; ++i) {
+                simdgroup_load(right[i], b + (column + 8 * i) * TILE + d, TILE, ulong2(0), true);
             }
             for (uint i = 0; i < 2; ++i) {
-                for (uint j = 0; j < 2; ++j) {
+                for (uint j = 0; j < fragments; ++j) {
                     simdgroup_multiply_accumulate(pair[i][j], left[i], right[j], pair[i][j]);
                 }
             }
         }
         for (uint i = 0; i < 2; ++i) {
-            float step = gate ? steps[source[i] * (k / 32) + base / 32] : 1;
-            for (uint j = 0; j < 2; ++j) {
+            float step = factors[i];
+            for (uint j = 0; j < fragments; ++j) {
                 auto lanes = pair[i][j].thread_elements();
                 float2 values = float2(lanes[0], lanes[1]);
                 if (base & TILE) {
@@ -331,7 +422,7 @@ static inline void project_tiled(
     for (uint i = 0; i < 2; ++i) {
         if (row_id + i * 8 >= tile.y) continue;
         uint target = order[row_id + i * 8];
-        for (uint j = 0; j < 2; ++j) {
+        for (uint j = 0; j < fragments; ++j) {
             uint c = column_id + j * 8;
             float2 values = sum[i][j];
             if (k & TILE) values += partial[i][j];
@@ -346,7 +437,7 @@ static inline void project_tiled(
     }
 }
 
-#define TILED_PROJECTION(name, gate) \
+#define TILED_PROJECTION(name, gate, A, expanded) \
 kernel void name( \
     device const float *x [[buffer(0)]], device const ushort *w [[buffer(1)]], \
     device const ushort *bias [[buffer(2)]], device const Route *routes [[buffer(3)]], \
@@ -356,26 +447,45 @@ kernel void name( \
     uint tid [[thread_index_in_threadgroup]], uint simd [[simdgroup_index_in_threadgroup]], \
     uint lane [[thread_index_in_simdgroup]] \
 ) { \
-    threadgroup float a[TILE * (TILE + 4)], b[TILE * (TILE + 4)]; \
-    project_tiled<gate>(x, w, bias, routes, y, p, error, order, tiles, counter, a, b, group, tid, simd, lane); \
+    threadgroup A a[gate ? TILE * TILE : 1]; \
+    threadgroup Weight b[TILE * (gate ? 64 : 32)]; \
+    project_tiled<gate, expanded>(x, w, bias, routes, y, p, error, order, tiles, counter, a, b, group, tid, simd, lane); \
 }
 
-TILED_PROJECTION(gate_tiled, true)
-TILED_PROJECTION(down_tiled, false)
+TILED_PROJECTION(gate_tiled, true, Weight, false)
+TILED_PROJECTION(down_tiled, false, float, false)
+#if __METAL_VERSION__ >= 310
+TILED_PROJECTION(gate_expanded, true, Weight, true)
+#endif
 
-kernel void quantize_hidden(device float *hidden [[buffer(0)]], uint index [[thread_position_in_grid]]) {
+kernel void quantize_hidden(
+    device float *hidden [[buffer(0)]], constant Layout &p [[buffer(1)]],
+    uint index [[thread_position_in_grid]], uint lane [[thread_index_in_simdgroup]]
+) {
     float2 q = quantize(hidden[index]);
-    hidden[index] = q.x * q.y;
+    float value = q.x * q.y;
+    if (p.rows * p.routes >= p.experts * MIN_TILE_ROWS) {
+        // Pack the four pairs consumed by each down-projection lane together.
+        value = simd_shuffle(value, lane / 8 * 2 + (lane & 1) + (lane & 6) * 4);
+    }
+    hidden[index] = value;
 }
 
 kernel void combine(
-    device const float *projected [[buffer(0)]], device float *output [[buffer(1)]],
-    constant Layout &p [[buffer(2)]], uint2 position [[thread_position_in_grid]]
+    device const float *projected [[buffer(0)]], device const ushort *residual [[buffer(1)]],
+    device ushort *output [[buffer(2)]], constant Layout &p [[buffer(3)]],
+    uint2 position [[thread_position_in_grid]]
 ) {
     uint start = position.y * p.routes * p.width + position.x;
     float sum = 0;
     for (uint r = 0; r < p.routes; ++r) sum += projected[start + r * p.width];
-    output[position.y * p.width + position.x] = sum;
+    uint index = position.y * p.width + position.x;
+    if (p.residual) {
+        // Cast rounds the combined experts before the BF16 residual addition.
+        output[index] = pack_bf16(bf16(residual[index]) + rounded(sum));
+    } else {
+        reinterpret_cast<device float *>(output)[index] = sum;
+    }
 }
 
 #else
@@ -383,16 +493,20 @@ kernel void combine(
 #include "common.h"
 
 REDWOOD_METAL_LIBRARY(redwood_metal_gpt_oss_moe);
+REDWOOD_METAL_LIBRARY(redwood_metal_gpt_oss_moe_v31);
 
 typedef struct {
     size_t rows, width, hidden, experts, routes;
     float limit;
+    uint32_t residual;
 } Parameters;
 
 static size_t panel_rows(const Parameters *p) {
-    size_t extent = p->width > p->hidden ? p->width : p->hidden;
+    // Amortize weight expansion over large panels. Bound the FP32 matrices
+    // together so wider experts do not multiply the workspace without limit.
+    size_t elements = p->width + p->width / 32 + p->routes * (p->width + p->hidden);
     size_t rows = p->rows < PANEL_ROWS ? p->rows : PANEL_ROWS;
-    size_t limit = UINT32_MAX / extent / p->routes;
+    size_t limit = MAX_MATRIX_FLOATS / elements;
     return rows < limit ? rows : limit;
 }
 
@@ -418,10 +532,15 @@ static RedwoodStatus requirements(
     inputs[4] = p->experts * p->width * (p->hidden / 32) * 17;
     inputs[5] = p->experts * p->hidden * 2 * sizeof(uint16_t);
     inputs[6] = p->experts * p->width * sizeof(uint16_t);
-    outputs[0] = p->rows * p->width * sizeof(float);
-    size_t rows = panel_rows(p);
+    inputs[7] = inputs[0];
+    outputs[0] = p->residual ? inputs[0] : p->rows * p->width * sizeof(float);
+    // Bound matrices and routing separately. A smaller runtime width may
+    // allow more rows in a panel, so routing must cover the full row bound.
+    size_t rows = p->rows < PANEL_ROWS ? p->rows : PANEL_ROWS;
     size_t slots = rows * p->routes;
-    *scratch = (activation_size(p, rows) + slots * (p->hidden + p->width)) * sizeof(float)
+    size_t matrices = activation_size(p, rows) + slots * (p->hidden + p->width);
+    if (matrices > MAX_MATRIX_FLOATS) matrices = MAX_MATRIX_FLOATS;
+    *scratch = matrices * sizeof(float)
              + slots * 8 + rows * p->experts * sizeof(uint32_t)
              + (slots / TILE + p->experts) * 8 + sizeof(uint32_t);
     return REDWOOD_OK;
@@ -442,7 +561,7 @@ REDWOOD_KERNEL RedwoodStatus redwood_metal_gpt_oss_moe(
     uint32_t *tiles = routes + 2 * slots;
     uint32_t *order = tiles + 2 * (slots / TILE + p->experts);
     uint32_t *counter = order + rows * p->experts;
-    Layout layout = {0, p->width, p->hidden, p->experts, p->routes, p->limit};
+    Layout layout = {0, p->width, p->hidden, p->experts, p->routes, p->limit, p->residual, 0, 0};
     for (size_t start = 0; start < p->rows; start += rows) {
         layout.rows = p->rows - start < rows ? p->rows - start : rows;
         size_t count = layout.rows * p->routes;
@@ -460,7 +579,7 @@ REDWOOD_KERNEL RedwoodStatus redwood_metal_gpt_oss_moe(
         status = REDWOOD_METAL_DISPATCH(context, redwood_metal_gpt_oss_moe, "choose", choice, grid);
         if (status != REDWOOD_OK) return status;
 
-        bool tiled = count >= p->experts * 8;
+        bool tiled = count >= p->experts * MIN_TILE_ROWS;
         if (tiled) {
             const RedwoodMetalBinding sort[] = {
                 {routes, 0}, {order, 0}, {tiles, 0}, {counter, 0}, {&layout, sizeof(layout)}
@@ -479,27 +598,54 @@ REDWOOD_KERNEL RedwoodStatus redwood_metal_gpt_oss_moe(
             grid = (RedwoodMetalGrid){{n / 8 * 128, count, 1}, {128, 1, 1}};
             const char *entry = stage ? "down_vector" : "gate_vector";
             if (tiled) {
-                const RedwoodMetalBinding matrix[] = {
+                RedwoodMetalBinding matrix[] = {
                     bindings[0], bindings[1], bindings[2], bindings[3], bindings[4], bindings[5], bindings[6],
                     {order, 0}, {tiles, 0}, {counter, 0}
                 };
-                grid = (RedwoodMetalGrid){{(count / TILE + p->experts) * 128, n / TILE, 1}, {128, 1, 1}};
+                size_t groups = (stage ? p->width : p->hidden) / TILE;
+                grid = (RedwoodMetalGrid){{(count / TILE + p->experts) * 128, groups, 1}, {128, 1, 1}};
                 entry = stage ? "down_tiled" : "gate_tiled";
-                status = REDWOOD_METAL_DISPATCH(context, redwood_metal_gpt_oss_moe, entry, matrix, grid);
+                if (__builtin_available(macOS 14.0, *)) {
+                    if (!stage && count >= p->experts * 512) {
+                        // Until down projection the output workspace holds two BF16 values per float.
+                        size_t columns = 2 * slots / p->experts / (2 * TILE) * (2 * TILE);
+                        const RedwoodMetalBinding unpack[] = {
+                            bindings[1], {projected, 0}, bindings[5], bindings[6], {order, 0}
+                        };
+                        matrix[1].data = projected;
+                        for (size_t first = 0; first < n; first += columns) {
+                            layout.first = first;
+                            layout.stripe = n - first < columns ? n - first : columns;
+                            const RedwoodMetalGrid stripe = {{p->width / 8, p->experts * layout.stripe, 1}, {128, 1, 1}};
+                            status = REDWOOD_METAL_DISPATCH(context, redwood_metal_gpt_oss_moe_v31, "expand_gate", unpack, stripe);
+                            if (status != REDWOOD_OK) return status;
+                            grid.threads[1] = layout.stripe / (2 * TILE);
+                            status = REDWOOD_METAL_DISPATCH(context, redwood_metal_gpt_oss_moe_v31, "gate_expanded", matrix, grid);
+                            if (status != REDWOOD_OK) return status;
+                        }
+                    } else {
+                        status = REDWOOD_METAL_DISPATCH(context, redwood_metal_gpt_oss_moe_v31, entry, matrix, grid);
+                    }
+                } else {
+                    status = REDWOOD_METAL_DISPATCH(context, redwood_metal_gpt_oss_moe, entry, matrix, grid);
+                }
             } else {
                 status = REDWOOD_METAL_DISPATCH(context, redwood_metal_gpt_oss_moe, entry, bindings, grid);
             }
             if (status != REDWOOD_OK) return status;
             if (stage == 0) {
-                const RedwoodMetalBinding quantize[] = {{hidden, 0}};
+                const RedwoodMetalBinding quantize[] = {{hidden, 0}, {&layout, sizeof(layout)}};
                 grid = (RedwoodMetalGrid){{count * p->hidden, 1, 1}, {256, 1, 1}};
                 status = REDWOOD_METAL_DISPATCH(context, redwood_metal_gpt_oss_moe, "quantize_hidden", quantize, grid);
                 if (status != REDWOOD_OK) return status;
             }
         }
 
+        size_t offset = start * p->width;
+        size_t itemsize = p->residual ? sizeof(uint16_t) : sizeof(float);
         const RedwoodMetalBinding result[] = {
-            {projected, 0}, {(float *)outputs[0] + start * p->width, 0}, {&layout, sizeof(layout)}
+            {projected, 0}, {(const uint16_t *)inputs[7] + offset, 0},
+            {(uint8_t *)outputs[0] + offset * itemsize, 0}, {&layout, sizeof(layout)}
         };
         grid = (RedwoodMetalGrid){{p->width, layout.rows, 1}, {256, 1, 1}};
         status = REDWOOD_METAL_DISPATCH(context, redwood_metal_gpt_oss_moe, "combine", result, grid);
@@ -511,19 +657,29 @@ REDWOOD_KERNEL RedwoodStatus redwood_metal_gpt_oss_moe(
 REDWOOD_KERNEL const char *redwood_metal_gpt_oss_moe_rdl(void) {
     return "from redwood.rdl import *\n"
            "from redwood.compiler.kernels.bindings import _contiguous_strides, _product, _storage_shape\n"
-           "physical_inputs = ('x', 'router', 'router_bias', 'gate_up', 'down', 'gate_up_bias', 'down_bias')\n"
+           "operands = ('x', 'router', 'router_bias', 'gate_up', 'down', 'gate_up_bias', 'down_bias')\n"
+           "physical_inputs = (*operands, 'x')\n"
            "def pattern(x: Tensor, *, router: Tensor, router_bias: Tensor, gate_up: Tensor, down: Tensor,\n"
            "            gate_up_bias: Tensor, down_bias: Tensor, top_k: int = 4, limit: float = 7.0) -> tuple[Tensor, ...]:\n"
            "    return (GptOssMoE(x, router=router, router_bias=router_bias, gate_up=gate_up, down=down,\n"
            "                     gate_up_bias=gate_up_bias, down_bias=down_bias, top_k=top_k, limit=limit),)\n"
+           "def with_residual(x: Tensor, residual: Tensor, *, router: Tensor, router_bias: Tensor, gate_up: Tensor,\n"
+           "                  down: Tensor, gate_up_bias: Tensor, down_bias: Tensor, top_k: int = 4, limit: float = 7.0) -> tuple[Tensor, ...]:\n"
+           "    y, = pattern(x, router=router, router_bias=router_bias, gate_up=gate_up, down=down,\n"
+           "                 gate_up_bias=gate_up_bias, down_bias=down_bias, top_k=top_k, limit=limit)\n"
+           "    return (Add(residual, Cast(y, 'bf16')),)\n"
+           "pattern_variants = {with_residual: (*operands, 'residual')}\n"
            "def bind(c):\n"
-           "    x, router, rb, gate_up, down, gb, db = (c.inputs[k] for k in physical_inputs)\n"
+           "    x, router, rb, gate_up, down, gb, db = (c.inputs[k] for k in operands)\n"
+           "    residual = c.inputs.get('residual')\n"
+           "    if residual is not None and (residual.dtype != 'bf16' or residual.shape != x.shape):\n"
+           "        raise ValueError('requires an unbroadcast BF16 residual')\n"
            "    if tuple(len(v.shape) for v in (x, router, rb, gate_up, down, gb, db)) != (2, 2, 1, 3, 3, 2, 2):\n"
            "        raise ValueError('expected contiguous activation and expert banks')\n"
-           "    if any(v.strides and v.strides != _contiguous_strides(v.shape) for v in (x, router, rb, gate_up, down, gb, db)):\n"
+           "    if any(v.strides and v.strides != _contiguous_strides(v.shape) for v in c.inputs.values()):\n"
            "        raise ValueError('noncontiguous MoE input')\n"
-           "    if rb.dtype != 'bf16' or gb.dtype != 'bf16' or db.dtype != 'bf16' or c.outputs[0].dtype != 'fp32':\n"
-           "        raise ValueError('expected BF16 biases and FP32 output')\n"
+           "    if rb.dtype != 'bf16' or gb.dtype != 'bf16' or db.dtype != 'bf16':\n"
+           "        raise ValueError('expected BF16 biases')\n"
            "    if (x.dtype, router.dtype, gate_up.dtype, down.dtype) != ('bf16', 'bf16', 'mxfp4', 'mxfp4'):\n"
            "        raise ValueError('expected BF16 activations and MXFP4 experts')\n"
            "    experts, doubled, width = gate_up.shape\n"
@@ -535,9 +691,12 @@ REDWOOD_KERNEL const char *redwood_metal_gpt_oss_moe_rdl(void) {
            "    if hidden.value is None or doubled.value != 2 * hidden.value or x.shape[-1] != width:\n"
            "        raise ValueError('incompatible expert projection widths')\n"
            "    out = c.outputs[0]\n"
-           "    if len(out.shape) != 2 or out.shape[-1] != width or (out.strides and out.strides != _contiguous_strides(out.shape)):\n"
-           "        raise ValueError('expected contiguous FP32 output rows')\n"
-           "    return dict(rows=x.shape[0], width=width, hidden=hidden, experts=experts, routes=c.attrs.get('top_k', 4), limit=c.attrs.get('limit', 7.0))\n";
+           "    if len(out.shape) != 2 or out.shape[-1] != width or out.dtype != ('bf16' if residual is not None else 'fp32'):\n"
+           "        raise ValueError('incompatible MoE output')\n"
+           "    if out.strides and out.strides != _contiguous_strides(out.shape):\n"
+           "        raise ValueError('expected contiguous output rows')\n"
+           "    return dict(rows=x.shape[0], width=width, hidden=hidden, experts=experts, routes=c.attrs.get('top_k', 4),\n"
+           "                limit=c.attrs.get('limit', 7.0), residual=int(residual is not None))\n";
 }
 
 REDWOOD_KERNEL const RedwoodParameterSchema *redwood_metal_gpt_oss_moe_parameters(void) {
@@ -548,11 +707,12 @@ REDWOOD_KERNEL const RedwoodParameterSchema *redwood_metal_gpt_oss_moe_parameter
         {"experts", "size_t", offsetof(Parameters, experts), NULL},
         {"routes", "size_t", offsetof(Parameters, routes), NULL},
         {"limit", "float", offsetof(Parameters, limit), NULL},
+        {"residual", "uint32_t", offsetof(Parameters, residual), NULL},
     };
-    static const size_t inputs[] = {2, 2, 2, 2, 2, 2, 2}, outputs[] = {4};
+    static const size_t inputs[] = {2, 2, 2, 2, 2, 2, 2, 2}, outputs[] = {4};
     static const RedwoodParameterSchema schema = {
-        sizeof(Parameters), REDWOOD_ALIGNOF(Parameters), 6, fields,
-        7, 1, requirements, NULL, inputs, outputs, 64,
+        sizeof(Parameters), REDWOOD_ALIGNOF(Parameters), 7, fields,
+        8, 1, requirements, NULL, inputs, outputs, 64,
     };
     return &schema;
 }
