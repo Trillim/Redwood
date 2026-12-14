@@ -847,11 +847,14 @@ REDWOOD_KERNEL const RedwoodParameterSchema *redwood_neon_attention_mask_paramet
 }
 
 REDWOOD_KERNEL const RedwoodCapabilities *redwood_neon_attention_mask_capabilities(void) {
-    /* NEON is mandatory in the AArch64 baseline used by Apple builds. */
-#if defined(__APPLE__)
-    static const RedwoodCapabilities capabilities = {REDWOOD_KERNEL_ABI_VERSION, REDWOOD_CAP_LIBM};
+#ifdef __APPLE__
+    static const RedwoodCapabilities capabilities = {
+        REDWOOD_KERNEL_ABI_VERSION, REDWOOD_CAP_NEON | REDWOOD_CAP_LIBM | REDWOOD_CAP_ACCELERATE
+    };
 #else
-    static const RedwoodCapabilities capabilities = {REDWOOD_KERNEL_ABI_VERSION, REDWOOD_CAP_NEON | REDWOOD_CAP_LIBM};
+    static const RedwoodCapabilities capabilities = {
+        REDWOOD_KERNEL_ABI_VERSION, REDWOOD_CAP_NEON | REDWOOD_CAP_LIBM
+    };
 #endif
     return &capabilities;
 }

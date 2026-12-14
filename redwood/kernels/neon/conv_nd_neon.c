@@ -786,7 +786,6 @@ static RedwoodStatus depthwise_short(void *opaque, size_t tile, size_t worker) {
     return REDWOOD_OK;
 }
 
-
 enum { DEPTHWISE_CHANNELS = 64, DEPTHWISE_POSITIONS = 32 };
 
 static float32x4_t depthwise_combine_pairs(float32x4_t lower, float32x4_t upper, bool high) {
@@ -1026,7 +1025,14 @@ REDWOOD_KERNEL const RedwoodParameterSchema *redwood_neon_conv_nd_parameters(voi
 }
 
 REDWOOD_KERNEL const RedwoodCapabilities *redwood_neon_conv_nd_capabilities(void) {
-    /* NEON is part of the AArch64 baseline. Optional instructions are not used. */
-    static const RedwoodCapabilities caps = {REDWOOD_KERNEL_ABI_VERSION, 0};
-    return &caps;
+#ifdef __APPLE__
+    static const RedwoodCapabilities capabilities = {
+        REDWOOD_KERNEL_ABI_VERSION, REDWOOD_CAP_NEON | REDWOOD_CAP_ACCELERATE
+    };
+#else
+    static const RedwoodCapabilities capabilities = {
+        REDWOOD_KERNEL_ABI_VERSION, REDWOOD_CAP_NEON
+    };
+#endif
+    return &capabilities;
 }

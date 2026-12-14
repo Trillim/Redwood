@@ -541,11 +541,6 @@ REDWOOD_KERNEL const RedwoodParameterSchema *redwood_neon_attention_sinks_parame
 }
 
 REDWOOD_KERNEL const RedwoodCapabilities *redwood_neon_attention_sinks_capabilities(void) {
-    /* NEON is mandatory in the AArch64 baseline used by Apple builds. */
-#if defined(__APPLE__)
-    static const RedwoodCapabilities capabilities = {REDWOOD_KERNEL_ABI_VERSION, REDWOOD_CAP_LIBM};
-#else
     static const RedwoodCapabilities capabilities = {REDWOOD_KERNEL_ABI_VERSION, REDWOOD_CAP_NEON | REDWOOD_CAP_LIBM};
-#endif
     return &capabilities;
 }
