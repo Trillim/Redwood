@@ -82,13 +82,6 @@ static RedwoodStatus requirements(
     return REDWOOD_OK;
 }
 
-#if defined(__APPLE__) && defined(__aarch64__)
-/* AArch64 NEON is baseline; macOS catalog hardware flags are unavailable. */
-#define REDWOOD_NEON_REQUIRED UINT64_C(0)
-#else
-#define REDWOOD_NEON_REQUIRED REDWOOD_CAP_NEON
-#endif
-
 static float32x4_t exp4(float32x4_t x) {
     if (vminvq_u32(vandq_u32(vcgeq_f32(x, vdupq_n_f32(-87.0f)),
                               vcleq_f32(x, vdupq_n_f32(0.0f)))) != UINT32_MAX) {
@@ -238,7 +231,7 @@ REDWOOD_KERNEL const RedwoodParameterSchema *redwood_neon_gelu_tanh_parameters(v
 
 REDWOOD_KERNEL const RedwoodCapabilities *redwood_neon_gelu_tanh_capabilities(void) {
     static const RedwoodCapabilities capabilities = {
-        REDWOOD_KERNEL_ABI_VERSION, REDWOOD_CAP_LIBM | REDWOOD_NEON_REQUIRED
+        REDWOOD_KERNEL_ABI_VERSION, REDWOOD_CAP_LIBM | REDWOOD_CAP_NEON
     };
     return &capabilities;
 }

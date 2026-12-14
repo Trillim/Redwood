@@ -272,11 +272,7 @@ REDWOOD_KERNEL const RedwoodParameterSchema *redwood_neon_gated_delta_parameters
 REDWOOD_KERNEL const RedwoodCapabilities *redwood_neon_gated_delta_capabilities(void) {
     static const RedwoodCapabilities capabilities = {
         REDWOOD_KERNEL_ABI_VERSION,
-#if defined(__APPLE__) && defined(__aarch64__)
-        REDWOOD_CAP_LIBM
-#else
         REDWOOD_CAP_NEON | REDWOOD_CAP_LIBM
-#endif
     };
     return &capabilities;
 }

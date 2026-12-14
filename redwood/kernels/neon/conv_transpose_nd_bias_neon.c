@@ -710,7 +710,6 @@ REDWOOD_KERNEL const RedwoodParameterSchema *redwood_neon_conv_transpose_nd_bias
 }
 
 REDWOOD_KERNEL const RedwoodCapabilities *redwood_neon_conv_transpose_nd_bias_capabilities(void) {
-    /* NEON is part of the AArch64 baseline. Optional instructions are not used. */
-    static const RedwoodCapabilities caps = {REDWOOD_KERNEL_ABI_VERSION, 0};
+    static const RedwoodCapabilities caps = {REDWOOD_KERNEL_ABI_VERSION, REDWOOD_CAP_NEON};
     return &caps;
 }

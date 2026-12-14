@@ -1,10 +1,5 @@
 #include "common.h"
 #include <arm_neon.h>
-#if defined(__APPLE__)
-#define HADAMARD_CAPS 0
-#else
-#define HADAMARD_CAPS REDWOOD_CAP_NEON
-#endif
 /* Every butterfly stage is a separate rounded primitive operation. */
 #if defined(__clang__)
 #pragma clang fp contract(off)
@@ -229,6 +224,6 @@ REDWOOD_KERNEL const RedwoodParameterSchema *redwood_neon_hadamard_parameters(vo
 }
 
 REDWOOD_KERNEL const RedwoodCapabilities *redwood_neon_hadamard_capabilities(void) {
-    static const RedwoodCapabilities capabilities = {REDWOOD_KERNEL_ABI_VERSION, HADAMARD_CAPS};
+    static const RedwoodCapabilities capabilities = {REDWOOD_KERNEL_ABI_VERSION, REDWOOD_CAP_NEON};
     return &capabilities;
 }

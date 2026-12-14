@@ -367,10 +367,6 @@ REDWOOD_KERNEL const RedwoodParameterSchema *redwood_neon_relative_attention_par
 }
 
 REDWOOD_KERNEL const RedwoodCapabilities *redwood_neon_relative_attention_capabilities(void) {
-#if defined(__APPLE__)
-    static const RedwoodCapabilities capabilities = {REDWOOD_KERNEL_ABI_VERSION, REDWOOD_CAP_LIBM};
-#else
     static const RedwoodCapabilities capabilities = {REDWOOD_KERNEL_ABI_VERSION, REDWOOD_CAP_NEON | REDWOOD_CAP_LIBM};
-#endif
     return &capabilities;
 }

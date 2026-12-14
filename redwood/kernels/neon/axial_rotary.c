@@ -272,10 +272,6 @@ REDWOOD_KERNEL const RedwoodParameterSchema *redwood_neon_axial_rotary_parameter
 }
 
 REDWOOD_KERNEL const RedwoodCapabilities *redwood_neon_axial_rotary_capabilities(void) {
-#if defined(__APPLE__)
-    static const RedwoodCapabilities capabilities = {REDWOOD_KERNEL_ABI_VERSION, REDWOOD_CAP_LIBM};
-#else
     static const RedwoodCapabilities capabilities = {REDWOOD_KERNEL_ABI_VERSION, REDWOOD_CAP_NEON | REDWOOD_CAP_LIBM};
-#endif
     return &capabilities;
 }
