@@ -1,6 +1,6 @@
 typedef struct {
     unsigned int heads, dim, pairs;
-    unsigned int head_stride, token_stride, channel_stride, position_stride;
+    unsigned int head_stride, token_stride, channel_stride, position_stride, axis_stride;
     unsigned int position_dtype, input_dtype, output_dtype, weight_dtype, interleaved;
     float amplitude, eps, weight_offset;
 } RotaryLayout;
@@ -44,7 +44,7 @@ static inline void store_float(device uchar *output, uint index, uint dtype, flo
 
 static inline float normalized(
     device const uchar *x, device const uchar *weight, uint base, uint i,
-    float denominator, constant RotaryLayout &p
+    float denominator, thread const RotaryLayout &p
 ) {
     float value = read_float(x, base + i * p.channel_stride, p.input_dtype);
     value = value / denominator * (read_float(weight, i, p.weight_dtype) + p.weight_offset);
@@ -56,15 +56,19 @@ static inline float normalized(
     return as_type<float>(rounded & 0xffff0000u);
 }
 
+template<bool bf16>
 kernel void normalize_and_rotate(
     device const uchar *x [[buffer(0)]],
     device const uchar *weight [[buffer(1)]],
     device const uchar *positions [[buffer(2)]],
     device const float *frequencies [[buffer(3)]],
     device uchar *output [[buffer(4)]],
-    constant RotaryLayout &p [[buffer(5)]],
+    constant RotaryLayout &layout [[buffer(5)]],
+    constant uint *axes [[buffer(6)]],
     uint3 gid [[thread_position_in_grid]]
 ) {
+    RotaryLayout p = layout;
+    if (bf16) p.input_dtype = p.weight_dtype = p.output_dtype = 10;
     uint lane = gid.x, head = gid.y, token = gid.z;
     uint base = token * p.token_stride + head * p.head_stride;
     uint out = (token * p.heads + head) * p.dim;
@@ -74,10 +78,12 @@ kernel void normalize_and_rotate(
         sum += value * value;
     }
     float denominator = sqrt(simd_sum(sum) / float(p.dim) + p.eps);
-    float position = read_position(positions, token * p.position_stride, p.position_dtype);
     for (uint pair = lane; pair < p.pairs; pair += 32) {
         uint a = p.interleaved ? pair * 2 : pair;
         uint b = p.interleaved ? a + 1 : a + p.pairs;
+        uint index = token * p.position_stride;
+        if (p.axis_stride) index += axes[pair] * p.axis_stride;
+        float position = read_position(positions, index, p.position_dtype);
         float cosine, sine = precise::sincos(position * frequencies[pair], cosine);
         cosine *= p.amplitude;
         sine *= p.amplitude;
@@ -92,6 +98,9 @@ kernel void normalize_and_rotate(
     }
 }
 
+template [[host_name("normalize_and_rotate")]] kernel decltype(normalize_and_rotate<false>) normalize_and_rotate<false>;
+template [[host_name("rotate_bf16")]] kernel decltype(normalize_and_rotate<true>) normalize_and_rotate<true>;
+
 #else
 #include "common.h"
 
@@ -100,7 +109,8 @@ REDWOOD_METAL_LIBRARY(redwood_metal_rmsnorm_rotary);
 typedef struct {
     size_t heads, tokens, dim, rotary_dim, rank;
     const size_t *strides;
-    size_t position_stride;
+    size_t position_stride, axis_stride, axis_count;
+    const uint32_t *axes;
     uint32_t position_dtype, input_dtype, output_dtype, weight_dtype, interleaved;
     float amplitude, eps, weight_offset;
 } Parameters;
@@ -111,6 +121,13 @@ static RedwoodStatus requirements(
     const Parameters *p = parameters;
     size_t shape[] = {p->heads, p->tokens, p->dim};
     size_t span, positions;
+    size_t position_shape[] = {p->tokens, 1};
+    size_t position_strides[] = {p->position_stride, p->axis_stride};
+    if (p->axis_count > 1024 || (p->axis_count && p->axis_count != p->rotary_dim / 2) ||
+        (p->axis_stride && !p->axis_count)) return REDWOOD_ERROR;
+    for (size_t i = 0; i < p->axis_count; ++i) {
+        if (p->axes[i] >= position_shape[1]) position_shape[1] = (size_t)p->axes[i] + 1;
+    }
     if (p->rank != 3 || !p->rotary_dim || p->rotary_dim % 2 || p->rotary_dim > p->dim ||
         !redwood_float(p->input_dtype) || !redwood_float(p->output_dtype) ||
         !redwood_float(p->weight_dtype) || !isfinite(p->eps) || p->eps < 0.0f ||
@@ -118,7 +135,7 @@ static RedwoodStatus requirements(
         p->dim > UINT32_MAX - 32 || p->heads > UINT32_MAX || p->tokens > UINT32_MAX ||
         p->heads * p->tokens > UINT32_MAX / p->dim ||
         !redwood_span(3, shape, p->strides, &span) || span > UINT32_MAX ||
-        !redwood_span(1, &p->tokens, &p->position_stride, &positions) || positions > UINT32_MAX) {
+        !redwood_span(2, position_shape, position_strides, &positions) || positions > UINT32_MAX) {
         return REDWOOD_ERROR;
     }
     inputs[0] = span * redwood_itemsize(p->input_dtype);
@@ -145,49 +162,81 @@ REDWOOD_KERNEL RedwoodStatus redwood_metal_rmsnorm_rotary(
     const Parameters *p = parameters;
     RotaryLayout layout = {
         p->heads, p->dim, p->rotary_dim / 2,
-        p->strides[0], p->strides[1], p->strides[2], p->position_stride,
+        p->strides[0], p->strides[1], p->strides[2], p->position_stride, p->axis_stride,
         p->position_dtype, p->input_dtype, p->output_dtype, p->weight_dtype, p->interleaved,
         p->amplitude, p->eps, p->weight_offset
     };
+    const uint32_t zero = 0;
     const RedwoodMetalBinding bindings[] = {
         {inputs[0], 0}, {inputs[1], 0}, {inputs[2], 0}, {inputs[3], 0},
-        {outputs[0], 0}, {&layout, sizeof(layout)}
+        {outputs[0], 0}, {&layout, sizeof(layout)},
+        {p->axis_count ? p->axes : &zero, p->axis_count ? p->axis_count * sizeof(uint32_t) : sizeof(zero)}
     };
     // Each SIMD group reduces one head and rotates disjoint pairs of its channels.
     const RedwoodMetalGrid grid = {{32, p->heads, p->tokens}, {32, 4, 1}};
-    return REDWOOD_METAL_DISPATCH(context, redwood_metal_rmsnorm_rotary, "normalize_and_rotate", bindings, grid);
+    const char *entry = p->input_dtype == REDWOOD_BF16 && p->weight_dtype == REDWOOD_BF16 &&
+        p->output_dtype == REDWOOD_BF16 ? "rotate_bf16" : "normalize_and_rotate";
+    return REDWOOD_METAL_DISPATCH(context, redwood_metal_rmsnorm_rotary, entry, bindings, grid);
 }
 
 REDWOOD_KERNEL const char *redwood_metal_rmsnorm_rotary_rdl(void) {
     return "import math\n"
-           "from redwood.rdl import DType, RMSNorm, Rotary, Tensor\n"
-           "from redwood.compiler.kernels.bindings import _rotary, _contiguous_strides, _DTYPE_IDS\n"
+           "import numpy as np\n"
+           "from redwood.rdl import Constant, Dim, DType, Gather, Mul, Permute, Reshape, RMSNorm, Rotary, RotaryFromAngles, Tensor\n"
+           "from redwood.compiler.kernels.bindings import _broadcast_strides, _contiguous_strides, _native_dtype\n"
            "physical_inputs = ('x', 'weight', 'positions', 'frequency')\n"
+           "def _axes(sections, interleaved):\n"
+           "    if not interleaved:\n"
+           "        return np.repeat(np.arange(len(sections), dtype=np.int64), sections)\n"
+           "    axes = np.zeros(sum(sections), dtype=np.int64)\n"
+           "    for axis, section in enumerate(sections[1:], 1):\n"
+           "        axes[axis : section * len(sections) : len(sections)] = axis\n"
+           "    return axes\n"
            "def _amplitude(amplitude, factor, attention_factor):\n"
            "    if factor is None:\n"
            "        return amplitude\n"
            "    return 0.1 * math.log(factor) + 1 if attention_factor is None else attention_factor\n"
            "def bind(c):\n"
-           "    p = _rotary(c)\n"
-           "    w, f = c.inputs['weight'], c.inputs['frequency']\n"
-           "    if w.dtype not in ('fp16', 'bf16', 'fp32') or w.shape != c.inputs['x'].shape[-1:]:\n"
+           "    x, w, pos, f = (c.inputs[k] for k in physical_inputs)\n"
+           "    dim, sections = c.attrs['dim'], c.attrs['sections']\n"
+           "    if len(x.shape) != 3 or len(pos.shape) != (2 if sections else 1):\n"
+           "        raise ValueError('Rotary requires [tokens, heads, channels] and per-token positions')\n"
+           "    if w.dtype not in ('fp16', 'bf16', 'fp32') or w.shape != x.shape[-1:]:\n"
            "        raise ValueError('RMSNorm requires a matching channel vector')\n"
            "    if f.dtype != 'fp32' or len(f.shape) != 1 or f.shape[0].value != c.attrs['dim'] // 2:\n"
            "        raise ValueError('Rotary needs one FP32 frequency per pair')\n"
            "    for v in (w, f):\n"
            "        if v.strides and v.strides != _contiguous_strides(v.shape):\n"
            "            raise ValueError('weights and frequencies must be contiguous')\n"
-           "    del p['frequency_step']\n"
-           "    p['amplitude'] = float(_amplitude(p['amplitude'], c.attrs['factor'], c.attrs['attention_factor']))\n"
-           "    return dict(p, weight_dtype=_DTYPE_IDS[w.dtype], eps=float(c.attrs['eps']),\n"
-           "                weight_offset=float(c.attrs['weight_offset']))\n"
+           "    xs = x.strides or _contiguous_strides(x.shape)\n"
+           "    ps = pos.strides or _contiguous_strides(pos.shape)\n"
+           "    step = _broadcast_strides(pos.shape[:1], x.shape[:1], ps[:1])[0]\n"
+           "    axes = ()\n"
+           "    if sections:\n"
+           "        if not pos.shape[1].value or pos.shape[1].value < len(sections) or sum(sections) != dim // 2:\n"
+           "            raise ValueError('invalid multidimensional rotary partition')\n"
+           "        axes = tuple(map(int, _axes(sections, c.attrs['interleaved_frequencies'])))\n"
+           "    amp = _amplitude(c.attrs['amplitude'], c.attrs['factor'], c.attrs['attention_factor'])\n"
+           "    return dict(heads=x.shape[1], tokens=x.shape[0], dim=x.shape[2], rotary_dim=dim, rank=3,\n"
+           "                strides=(xs[1], xs[0], xs[2]), position_stride=step, axis_stride=ps[1] if sections else 0,\n"
+           "                axis_count=len(axes), axes=axes, position_dtype=_native_dtype(pos.dtype),\n"
+           "                input_dtype=_native_dtype(x.dtype), output_dtype=_native_dtype(c.outputs[0].dtype),\n"
+           "                interleaved=int(c.attrs['interleaved']), amplitude=float(amp), weight_dtype=_native_dtype(w.dtype),\n"
+           "                eps=float(c.attrs['eps']), weight_offset=float(c.attrs['weight_offset']))\n"
            "# Require eps so matching captures the inner normalization attributes. Rotary supplies dim.\n"
            "def pattern(x: Tensor, weight: Tensor, positions: Tensor, frequency: Tensor, *, eps: float, dim: int = 0,\n"
            "            theta: float = 10000.0, interleaved: bool = False, amplitude: float = 1.0,\n"
            "            factor: float | None = None, attention_factor: float | None = None,\n"
+           "            sections: tuple[int, ...] = (), interleaved_frequencies: bool = True,\n"
            "            dtype: DType = 'fp32', weight_offset: float = 0.0) -> tuple[Tensor, ...]:\n"
            "    y = RMSNorm(x, weight=weight, eps=eps, weight_offset=weight_offset, dtype=dtype)\n"
            "    amplitude = _amplitude(amplitude, factor, attention_factor)\n"
+           "    if sections:\n"
+           "        axes = _axes(sections, interleaved_frequencies)\n"
+           "        index = Constant(axes.reshape(-1, 1), dtype='int64')\n"
+           "        selected = Permute(Gather(Permute(positions, (1, 0)), indices=index), (1, 0))\n"
+           "        angles = Reshape(Mul(selected, frequency), (Dim(positions, 0), 1, dim // 2))\n"
+           "        return (RotaryFromAngles(y, angles, dim=dim, interleaved=interleaved, amplitude=amplitude, dtype=dtype),)\n"
            "    return (Rotary(y, positions, dim=dim, theta=theta, frequencies=frequency,\n"
            "                   interleaved=interleaved, amplitude=amplitude, dtype=dtype),)\n";
 }
@@ -201,6 +250,9 @@ REDWOOD_KERNEL const RedwoodParameterSchema *redwood_metal_rmsnorm_rotary_parame
         {"rank", "size_t", offsetof(Parameters, rank), NULL},
         {"strides", "size_t", offsetof(Parameters, strides), "rank"},
         {"position_stride", "size_t", offsetof(Parameters, position_stride), NULL},
+        {"axis_stride", "size_t", offsetof(Parameters, axis_stride), NULL},
+        {"axis_count", "size_t", offsetof(Parameters, axis_count), NULL},
+        {"axes", "uint32_t", offsetof(Parameters, axes), "axis_count"},
         {"position_dtype", "uint32_t", offsetof(Parameters, position_dtype), NULL},
         {"input_dtype", "uint32_t", offsetof(Parameters, input_dtype), NULL},
         {"output_dtype", "uint32_t", offsetof(Parameters, output_dtype), NULL},

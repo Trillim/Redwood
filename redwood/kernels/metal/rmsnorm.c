@@ -13,6 +13,7 @@ typedef struct {
     unsigned int input_dtype;
     unsigned int weight_dtype;
     unsigned int output_dtype;
+    unsigned int residual;
     float eps;
     float weight_offset;
 } Parameters;
@@ -50,33 +51,46 @@ static inline float row_sum(float value, uint tid, uint threads, threadgroup flo
     return simd_sum(lane < threads / 32 ? totals[lane] : 0.0f);
 }
 
+// Nonzero dtype selects contiguous rows with BF16 weights and output.
+template<uint dtype = 0, typename Index = size_t>
 kernel void normalize(
     device const ushort *input [[buffer(0)]],
     device const ushort *weight [[buffer(1)]],
-    device ushort *output [[buffer(2)]],
-    constant Parameters &p [[buffer(3)]],
+    device const ushort *residual [[buffer(2)]],
+    device ushort *output [[buffer(3)]],
+    constant Parameters &p [[buffer(4)]],
     uint2 group [[threadgroup_position_in_grid]],
     uint tid [[thread_index_in_threadgroup]],
     uint2 group_size [[threads_per_threadgroup]]
 ) {
     uint threads = group_size.x;
-    size_t offset = group.y * p.width;
+    Index offset = group.y * Index(p.width);
     size_t start = group.y * p.row_stride;
     threadgroup float squares[8];
     float sum = 0.0f;
-    for (size_t i = tid; i < p.width; i += threads) {
-        float x = load(input, start + i * p.column_stride, p.input_dtype);
+    for (Index i = tid; i < p.width; i += threads) {
+        Index index = dtype ? offset + i : start + i * p.column_stride;
+        float x = load(input, index, dtype ? dtype : p.input_dtype);
         sum += x * x;
     }
     sum = row_sum(sum, tid, threads, squares);
     float denominator = sqrt(sum / float(p.width) + p.eps);
-    for (size_t i = tid; i < p.width; i += threads) {
-        float x = load(input, start + i * p.column_stride, p.input_dtype);
+    for (Index i = tid; i < p.width; i += threads) {
+        Index index = dtype ? offset + i : start + i * p.column_stride;
+        float x = load(input, index, dtype ? dtype : p.input_dtype);
         float value = x / denominator;
-        value *= load(weight, i, p.weight_dtype) + p.weight_offset;
-        store(output, offset + i, value, p.output_dtype);
+        value *= load(weight, i, dtype ? BF16 : p.weight_dtype) + p.weight_offset;
+        if (!dtype && p.residual) {
+            // The graph rounds RMSNorm to BF16 before adding the residual.
+            value = load(residual, offset + i, BF16) + as_type<float>(uint(to_bf16(value)) << 16);
+        }
+        store(output, offset + i, value, dtype ? BF16 : p.output_dtype);
     }
 }
+
+template [[host_name("normalize")]] kernel decltype(normalize<>) normalize<>;
+template [[host_name("norm_bf16")]] kernel decltype(normalize<BF16, uint>) normalize<BF16, uint>;
+template [[host_name("norm_mixed")]] kernel decltype(normalize<FP32, uint>) normalize<FP32, uint>;
 
 #else
 
@@ -89,7 +103,7 @@ static RedwoodStatus requirements(
     if (!p->width || p->width > UINT32_MAX || p->rows > UINT32_MAX / p->width ||
         !isfinite(p->eps) || p->eps < 0.0f ||
         !redwood_float(p->input_dtype) || !redwood_float(p->weight_dtype) ||
-        !redwood_float(p->output_dtype)) {
+        !redwood_float(p->output_dtype) || (p->residual && p->output_dtype != REDWOOD_BF16)) {
         return REDWOOD_ERROR;
     }
     const size_t shape[] = {p->rows, p->width};
@@ -101,6 +115,7 @@ static RedwoodStatus requirements(
     inputs[0] = span * redwood_itemsize(p->input_dtype);
     inputs[1] = p->width * redwood_itemsize(p->weight_dtype);
     outputs[0] = p->rows * p->width * redwood_itemsize(p->output_dtype);
+    inputs[2] = p->residual ? outputs[0] : inputs[1];
     *scratch = 0;
     return REDWOOD_OK;
 }
@@ -118,15 +133,21 @@ REDWOOD_KERNEL RedwoodStatus redwood_metal_rmsnorm(
     (void)scratch;
     const Parameters *p = parameters;
     const RedwoodMetalBinding bindings[] = {
-        {inputs[0], 0}, {inputs[1], 0}, {outputs[0], 0}, {p, sizeof(*p)}
+        {inputs[0], 0}, {inputs[1], 0}, {inputs[2], 0}, {outputs[0], 0}, {p, sizeof(*p)}
     };
     size_t threads = p->width <= 256 ? 32 : p->width <= 1024 ? 128 : 256;
     const RedwoodMetalGrid grid = {{threads, p->rows, 1}, {threads, 1, 1}};
-    return REDWOOD_METAL_DISPATCH(context, redwood_metal_rmsnorm, "normalize", bindings, grid);
+    const char *entry = "normalize";
+    if (!p->residual && p->width <= UINT32_MAX - threads && p->input_dtype != REDWOOD_FP16 &&
+        p->weight_dtype == REDWOOD_BF16 && p->output_dtype == REDWOOD_BF16 &&
+        p->row_stride == p->width && p->column_stride == 1) {
+        entry = p->input_dtype == REDWOOD_FP32 ? "norm_mixed" : "norm_bf16";
+    }
+    return REDWOOD_METAL_DISPATCH(context, redwood_metal_rmsnorm, entry, bindings, grid);
 }
 
 REDWOOD_KERNEL const char *redwood_metal_rmsnorm_rdl(void) {
-    return "from redwood.rdl import DType, RMSNorm, Tensor\n"
+    return "from redwood.rdl import Add, DType, RMSNorm, Tensor\n"
            "from redwood.compiler.kernels.bindings import _contiguous_strides, _product, _DTYPE_IDS\n"
            "from redwood.compiler.passes.infer import _expression\n"
            "def bind(c):\n"
@@ -137,6 +158,10 @@ REDWOOD_KERNEL const char *redwood_metal_rmsnorm_rdl(void) {
            "        raise ValueError('RMSNorm requires floating tensors')\n"
            "    if weight.strides and weight.strides != _contiguous_strides(weight.shape):\n"
            "        raise ValueError('RMSNorm requires contiguous weights')\n"
+           "    residual = c.inputs.get('residual')\n"
+           "    if residual is not None and (residual.dtype != 'bf16' or residual.shape != x.shape or\n"
+           "            (residual.strides and residual.strides != _contiguous_strides(residual.shape))):\n"
+           "        raise ValueError('RMSNorm requires a contiguous BF16 residual with matching shape')\n"
            "    strides = x.strides or _contiguous_strides(x.shape)\n"
            "    axes = [(d, s) for d, s in zip(x.shape[:-1], strides[:-1]) if d.op != 'const' or d.value != 1]\n"
            "    row_stride = axes[-1][1] if axes else x.shape[-1]\n"
@@ -148,9 +173,16 @@ REDWOOD_KERNEL const char *redwood_metal_rmsnorm_rdl(void) {
            "    return dict(rows=_product(x.shape[:-1]), width=x.shape[-1], row_stride=row_stride,\n"
            "                column_stride=strides[-1], input_dtype=_DTYPE_IDS[x.dtype],\n"
            "                weight_dtype=_DTYPE_IDS[weight.dtype], output_dtype=_DTYPE_IDS[output.dtype],\n"
+           "                residual=int(residual is not None),\n"
            "                eps=float(c.attrs.get('eps', 1e-6)), weight_offset=float(c.attrs.get('weight_offset', 0.0)))\n"
            "def pattern(x: Tensor, weight: Tensor, *, eps: float = 1e-6, weight_offset: float = 0.0, dtype: DType | None = None) -> tuple[Tensor, ...]:\n"
-           "    return (RMSNorm(x, weight=weight, eps=eps, weight_offset=weight_offset, dtype=dtype),)\n";
+           "    return (RMSNorm(x, weight=weight, eps=eps, weight_offset=weight_offset, dtype=dtype),)\n"
+           "def with_residual(x: Tensor, weight: Tensor, residual: Tensor, *, eps: float,\n"
+           "                  weight_offset: float = 0.0) -> tuple[Tensor, ...]:\n"
+           "    y = RMSNorm(x, weight=weight, eps=eps, weight_offset=weight_offset, dtype='bf16')\n"
+           "    return (Add(residual, y),)\n"
+           "physical_inputs = ('x', 'weight', 'weight')\n"
+           "pattern_variants = {with_residual: ('x', 'weight', 'residual')}\n";
 }
 
 REDWOOD_KERNEL const RedwoodParameterSchema *redwood_metal_rmsnorm_parameters(void) {
@@ -162,13 +194,14 @@ REDWOOD_KERNEL const RedwoodParameterSchema *redwood_metal_rmsnorm_parameters(vo
         {"input_dtype", "uint32_t", offsetof(Parameters, input_dtype), NULL},
         {"weight_dtype", "uint32_t", offsetof(Parameters, weight_dtype), NULL},
         {"output_dtype", "uint32_t", offsetof(Parameters, output_dtype), NULL},
+        {"residual", "uint32_t", offsetof(Parameters, residual), NULL},
         {"eps", "float", offsetof(Parameters, eps), NULL},
         {"weight_offset", "float", offsetof(Parameters, weight_offset), NULL}
     };
-    static const size_t inputs[] = {2, 2}, outputs[] = {2};
+    static const size_t inputs[] = {2, 2, 2}, outputs[] = {2};
     static const RedwoodParameterSchema schema = {
         sizeof(Parameters), REDWOOD_ALIGNOF(Parameters), sizeof(fields) / sizeof(fields[0]),
-        fields, 2, 1, requirements, can_alias, inputs, outputs, 1
+        fields, 3, 1, requirements, can_alias, inputs, outputs, 1
     };
     return &schema;
 }
