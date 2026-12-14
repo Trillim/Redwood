@@ -4,6 +4,9 @@
 
 #define REDWOOD_AVX2 __attribute__((target("avx2")))
 
+// Sixteen consecutive BF16 exponents cover magnitudes in [2^-12, 16).
+enum { FIRST_MAGNITUDE = 0x3980, MAGNITUDES = 16 * 128 };
+
 typedef struct {
     size_t count;
     uint32_t input_dtype, output_dtype;
@@ -15,6 +18,7 @@ typedef struct {
     const void *up;
     const RedwoodActivationParameters *parameters;
     const RedwoodKernelContext *context;
+    const float *table;
 } RedwoodActivationTask;
 
 REDWOOD_AVX2 static __m256 load8(const void *data, size_t index, uint32_t dtype) {
@@ -94,6 +98,20 @@ REDWOOD_AVX2 static inline RedwoodStatus redwood_activation_task_avx2(void *opaq
     size_t end = task->parameters->count - begin < 1024 ? task->parameters->count : begin + 1024;
     size_t i = begin;
     for (; end - i >= 8; i += 8) {
+        if (task->table) {
+            const uint16_t *input = task->gate;
+            __m128i raw = _mm_loadu_si128((const __m128i *)(input + i));
+            __m256i bits = _mm256_cvtepu16_epi32(raw);
+            __m256i mag = _mm256_and_si256(bits, _mm256_set1_epi32(0x7fff));
+            __m256i index = _mm256_sub_epi32(mag, _mm256_set1_epi32(FIRST_MAGNITUDE));
+            if (_mm256_testz_si256(index, _mm256_set1_epi32(-MAGNITUDES))) {
+                __m256i sign = _mm256_srli_epi32(_mm256_and_si256(bits, _mm256_set1_epi32(0x8000)), 4);
+                __m256 value = _mm256_i32gather_ps(task->table, _mm256_or_si256(index, sign), 4);
+                __m256 up = load8(task->up, i, REDWOOD_BF16);
+                _mm256_storeu_ps((float *)task->output + i, _mm256_mul_ps(value, up));
+                continue;
+            }
+        }
         __m256 gate = load8(task->gate, i, task->parameters->input_dtype);
         float probabilities[8];
         for (size_t lane = 0; lane < 8; ++lane) {
@@ -121,6 +139,19 @@ static bool can_alias(const void *parameters, size_t output, size_t input) {
     return output == 0 && input < 2 && p->input_dtype == p->output_dtype;
 }
 
+REDWOOD_AVX2 static RedwoodStatus lookup_tiles(RedwoodActivationTask *task, size_t tiles) {
+    float table[2 * MAGNITUDES];
+    for (int i = 0; i < MAGNITUDES; ++i) {
+        float x = redwood_bf16((uint16_t)(FIRST_MAGNITUDE + i));
+        float e = expf(-x);
+        table[i] = x * (1.0f / (1.0f + e));
+        table[i + MAGNITUDES] = -x * (e / (1.0f + e));
+    }
+    task->table = table;
+    const RedwoodThreadPool *pool = task->context->thread_pool;
+    return pool->run(pool->context, tiles, redwood_activation_task_avx2, task);
+}
+
 REDWOOD_KERNEL RedwoodStatus redwood_x86_silu_mul_avx2(void *const *outputs, const void *const *inputs, void *scratch,
                                                        const void *parameters, const RedwoodKernelContext *context) {
     (void)scratch;
@@ -128,10 +159,14 @@ REDWOOD_KERNEL RedwoodStatus redwood_x86_silu_mul_avx2(void *const *outputs, con
         return REDWOOD_CANCELLED;
     }
     const RedwoodActivationParameters *p = (const RedwoodActivationParameters *)parameters;
-    RedwoodActivationTask task = {outputs[0], inputs[0], inputs[1], p, context};
-    if (p->count <= 1024) return redwood_activation_task_avx2(&task, 0, 0);
-    return context->thread_pool->run(context->thread_pool->context, p->count / 1024 + (p->count % 1024 != 0),
-                                     redwood_activation_task_avx2, &task);
+    RedwoodActivationTask task = {outputs[0], inputs[0], inputs[1], p, context, NULL};
+    size_t tiles = p->count / 1024 + (p->count % 1024 != 0);
+    if (p->input_dtype == REDWOOD_BF16 && p->output_dtype == REDWOOD_FP32 && p->count >= 256 * 1024 &&
+        (_mm_getcsr() & 0xffc0) == 0x1f80) {
+        return lookup_tiles(&task, tiles);
+    }
+    if (tiles <= 1) return redwood_activation_task_avx2(&task, 0, 0);
+    return context->thread_pool->run(context->thread_pool->context, tiles, redwood_activation_task_avx2, &task);
 }
 
 REDWOOD_KERNEL const char *redwood_x86_silu_mul_avx2_rdl(void) {

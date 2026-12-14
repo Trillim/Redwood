@@ -1,7 +1,7 @@
 #include "common.h"
 #include <immintrin.h>
 
-enum { BLOCK_SIZE = 128, OUTPUT_TILE = 8, ROW_TILE = 4 };
+enum { BLOCK_SIZE = 128, OUTPUT_TILE = 8, ROW_TILE = 8 };
 _Static_assert(BLOCK_SIZE % OUTPUT_TILE == 0, "an output tile must fit within one scale block");
 
 typedef struct {
@@ -49,26 +49,60 @@ static RedwoodStatus requirements(const void *parameters, size_t *inputs, size_t
 
 #define VECTOR __attribute__((target("avx2,fma")))
 
-VECTOR static inline __m256 decode8(const uint8_t *source) {
-    __m256i code = _mm256_cvtepu8_epi32(_mm_loadl_epi64((const __m128i *)source));
-    __m256i magnitude = _mm256_and_si256(code, _mm256_set1_epi32(127));
-    __m256i exponent = _mm256_srli_epi32(magnitude, 3);
-    __m256i fraction = _mm256_and_si256(magnitude, _mm256_set1_epi32(7));
-    __m256i normal = _mm256_or_si256(_mm256_slli_epi32(_mm256_add_epi32(exponent, _mm256_set1_epi32(120)), 23),
-                                    _mm256_slli_epi32(fraction, 20));
-    __m256 subnormal = _mm256_mul_ps(_mm256_cvtepi32_ps(fraction), _mm256_set1_ps(0x1p-9f));
-    __m256i bits = _mm256_blendv_epi8(normal, _mm256_castps_si256(subnormal),
-                                    _mm256_cmpeq_epi32(exponent, _mm256_setzero_si256()));
-    __m256i sign = _mm256_slli_epi32(_mm256_and_si256(code, _mm256_set1_epi32(128)), 24);
-    bits = _mm256_or_si256(bits, sign);
-    return _mm256_castsi256_ps(_mm256_blendv_epi8(bits, _mm256_set1_epi32(0x7fc00000),
-                               _mm256_cmpeq_epi32(magnitude, _mm256_set1_epi32(127))));
+VECTOR static inline void decode16(__m128i source, __m256 *lo, __m256 *hi) {
+    __m256i code = _mm256_cvtepi8_epi16(source);
+    __m256i magnitude = _mm256_and_si256(code, _mm256_set1_epi16(127));
+    __m256i normal = _mm256_add_epi16(_mm256_slli_epi16(magnitude, 4), _mm256_set1_epi16(120 << 7));
+    // Look up BF16 bytes (2*m, 2*m+1) for each subnormal magnitude m.
+    __m128i table = _mm_setr_epi16(0, 0x3b00, 0x3b80, 0x3bc0, 0x3c00, 0x3c20, 0x3c40, 0x3c60);
+    __m256i offsets = _mm256_mullo_epi16(magnitude, _mm256_set1_epi16(0x0202));
+    __m256i index = _mm256_add_epi16(offsets, _mm256_set1_epi16(0x0100));
+    __m256i small = _mm256_shuffle_epi8(_mm256_broadcastsi128_si256(table), index);
+    __m256i subnormal = _mm256_cmpgt_epi16(_mm256_set1_epi16(8), magnitude);
+    __m256i bits = _mm256_blendv_epi8(normal, small, subnormal);
+    __m256i sign = _mm256_and_si256(code, _mm256_set1_epi16(INT16_MIN));
+    __m256i nan = _mm256_cmpeq_epi16(magnitude, _mm256_set1_epi16(127));
+    bits = _mm256_blendv_epi8(_mm256_or_si256(bits, sign), _mm256_set1_epi16(0x7fc0), nan);
+    bits = _mm256_permute4x64_epi64(bits, _MM_SHUFFLE(3, 1, 2, 0));
+    *lo = _mm256_castsi256_ps(_mm256_unpacklo_epi16(_mm256_setzero_si256(), bits));
+    *hi = _mm256_castsi256_ps(_mm256_unpackhi_epi16(_mm256_setzero_si256(), bits));
 }
 
 VECTOR static inline float horizontal_sum(__m256 value) {
     __m128 sum = _mm_add_ps(_mm256_castps256_ps128(value), _mm256_extractf128_ps(value, 1));
     sum = _mm_hadd_ps(sum, sum);
     return _mm_cvtss_f32(_mm_hadd_ps(sum, sum));
+}
+
+VECTOR static inline __attribute__((always_inline)) size_t dot(
+    const float *const *activations, const uint8_t *weight, __m256 vector_scale,
+    size_t count, size_t rows, float *sums
+) {
+    __m256 totals[ROW_TILE] = {0};
+    size_t k = 0;
+    for (; count - k >= 16; k += 16) {
+        __m256 lo, hi;
+        decode16(_mm_loadu_si128((const __m128i *)(weight + k)), &lo, &hi);
+        lo = _mm256_mul_ps(lo, vector_scale);
+        hi = _mm256_mul_ps(hi, vector_scale);
+        for (size_t r = 0; r < rows; ++r) {
+            totals[r] = _mm256_fmadd_ps(_mm256_loadu_ps(activations[r] + k), lo, totals[r]);
+            totals[r] = _mm256_fmadd_ps(_mm256_loadu_ps(activations[r] + k + 8), hi, totals[r]);
+        }
+    }
+    if (count - k >= 8) {
+        __m256 lo, hi;
+        decode16(_mm_loadl_epi64((const __m128i *)(weight + k)), &lo, &hi);
+        lo = _mm256_mul_ps(lo, vector_scale);
+        for (size_t r = 0; r < rows; ++r) {
+            totals[r] = _mm256_fmadd_ps(_mm256_loadu_ps(activations[r] + k), lo, totals[r]);
+        }
+        k += 8;
+    }
+    for (size_t r = 0; r < rows; ++r) {
+        sums[r] += horizontal_sum(totals[r]);
+    }
+    return k;
 }
 
 VECTOR static RedwoodStatus project(void *opaque, size_t index, size_t worker) {
@@ -113,16 +147,13 @@ VECTOR static RedwoodStatus project(void *opaque, size_t index, size_t worker) {
         __m256 vector_scale = _mm256_set1_ps(scale);
         for (size_t column = 0; column < columns; ++column) {
             const uint8_t *weight = task->weight + (first + column) * p->width + start;
-            __m256 totals[ROW_TILE] = {0};
-            size_t k = 0;
-            for (; count - k >= 8; k += 8) {
-                __m256 w = _mm256_mul_ps(decode8(weight + k), vector_scale);
-                for (size_t r = 0; r < rows; ++r) {
-                    totals[r] = _mm256_fmadd_ps(_mm256_loadu_ps(activations[r] + k), w, totals[r]);
-                }
-            }
-            for (size_t r = 0; r < rows; ++r) {
-                sums[column][r] += horizontal_sum(totals[r]);
+            size_t k;
+            if (rows == ROW_TILE) {
+                k = dot(activations, weight, vector_scale, count, ROW_TILE, sums[column]);
+            } else if (rows == 1) {
+                k = dot(activations, weight, vector_scale, count, 1, sums[column]);
+            } else {
+                k = dot(activations, weight, vector_scale, count, rows, sums[column]);
             }
             for (; k < count; ++k) {
                 float w = redwood_fp8_e4m3(weight[k]) * scale;

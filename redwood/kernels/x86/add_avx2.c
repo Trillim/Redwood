@@ -78,7 +78,18 @@ REDWOOD_KERNEL RedwoodStatus redwood_x86_add_avx2(
 
 REDWOOD_KERNEL const char *redwood_x86_add_avx2_rdl(void) {
     return "from redwood.rdl import *\n"
-           "from redwood.compiler.kernels.bindings import _contiguous_binary as bind\n"
+           "from redwood.compiler.kernels.bindings import _floating_contiguous, _product, _DTYPE_IDS\n"
+           "def bind(c):\n"
+           "    output = c.outputs[0]\n"
+           "    _floating_contiguous(*c.inputs.values(), output)\n"
+           "    for name, source in c.inputs.items():\n"
+           "        if source.dtype != output.dtype:\n"
+           "            raise ValueError('Add requires matching dtypes')\n"
+           "        # Loop allocation may replace Dim(input, axis) with its defining expression.\n"
+           "        for axis, (size, target) in enumerate(zip(source.shape, output.shape, strict=True)):\n"
+           "            if size != target and not (target.op == 'dimension' and target.tensor is c.attrs[name] and target.axis == axis):\n"
+           "                raise ValueError('Add requires matching shapes')\n"
+           "    return dict(count=_product(output.shape), dtype=_DTYPE_IDS[output.dtype])\n"
            "def pattern(a: Tensor, b: Tensor) -> tuple[Tensor, ...]:\n"
            "    return (Add(a, b),)\n";
 }

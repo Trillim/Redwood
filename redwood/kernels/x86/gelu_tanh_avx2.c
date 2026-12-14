@@ -96,6 +96,9 @@ REDWOOD_AVX2 static __m256 round8(__m256 value, uint32_t dtype) {
     return load8(bits, 0, dtype);
 }
 
+// Sixteen consecutive BF16 exponents cover magnitudes in [2^-12, 16).
+enum { FIRST_MAGNITUDE = 0x3980, MAGNITUDES = 16 * 128 };
+
 typedef struct {
     size_t count;
     uint32_t input_dtype;
@@ -107,6 +110,7 @@ typedef struct {
     const void *input;
     const Parameters *p;
     const RedwoodKernelContext *context;
+    const float *table;
 } Task;
 
 REDWOOD_AVX2 static float round_dtype(float value, uint32_t dtype) {
@@ -203,6 +207,19 @@ REDWOOD_AVX2 static RedwoodStatus activate(void *opaque, size_t tile, size_t wor
     size_t end = p->count - begin < 1024 ? p->count : begin + 1024;
     size_t i = begin;
     for (; end - i >= 8; i += 8) {
+        if (task->table) {
+            const uint16_t *input = task->input;
+            __m128i raw = _mm_loadu_si128((const __m128i *)(input + i));
+            __m256i bits = _mm256_cvtepu16_epi32(raw);
+            __m256i mag = _mm256_and_si256(bits, _mm256_set1_epi32(0x7fff));
+            __m256i index = _mm256_sub_epi32(mag, _mm256_set1_epi32(FIRST_MAGNITUDE));
+            if (_mm256_testz_si256(index, _mm256_set1_epi32(-MAGNITUDES))) {
+                __m256i sign = _mm256_srli_epi32(_mm256_and_si256(bits, _mm256_set1_epi32(0x8000)), 4);
+                __m256 value = _mm256_i32gather_ps(task->table, _mm256_or_si256(index, sign), 4);
+                _mm256_storeu_ps((float *)task->output + i, value);
+                continue;
+            }
+        }
         __m256 input = load8(task->input, i, p->input_dtype);
         store8(task->output, i, p->output_dtype, gelu_tanh8(input, p->input_dtype));
     }
@@ -222,6 +239,20 @@ REDWOOD_AVX2 static bool can_alias(const void *parameters, size_t output, size_t
     return output == 0 && input == 0 && p->input_dtype == p->output_dtype;
 }
 
+REDWOOD_AVX2 static RedwoodStatus lookup_tiles(Task *task, size_t tiles) {
+    float table[2 * MAGNITUDES];
+    __m256i offsets = _mm256_setr_epi32(0, 1, 2, 3, 4, 5, 6, 7);
+    for (int i = 0; i < MAGNITUDES; i += 8) {
+        __m256i bits = _mm256_add_epi32(offsets, _mm256_set1_epi32(FIRST_MAGNITUDE + i));
+        __m256 x = _mm256_castsi256_ps(_mm256_slli_epi32(bits, 16));
+        _mm256_storeu_ps(table + i, gelu_tanh8(x, REDWOOD_BF16));
+        _mm256_storeu_ps(table + i + MAGNITUDES, gelu_tanh8(neg8(x), REDWOOD_BF16));
+    }
+    task->table = table;
+    const RedwoodThreadPool *pool = task->context->thread_pool;
+    return pool->run(pool->context, tiles, activate, task);
+}
+
 REDWOOD_KERNEL RedwoodStatus redwood_x86_gelu_tanh_avx2(
     void *const *outputs, const void *const *inputs, void *scratch,
     const void *parameters, const RedwoodKernelContext *context
@@ -234,8 +265,12 @@ REDWOOD_KERNEL RedwoodStatus redwood_x86_gelu_tanh_avx2(
     if (p->count == 0) {
         return REDWOOD_OK;
     }
-    Task task = {outputs[0], inputs[0], p, context};
+    Task task = {outputs[0], inputs[0], p, context, NULL};
     size_t tiles = p->count / 1024 + (p->count % 1024 != 0);
+    if (p->input_dtype == REDWOOD_BF16 && p->output_dtype == REDWOOD_FP32 && p->count >= 256 * 1024 &&
+        (_mm_getcsr() & 0xffc0) == 0x1f80) {
+        return lookup_tiles(&task, tiles);
+    }
     if (tiles == 1) {
         return activate(&task, 0, 0);
     }

@@ -31,10 +31,9 @@ static RedwoodStatus requirements(const void *parameters, size_t *inputs, size_t
     return REDWOOD_OK;
 }
 
-AVX2 static int32_t sum8(__m256i value) {
-    __m128i sum = _mm_add_epi32(_mm256_castsi256_si128(value), _mm256_extracti128_si256(value, 1));
-    sum = _mm_hadd_epi32(sum, sum);
-    return _mm_cvtsi128_si32(_mm_hadd_epi32(sum, sum));
+AVX2 static __m128i reduce4(__m256i a, __m256i b, __m256i c, __m256i d) {
+    __m256i pairs = _mm256_hadd_epi32(_mm256_hadd_epi32(a, b), _mm256_hadd_epi32(c, d));
+    return _mm_add_epi32(_mm256_castsi256_si128(pairs), _mm256_extracti128_si256(pairs, 1));
 }
 
 AVX2 static RedwoodStatus project(void *opaque, size_t tile, size_t worker) {
@@ -69,7 +68,18 @@ AVX2 static RedwoodStatus project(void *opaque, size_t tile, size_t worker) {
             sum2 = _mm256_dpbusd_avx_epi32(sum2, absolute, b2);
             sum3 = _mm256_dpbusd_avx_epi32(sum3, absolute, b3);
         }
-        int32_t sums[4] = {sum8(sum0), sum8(sum1), sum8(sum2), sum8(sum3)};
+        __m128i total = reduce4(sum0, sum1, sum2, sum3);
+        if (count == 4 && k == p->width && p->output_dtype == REDWOOD_FP32) {
+            const uint8_t *scales = (const uint8_t *)task->weight + p->outputs * p->width + column * 2;
+            __m128i bits = _mm_loadl_epi64((const __m128i *)scales);
+            __m128 scale = _mm_castsi128_ps(_mm_unpacklo_epi16(_mm_setzero_si128(), bits));
+            __m128 values = _mm_mul_ps(_mm_cvtepi32_ps(total), _mm_mul_ps(scale, _mm_set1_ps(multiplier)));
+            size_t index = row * p->outputs + column;
+            memcpy((uint8_t *)task->output + index * 4, &values, sizeof(values));
+            continue;
+        }
+        int32_t sums[4];
+        _mm_storeu_si128((__m128i *)sums, total);
         for (size_t i = 0; i < count; ++i) {
             int32_t sum = sums[i];
             for (size_t j = k; j < p->width; ++j) sum += (int32_t)input[j] * task->weight[(column + i) * p->width + j];
@@ -77,11 +87,7 @@ AVX2 static RedwoodStatus project(void *opaque, size_t tile, size_t worker) {
             memcpy(&bits, (const uint8_t *)task->weight + p->outputs * p->width + (column + i) * 2, sizeof(bits));
             RedwoodValue value = {.f = (float)sum * (redwood_bf16(bits) * multiplier)};
             size_t index = row * p->outputs + column + i;
-            if (p->output_dtype == REDWOOD_FP32) {
-                memcpy((uint8_t *)task->output + index * 4, &value.f, sizeof(value.f));
-            } else {
-                redwood_store(task->output, index, p->output_dtype, value);
-            }
+            redwood_store(task->output, index, p->output_dtype, value);
         }
     }
     return REDWOOD_OK;
