@@ -1,6 +1,6 @@
 typedef struct {
     unsigned int tokens, width, outputs;
-    unsigned int output_dtype, groups;
+    unsigned int output_dtype, groups, residual;
 } ProjectionLayout;
 
 #if defined(__METAL_VERSION__)
@@ -13,13 +13,41 @@ using namespace metal;
 enum { FP16 = 9, BF16, FP32, ROW_INT8, MAT_TERNARY, GRP_INT8, GRP_INT4, GRP_INT5,
        DUBGRP_INT6, GRP_BINARY, GRP_TERNARY, MXFP4 };
 
-static inline void store_value(device uchar *out, size_t index, uint dtype, float x) {
-    if (dtype == FP32) {
+static inline ushort to_bf16(float x) {
+    uint bits = as_type<uint>(x);
+    uint rounded = (bits & 0x7fffffffu) > 0x7f800000u ?
+        bits | 0x400000u : bits + 0x7fffu + ((bits >> 16) & 1u);
+    return ushort(rounded >> 16);
+}
+
+static inline float round_bf16(float x) {
+    return as_type<float>(uint(to_bf16(x)) << 16);
+}
+
+static inline float silu_mul(float a, float b) {
+    #pragma clang fp contract(off)
+    float gate = round_bf16(a);
+    float up = round_bf16(b);
+    // Preserve the intermediate BF16 values before each promoted FP32 operation.
+    float e = round_bf16(exp(-abs(gate)));
+    float denominator = round_bf16(e + 1.0f);
+    float sigmoid = precise::divide(gate >= 0.0f ? 1.0f : e, denominator);
+    if (!(gate >= 0.0f)) sigmoid = round_bf16(sigmoid);
+    return (gate * sigmoid) * up;
+}
+
+static inline void store_value(
+    device uchar *out, device const uchar *extra, size_t index, constant ProjectionLayout &p, float x
+) {
+    if (p.output_dtype == FP32) {
         reinterpret_cast<device float *>(out)[index] = x;
-    } else if (dtype == BF16) {
-        uint bits = as_type<uint>(x);
-        uint rounded = (bits & 0x7fffffffu) > 0x7f800000u ? bits | 0x400000u : bits + 0x7fffu + ((bits >> 16) & 1u);
-        reinterpret_cast<device ushort *>(out)[index] = ushort(rounded >> 16);
+    } else if (p.output_dtype == BF16) {
+        if (p.residual) {
+            // The projection rounds to BF16 before adding the skip connection.
+            ushort bits = reinterpret_cast<device const ushort *>(extra)[index];
+            x = as_type<float>(uint(bits) << 16) + round_bf16(x);
+        }
+        reinterpret_cast<device ushort *>(out)[index] = to_bf16(x);
     } else {
         reinterpret_cast<device half *>(out)[index] = half(x);
     }
@@ -113,6 +141,7 @@ kernel void project_vector(
     device uchar *out [[buffer(3)]],
     constant ProjectionLayout &p [[buffer(4)]],
     device atomic_uint *error [[buffer(5)]],
+    device const uchar *extra [[buffer(6)]],
     uint2 id [[thread_position_in_grid]],
     ushort lane [[thread_index_in_simdgroup]]
 ) {
@@ -189,10 +218,51 @@ kernel void project_vector(
         result = type == GRP_INT8 ? total * precise::divide(1.0f, scales[row])
                                    : precise::divide(total, scales[row]);
     }
-    if (!lane) store_value(out, size_t(row) * p.outputs + column, p.output_dtype, result);
+    if (!lane) store_value(out, extra, size_t(row) * p.outputs + column, p, result);
 }
 
-template<uint columns_per_simd, typename CodeVector>
+template<uint type>
+kernel void project_gate_vector(
+    device const char *x [[buffer(0)]],
+    device const uchar *a [[buffer(1)]],
+    device const float *scales [[buffer(2)]],
+    device ushort *out [[buffer(3)]],
+    constant ProjectionLayout &p [[buffer(4)]],
+    device const uchar *b [[buffer(6)]],
+    uint2 id [[thread_position_in_grid]],
+    ushort lane [[thread_index_in_simdgroup]]
+) {
+    uint column = id.x / 32;
+    if (column >= p.outputs) return;
+    x += size_t(id.y) * p.width;
+    constexpr uint lanes = group_width<type> / 32;
+    constexpr uint stride = lanes * 4;
+    float2 sum = 0;
+    for (uint part = lane; part < p.groups * lanes; part += 32) {
+        uint offset = (part % lanes) * 4;
+        size_t block = size_t(column) * p.groups + part / lanes;
+        uint k = (part / lanes) * group_width<type> + offset;
+        float4 gate = 0, up = 0;
+        #pragma clang loop unroll(full)
+        for (uint i = 0; i < 8; ++i) {
+            uint step = i * stride;
+            float4 codes = float4(load_codes(x + k + step));
+            gate += codes * load_block<type>(a, p, block, offset + step);
+            up += codes * load_block<type>(b, p, block, offset + step);
+        }
+        sum.x += (gate.x + gate.y + gate.z + gate.w) * group_scale<type>(a, p, block);
+        sum.y += (up.x + up.y + up.z + up.w) * group_scale<type>(b, p, block);
+    }
+    float2 total(simd_sum(sum.x), simd_sum(sum.y));
+    if (!lane) {
+        float scale = scales[id.y];
+        float2 value = type == GRP_INT8 ? total * precise::divide(1.0f, scale) :
+            float2(precise::divide(total.x, scale), precise::divide(total.y, scale));
+        out[size_t(id.y) * p.outputs + column] = to_bf16(silu_mul(value.x, value.y));
+    }
+}
+
+template<uint columns_per_simd, typename CodeVector, bool gated = false>
 kernel void project_ternary(
     device const char *x [[buffer(0)]],
     device const uchar *weight [[buffer(1)]],
@@ -200,6 +270,7 @@ kernel void project_ternary(
     device uchar *out [[buffer(3)]],
     constant ProjectionLayout &p [[buffer(4)]],
     device atomic_uint *error [[buffer(5)]],
+    device const uchar *extra [[buffer(6)]],
     uint2 id [[thread_position_in_grid]],
     ushort lane [[thread_index_in_simdgroup]]
 ) {
@@ -208,8 +279,10 @@ kernel void project_ternary(
     uint pitch = ((p.width + 127) / 128) * 32;
     uint row = id.y;
     x += size_t(row) * p.width;
-    auto weights = weight + size_t(column) * pitch;
-    CodeVector sums[columns_per_simd] = {};
+    constexpr uint streams = gated ? 2 : 1;
+    device const uchar *matrices[streams] = {weight};
+    if (gated) matrices[1] = extra;
+    CodeVector sums[streams][columns_per_simd] = {};
     uint invalid = 0;
     // Share four activation vectors across several packed output rows.
     uint blocks = (p.width / 128) * 8;
@@ -221,19 +294,24 @@ kernel void project_ternary(
             activations[j] = CodeVector(load_codes(x + k + 32 * j));
         }
         #pragma clang loop unroll(full)
-        for (uint c = 0; c < columns_per_simd; ++c) {
-            auto packed = reinterpret_cast<device const packed_uchar4 *>(weights + size_t(c) * pitch);
-            uint bits = as_type<uint>(packed[block]);
-            invalid |= bits & (bits >> 1) & 0x55555555u;
+        for (uint j = 0; j < streams; ++j) {
+            auto weights = matrices[j] + size_t(column) * pitch;
             #pragma clang loop unroll(full)
-            for (uint j = 0; j < 4; ++j) {
-                uchar4 codes = as_type<uchar4>((bits >> (6 - 2 * j)) & 0x03030303u);
-                sums[c] += activations[j] * (CodeVector(codes) - 1);
+            for (uint c = 0; c < columns_per_simd; ++c) {
+                auto packed = reinterpret_cast<device const packed_uchar4 *>(weights + size_t(c) * pitch);
+                uint bits = as_type<uint>(packed[block]);
+                invalid |= bits & (bits >> 1) & 0x55555555u;
+                #pragma clang loop unroll(full)
+                for (uint k = 0; k < 4; ++k) {
+                    uchar4 codes = as_type<uchar4>((bits >> (6 - 2 * k)) & 0x03030303u);
+                    sums[j][c] += activations[k] * (CodeVector(codes) - 1);
+                }
             }
         }
     }
     int tail = 0;
-    if (columns_per_simd == 1) {
+    if (columns_per_simd == 1 && !gated) {
+        auto weights = weight + size_t(column) * pitch;
         for (uint k = p.width / 128 * 128 + lane; k < p.width; k += 32) {
             int code = (weights[(k / 128) * 32 + lane] >> (6 - ((k % 128) / 32) * 2)) & 3;
             invalid |= uint(code == 3);
@@ -243,15 +321,20 @@ kernel void project_ternary(
     if (invalid) atomic_store_explicit(error, 1, memory_order_relaxed);
 
     // The width bound keeps the short accumulators exact. Widen before summing lanes.
-    float factor = matrix_scale(weight, p);
     float activation_scale = scales[row];
     #pragma clang loop unroll(full)
     for (uint c = 0; c < columns_per_simd; ++c) {
-        CodeVector sum = sums[c];
-        int total = simd_sum(int(sum.x) + int(sum.y) + int(sum.z) + int(sum.w) + tail);
+        if (column + c >= p.outputs) continue;
+        float values[streams];
+        #pragma clang loop unroll(full)
+        for (uint j = 0; j < streams; ++j) {
+            CodeVector sum = sums[j][c];
+            int total = simd_sum(int(sum.x) + int(sum.y) + int(sum.z) + int(sum.w) + tail);
+            values[j] = precise::divide(float(total) * matrix_scale(matrices[j], p), activation_scale);
+        }
         if (!lane) {
-            float result = precise::divide(float(total) * factor, activation_scale);
-            store_value(out, size_t(row) * p.outputs + column + c, p.output_dtype, result);
+            float result = gated ? silu_mul(values[0], values[1]) : values[0];
+            store_value(out, extra, size_t(row) * p.outputs + column + c, p, result);
         }
     }
 }
@@ -260,7 +343,7 @@ template [[host_name("project_ternary_1")]] kernel decltype(project_ternary<1, i
 template [[host_name("project_ternary_2")]] kernel decltype(project_ternary<2, short4>) project_ternary<2, short4>;
 template [[host_name("project_ternary_4")]] kernel decltype(project_ternary<4, short4>) project_ternary<4, short4>;
 
-template<uint type>
+template<uint type, bool gated = false>
 kernel void project_matrix(
     device const char *x [[buffer(0)]],
     device const uchar *weight [[buffer(1)]],
@@ -268,13 +351,17 @@ kernel void project_matrix(
     device uchar *out [[buffer(3)]],
     constant ProjectionLayout &p [[buffer(4)]],
     device atomic_uint *error [[buffer(5)]],
+    device const uchar *extra [[buffer(6)]],
     uint2 tile [[threadgroup_position_in_grid]],
     ushort tid [[thread_index_in_threadgroup]],
     ushort simd [[simdgroup_index_in_threadgroup]],
     ushort lane [[thread_index_in_simdgroup]]
 ) {
     constexpr uint pitch = 36;
-    threadgroup float a[32 * pitch], b[32 * pitch];
+    constexpr uint streams = gated ? 2 : 1;
+    threadgroup float a[32 * pitch], b[streams][32 * pitch];
+    device const uchar *weights[streams] = {weight};
+    if (gated) weights[1] = extra;
     uint row = tile.y * 32;
     uint column = tile.x * 32;
     uint y = (simd / 2) * 16;
@@ -282,7 +369,7 @@ kernel void project_matrix(
     // Each lane owns a pair of adjacent columns in a SIMD matrix fragment.
     uint r = ((lane & 16) >> 2) + ((lane >> 1) & 3);
     uint c = ((lane & 8) >> 1) + ((lane & 1) << 1);
-    float2 total[2][2] = {};
+    float2 total[streams][2][2] = {};
     int2 integral[2][2] = {};
     bool ternary = type == MAT_TERNARY;
     bool row_int8 = type == ROW_INT8;
@@ -290,60 +377,67 @@ kernel void project_matrix(
         threadgroup_barrier(mem_flags::mem_threadgroup);
         for (uint i = tid; i < 256; i += 128) {
             uint line = i / 8, k = i % 8 * 4;
-            float4 av = 0, bv = 0;
+            float4 av = 0;
             if (row + line < p.tokens) {
                 av = float4(load_codes(x + size_t(row + line) * p.width + base + k));
             }
-            if (column + line < p.outputs) {
-                if (ternary) {
-                    uint stride = (p.width + 127) / 128 * 32;
-                    auto w = weight + size_t(column + line) * stride + base / 128 * 32 + k;
-                    uchar4 bytes = *reinterpret_cast<device const packed_uchar4 *>(w);
-                    uchar4 codes = (bytes >> (6 - (base % 128) / 32 * 2)) & 3;
-                    if (any(codes == 3)) atomic_store_explicit(error, 1, memory_order_relaxed);
-                    bv = float4(codes) - 1.0f;
-                } else if (row_int8) {
-                    auto w = reinterpret_cast<device const char *>(weight) + size_t(column + line) * p.width;
-                    bv = float4(load_codes(w + base + k));
-                } else {
-                    size_t block = size_t(column + line) * p.groups + base / group_width<type>;
-                    bv = load_block<type>(weight, p, block, base % group_width<type> + k);
-                }
-            }
             *reinterpret_cast<threadgroup packed_float4 *>(a + line * pitch + k) = av;
-            *reinterpret_cast<threadgroup packed_float4 *>(b + line * pitch + k) = bv;
+            #pragma clang loop unroll(full)
+            for (uint j = 0; j < streams; ++j) {
+                float4 bv = 0;
+                if (column + line < p.outputs) {
+                    if (ternary) {
+                        uint stride = (p.width + 127) / 128 * 32;
+                        auto w = weights[j] + size_t(column + line) * stride + base / 128 * 32 + k;
+                        uchar4 bytes = *reinterpret_cast<device const packed_uchar4 *>(w);
+                        uchar4 codes = (bytes >> (6 - (base % 128) / 32 * 2)) & 3;
+                        if (any(codes == 3)) atomic_store_explicit(error, 1, memory_order_relaxed);
+                        bv = float4(codes) - 1.0f;
+                    } else if (row_int8) {
+                        auto w = reinterpret_cast<device const char *>(weights[j]) + size_t(column + line) * p.width;
+                        bv = float4(load_codes(w + base + k));
+                    } else {
+                        size_t block = size_t(column + line) * p.groups + base / group_width<type>;
+                        bv = load_block<type>(weights[j], p, block, base % group_width<type> + k);
+                    }
+                }
+                *reinterpret_cast<threadgroup packed_float4 *>(b[j] + line * pitch + k) = bv;
+            }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        simdgroup_float8x8 sums[2][2];
-        for (uint i = 0; i < 2; ++i) {
-            for (uint j = 0; j < 2; ++j) sums[i][j] = simdgroup_float8x8(0);
-        }
-        for (uint k = 0; k < 32; k += 8) {
-            simdgroup_float8x8 ax[2], bx[2];
+        #pragma clang loop unroll(full)
+        for (uint stream = 0; stream < streams; ++stream) {
+            simdgroup_float8x8 sums[2][2];
             for (uint i = 0; i < 2; ++i) {
-                simdgroup_load(ax[i], a + (y + i * 8) * pitch + k, pitch);
-                simdgroup_load(bx[i], b + (z + i * 8) * pitch + k, pitch, ulong2(0), true);
+                for (uint j = 0; j < 2; ++j) sums[i][j] = simdgroup_float8x8(0);
             }
-            for (uint i = 0; i < 2; ++i) {
-                for (uint j = 0; j < 2; ++j) {
-                    simdgroup_multiply_accumulate(sums[i][j], ax[i], bx[j], sums[i][j]);
+            for (uint k = 0; k < 32; k += 8) {
+                simdgroup_float8x8 ax[2], bx[2];
+                for (uint i = 0; i < 2; ++i) {
+                    simdgroup_load(ax[i], a + (y + i * 8) * pitch + k, pitch);
+                    simdgroup_load(bx[i], b[stream] + (z + i * 8) * pitch + k, pitch, ulong2(0), true);
+                }
+                for (uint i = 0; i < 2; ++i) {
+                    for (uint j = 0; j < 2; ++j) {
+                        simdgroup_multiply_accumulate(sums[i][j], ax[i], bx[j], sums[i][j]);
+                    }
                 }
             }
-        }
-        for (uint j = 0; j < 2; ++j) {
-            float2 factor = 1;
-            if (!ternary && !row_int8) {
-                for (uint k = 0; k < 2; ++k) {
-                    uint n = column + z + j * 8 + c + k;
-                    size_t block = size_t(n) * p.groups + base / group_width<type>;
-                    if (n < p.outputs) factor[k] = group_scale<type>(weight, p, block);
+            for (uint j = 0; j < 2; ++j) {
+                float2 factor = 1;
+                if (!ternary && !row_int8) {
+                    for (uint k = 0; k < 2; ++k) {
+                        uint n = column + z + j * 8 + c + k;
+                        size_t block = size_t(n) * p.groups + base / group_width<type>;
+                        if (n < p.outputs) factor[k] = group_scale<type>(weights[stream], p, block);
+                    }
                 }
-            }
-            // A 32-wide INT8 dot is exact in FP32. Keep long row sums in INT32.
-            for (uint i = 0; i < 2; ++i) {
-                auto v = sums[i][j].thread_elements();
-                if (row_int8) integral[i][j] += int2(v[0], v[1]);
-                else total[i][j] += float2(v[0], v[1]) * factor;
+                // A 32-wide INT8 dot is exact in FP32. Keep long row sums in INT32.
+                for (uint i = 0; i < 2; ++i) {
+                    auto v = sums[i][j].thread_elements();
+                    if (row_int8) integral[i][j] += int2(v[0], v[1]);
+                    else total[stream][i][j] += float2(v[0], v[1]) * factor;
+                }
             }
         }
     }
@@ -354,18 +448,24 @@ kernel void project_matrix(
             for (uint k = 0; k < 2; ++k) {
                 uint n = column + z + j * 8 + c + k;
                 if (n >= p.outputs) continue;
-                float value = total[i][j][k];
-                if (row_int8) {
-                    auto factors = weight + size_t(p.outputs) * p.width;
-                    value = float(integral[i][j][k]) * (bf16_scale(factors, n) * precise::divide(1.0f, scales[m]));
-                } else if (ternary) {
-                    value = precise::divide(value * matrix_scale(weight, p), scales[m]);
-                } else if (type == GRP_INT8) {
-                    value *= precise::divide(1.0f, scales[m]);
-                } else {
-                    value = precise::divide(value, scales[m]);
+                float values[streams];
+                #pragma clang loop unroll(full)
+                for (uint stream = 0; stream < streams; ++stream) {
+                    float value = total[stream][i][j][k];
+                    if (row_int8) {
+                        auto factors = weights[stream] + size_t(p.outputs) * p.width;
+                        value = float(integral[i][j][k]) * (bf16_scale(factors, n) * precise::divide(1.0f, scales[m]));
+                    } else if (ternary) {
+                        value = precise::divide(value * matrix_scale(weights[stream], p), scales[m]);
+                    } else if (type == GRP_INT8) {
+                        value *= precise::divide(1.0f, scales[m]);
+                    } else {
+                        value = precise::divide(value, scales[m]);
+                    }
+                    values[stream] = value;
                 }
-                store_value(out, size_t(m) * p.outputs + n, p.output_dtype, value);
+                float result = gated ? silu_mul(values[0], values[1]) : values[0];
+                store_value(out, extra, size_t(m) * p.outputs + n, p, result);
             }
         }
     }
@@ -388,6 +488,26 @@ SPECIALIZE(GRP_BINARY);
 SPECIALIZE(GRP_TERNARY);
 SPECIALIZE(MXFP4);
 
+template [[host_name("project_gate_ternary_1")]]
+kernel decltype(project_ternary<1, short4, true>) project_ternary<1, short4, true>;
+template [[host_name("project_gate_ternary_2")]]
+kernel decltype(project_ternary<2, short4, true>) project_ternary<2, short4, true>;
+template [[host_name("project_gate_matrix_MAT_TERNARY")]]
+kernel decltype(project_matrix<MAT_TERNARY, true>) project_matrix<MAT_TERNARY, true>;
+
+#define GATED(type) \
+    template [[host_name("project_gate_vector_" #type)]] kernel decltype(project_gate_vector<type>) project_gate_vector<type>; \
+    template [[host_name("project_gate_matrix_" #type)]] kernel decltype(project_matrix<type, true>) project_matrix<type, true>
+
+GATED(GRP_INT8);
+GATED(GRP_INT4);
+GATED(GRP_INT5);
+GATED(DUBGRP_INT6);
+GATED(GRP_BINARY);
+GATED(GRP_TERNARY);
+GATED(MXFP4);
+#undef GATED
+
 #else
 
 #include "common.h"
@@ -396,7 +516,7 @@ REDWOOD_METAL_LIBRARY(redwood_metal_quantized_linear);
 
 typedef struct {
     size_t tokens, width, outputs;
-    uint32_t weight_dtype, output_dtype;
+    uint32_t weight_dtype, output_dtype, gated, residual;
 } Parameters;
 
 static RedwoodStatus requirements(const void *parameters, size_t *inputs, size_t *outputs, size_t *scratch) {
@@ -405,12 +525,19 @@ static RedwoodStatus requirements(const void *parameters, size_t *inputs, size_t
         || p->outputs > UINT32_MAX / 32 || p->tokens > UINT32_MAX - 31
         || p->weight_dtype < REDWOOD_ROW_INT8 || p->weight_dtype > REDWOOD_MXFP4
         || (p->weight_dtype == REDWOOD_GRP_INT8 && p->width % 32)
+        || (p->residual && (p->residual != 1 || p->gated || p->output_dtype != REDWOOD_BF16))
+        || (p->gated && (p->gated != 1 || p->output_dtype != REDWOOD_BF16 ||
+            p->weight_dtype == REDWOOD_ROW_INT8 || p->width > 8192 ||
+            p->width % (p->weight_dtype == REDWOOD_DUBGRP_INT6 ? 256 :
+                (p->weight_dtype == REDWOOD_MAT_TERNARY || p->weight_dtype == REDWOOD_GRP_BINARY ||
+                 p->weight_dtype == REDWOOD_GRP_TERNARY) ? 128 : 32)))
         || !redwood_packed_payload_size(p->outputs, p->width, p->weight_dtype, &inputs[1])) {
         return REDWOOD_ERROR;
     }
     inputs[0] = p->tokens * p->width;
     inputs[2] = p->tokens * sizeof(float);
     outputs[0] = p->tokens * p->outputs * redwood_itemsize(p->output_dtype);
+    inputs[3] = p->residual ? outputs[0] : inputs[1];
     *scratch = 0;
     return REDWOOD_OK;
 }
@@ -426,11 +553,30 @@ REDWOOD_KERNEL RedwoodStatus redwood_metal_quantized_linear(
         (type == REDWOOD_GRP_BINARY || type == REDWOOD_GRP_TERNARY) ? 128 : 32;
     const ProjectionLayout layout = {
         (uint32_t)p->tokens, (uint32_t)p->width, (uint32_t)p->outputs,
-        p->output_dtype, (uint32_t)((p->width + group - 1) / group)
+        p->output_dtype, (uint32_t)((p->width + group - 1) / group), p->residual
     };
     const RedwoodMetalBinding bindings[] = {
-        {inputs[0], 0}, {inputs[1], 0}, {inputs[2], 0}, {outputs[0], 0}, {&layout, sizeof(layout)}, {NULL, 0}
+        {inputs[0], 0}, {inputs[1], 0}, {inputs[2], 0}, {outputs[0], 0}, {&layout, sizeof(layout)}, {NULL, 0}, {inputs[3], 0}
     };
+    if (p->gated) {
+        #define GATE_ENTRY(type) [REDWOOD_##type] = {"project_gate_vector_" #type, "project_gate_matrix_" #type}
+        static const char *const gate_entries[][2] = {
+            [REDWOOD_MAT_TERNARY] = {"project_gate_ternary_1", "project_gate_matrix_MAT_TERNARY"},
+            GATE_ENTRY(GRP_INT8), GATE_ENTRY(GRP_INT4), GATE_ENTRY(GRP_INT5),
+            GATE_ENTRY(DUBGRP_INT6), GATE_ENTRY(GRP_BINARY), GATE_ENTRY(GRP_TERNARY), GATE_ENTRY(MXFP4)
+        };
+        #undef GATE_ENTRY
+        bool narrow_ternary = type == REDWOOD_MAT_TERNARY && p->tokens < 16 && p->outputs < 512;
+        bool matrix = p->tokens >= 8 && !narrow_ternary;
+        size_t columns = type == REDWOOD_MAT_TERNARY && p->outputs % 2 == 0 && p->outputs >= 1024 ? 2 : 1;
+        const char *name = matrix ? gate_entries[type][1] :
+            columns == 2 ? "project_gate_ternary_2" : gate_entries[type][0];
+        const RedwoodMetalGrid grid = {
+            {matrix ? (p->outputs + 31) / 32 * 128 : (p->outputs / columns + 3) / 4 * 128,
+             matrix ? (p->tokens + 31) / 32 : p->tokens, 1}, {128, 1, 1}
+        };
+        return REDWOOD_METAL_DISPATCH(context, redwood_metal_quantized_linear, name, bindings, grid);
+    }
     #define ENTRY(type) [REDWOOD_##type] = {"project_vector_" #type, "project_matrix_" #type}
     static const char *const entry[][2] = {
         ENTRY(ROW_INT8), [REDWOOD_MAT_TERNARY] = {"project_ternary_1", "project_matrix_MAT_TERNARY"},
@@ -464,8 +610,8 @@ REDWOOD_KERNEL RedwoodStatus redwood_metal_quantized_linear(
 }
 
 REDWOOD_KERNEL const char *redwood_metal_quantized_linear_rdl(void) {
-    return "from redwood.rdl import DType, QuantizedLinear, Tensor\n"
-           "from redwood.compiler.kernels.bindings import _DTYPE_IDS, _quantized_linear, _storage_shape\n"
+    return "from redwood.rdl import Abs, Add, Cast, Compare, Constant, Div, DType, Exp, Mul, QuantizedLinear, Select, Tensor\n"
+           "from redwood.compiler.kernels.bindings import _DTYPE_IDS, _contiguous_strides, _quantized_linear, _storage_shape\n"
            "def bind(context):\n"
            "    weight = context.inputs['weight']\n"
            "    types = {'row_int8', 'mat_ternary', 'grp_int8', 'grp_int4', 'grp_int5', 'dubgrp_int6',\n"
@@ -474,9 +620,38 @@ REDWOOD_KERNEL const char *redwood_metal_quantized_linear_rdl(void) {
            "        raise ValueError('projection requires a complete quantized weight matrix')\n"
            "    if weight.dtype == 'grp_int8' and (not weight.shape[-1].value or weight.shape[-1].value % 32):\n"
            "        raise ValueError('group INT8 projection requires a width divisible by 32')\n"
-           "    return dict(_quantized_linear(context, weight_dtype=weight.dtype), weight_dtype=_DTYPE_IDS[weight.dtype])\n"
+           "    up = context.inputs.get('up')\n"
+           "    if up is not None:\n"
+           "        width = weight.shape[-1].value\n"
+           "        alignment = {'mat_ternary': 128, 'grp_binary': 128, 'grp_ternary': 128, 'dubgrp_int6': 256}.get(weight.dtype, 32)\n"
+           "        if (weight.dtype == 'row_int8' or not width or width > 8192 or width % alignment\n"
+           "                or up.dtype != weight.dtype or up.shape != weight.shape or _storage_shape(up) != up.shape\n"
+           "                or up.strides != weight.strides or context.outputs[0].dtype != 'bf16'):\n"
+           "            raise ValueError('gated projection requires matching vector-aligned packed weights and BF16 output')\n"
+           "    residual = context.inputs.get('residual')\n"
+           "    if residual is not None:\n"
+           "        shape = context.inputs['x'].shape[:-1] + weight.shape[:1]\n"
+           "        if (residual.dtype != 'bf16' or residual.shape != shape or context.outputs[0].dtype != 'bf16'\n"
+           "                or residual.strides and residual.strides != _contiguous_strides(shape)):\n"
+           "            raise ValueError('requires an unbroadcast contiguous BF16 residual')\n"
+           "    return dict(_quantized_linear(context, weight_dtype=weight.dtype), weight_dtype=_DTYPE_IDS[weight.dtype],\n"
+           "                gated=int(up is not None), residual=int(residual is not None))\n"
            "def pattern(x: Tensor, weight: Tensor, scale: Tensor, *, dtype: DType = 'fp32') -> tuple[Tensor, ...]:\n"
-           "    return (QuantizedLinear(x, weight, scale, dtype=dtype),)\n";
+           "    return (QuantizedLinear(x, weight, scale, dtype=dtype),)\n"
+           "physical_inputs = ('x', 'weight', 'scale', 'weight')\n"
+           "def gated(x: Tensor, weight: Tensor, scale: Tensor, up: Tensor) -> tuple[Tensor, ...]:\n"
+           "    gate = QuantizedLinear(x, weight, scale, dtype='bf16')\n"
+           "    value = QuantizedLinear(x, up, scale, dtype='bf16')\n"
+           "    e = Exp(Mul(Abs(gate), -1))\n"
+           "    denominator = Add(e, 1)\n"
+           "    sigmoid = Select(Compare(gate, 0, predicate='ge'), Div(Constant(1.0), Cast(denominator, 'fp32')),\n"
+           "                     Cast(Div(e, denominator), 'fp32'))\n"
+           "    silu = Mul(Cast(gate, 'fp32'), sigmoid)\n"
+           "    return (Cast(Mul(silu, Cast(value, 'fp32')), 'bf16'),)\n"
+           "def with_residual(x: Tensor, weight: Tensor, scale: Tensor, residual: Tensor) -> tuple[Tensor, ...]:\n"
+           "    return (Add(residual, QuantizedLinear(x, weight, scale, dtype='bf16')),)\n"
+           "pattern_variants = {gated: ('x', 'weight', 'scale', 'up'),\n"
+           "                    with_residual: ('x', 'weight', 'scale', 'residual')}\n";
 }
 
 REDWOOD_KERNEL const RedwoodParameterSchema *redwood_metal_quantized_linear_parameters(void) {
@@ -486,10 +661,13 @@ REDWOOD_KERNEL const RedwoodParameterSchema *redwood_metal_quantized_linear_para
         {"outputs", "size_t", offsetof(Parameters, outputs), NULL},
         {"weight_dtype", "uint32_t", offsetof(Parameters, weight_dtype), NULL},
         {"output_dtype", "uint32_t", offsetof(Parameters, output_dtype), NULL},
+        {"gated", "uint32_t", offsetof(Parameters, gated), NULL},
+        {"residual", "uint32_t", offsetof(Parameters, residual), NULL},
     };
-    static const size_t inputs[] = {1, 4, 4}, outputs[] = {4};
+    static const size_t inputs[] = {1, 4, 4, 4}, outputs[] = {4};
     static const RedwoodParameterSchema schema = {
-        sizeof(Parameters), REDWOOD_ALIGNOF(Parameters), 5, fields, 3, 1, requirements, NULL, inputs, outputs, 1,
+        sizeof(Parameters), REDWOOD_ALIGNOF(Parameters), sizeof(fields) / sizeof(fields[0]), fields,
+        4, 1, requirements, NULL, inputs, outputs, 1,
     };
     return &schema;
 }
