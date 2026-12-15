@@ -829,11 +829,12 @@ Runtime::Runtime(
                 std::memcpy(destination, encoded.data, bytes);
                 continue;
             }
-            if (numeric_value(initial) == 0) {
+            const double number = numeric_value(initial);
+            if (number == 0 && (!redwood_float(dtype) || !std::signbit(number))) {
                 continue;
             }
             if (dtype == REDWOOD_FP16) {
-                const auto bits = cache_fp16(numeric_value(initial));
+                const auto bits = cache_fp16(number);
                 for (size_t index = 0; index < count; ++index) {
                     store(destination + index * sizeof(bits), bits);
                 }

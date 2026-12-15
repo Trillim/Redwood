@@ -352,6 +352,9 @@ def _compute(
 
 
 def _key(value: object) -> Hashable:
+    if isinstance(value, float):
+        # Python considers the two signed zeros equal, but division distinguishes them.
+        return float, value.hex()
     if isinstance(value, Tensor):
         return value
     if isinstance(value, Weight):
