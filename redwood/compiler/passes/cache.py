@@ -1,5 +1,8 @@
 from __future__ import annotations
 
+from collections import ChainMap
+from dataclasses import replace
+
 from ...rdl.core.core_dataclasses import _Region
 from ...rdl.core.core_pydantic_models import (
     _BroadcastArgs,
@@ -14,7 +17,7 @@ from ...rdl.core.operator import _Operator
 from ...rdl.core.tensor import Tensor
 from ..artifacts.artifact_dataclasses import _Buffer, _Layout
 from ..artifacts.expressions import _byte_size
-from ..artifacts.parameters import _can_alias, _requirements
+from ..artifacts.parameters import _bind_call, _can_alias
 from ..compiler_dataclasses import _ShapeExpression
 from ..dtype import _QUANTIZED_DTYPES
 from ..kernels.bindings import (
@@ -23,7 +26,6 @@ from ..kernels.bindings import (
     _product,
     _reshape_strides,
 )
-from ..kernels.kernel_dataclasses import _KernelBindingContext
 from .infer import _constant_expression, _expression
 from .passes_dataclasses import _KernelMatch
 from .walk import _walk
@@ -92,7 +94,12 @@ def _bind_caches(
                 )
 
     scopes(graph._region.operators, [], graph._region)
-    by_name = {buffer.name: buffer for buffer in layout.buffers.values()}
+    tensors_by_name = {buffer.name: tensor for tensor, buffer in layout.buffers.items()}
+    consumers: dict[Tensor, dict[_Operator, _KernelMatch]] = {}
+    for call in writers.values():
+        for tensor in call.bindings.values():
+            consumers.setdefault(tensor, {})[call.anchor] = call
+
     for operator in operators:
         args = operator.args
         if not isinstance(args, _CacheReadArgs) or isinstance(args, _CacheAssignArgs):
@@ -112,19 +119,22 @@ def _bind_caches(
             for _, end, modified in loop_ends[operator]
         ):
             continue
-        shape = tuple(
-            _constant_expression(dimension)
-            for dimension in cache.shape.dimensions
-            if dimension is not None
+        capacity_shape = tuple(
+            dimension for dimension in cache.shape.dimensions if dimension is not None
         )
-        changed = {buffer.name: _contiguous_strides(shape)}
+        shape = tuple(_constant_expression(dimension) for dimension in capacity_shape)
+        changed = {
+            buffer.name: buffer.strides
+            if _fits_cache(buffer, capacity_shape, cache.axis)
+            else _contiguous_strides(shape)
+        }
         compatible = True
-        for _, view in _walk(graph._region):
+        for view in regions:
             for output in view.outputs:
                 alias = layout.buffers[output]
                 if alias.storage != "alias" or alias.source not in changed:
                     continue
-                original = by_name[alias.source]
+                original = layout.buffers[tensors_by_name[alias.source]]
                 strides = changed[alias.source]
                 if isinstance(view.args, _ReshapeArgs):
                     reshaped = _reshape_strides(original.shape, strides, alias.shape)
@@ -141,18 +151,35 @@ def _bind_caches(
                 break
         if not compatible:
             continue
-        buffer.storage, buffer.source = "cache", cache.name
         storage_shape = (
             (shape[0], _product(shape[1:]))
             if len(shape) > 1
             else (_constant_expression(1), _product(shape))
         )
+        # Matching assumed contiguous reads. Keep a snapshot if the capacity
+        # strides would invalidate any selected consumer, including through views.
+        proposed = {}
+        affected: dict[_Operator, _KernelMatch] = {}
         for name, strides in changed.items():
-            by_name[name].strides = strides
-            by_name[name].storage_shape = storage_shape
-    by_name = {buffer.name: buffer for buffer in layout.buffers.values()}
+            tensor = tensors_by_name[name]
+            original = layout.buffers[tensor]
+            if strides != original.strides or storage_shape != original.storage_shape:
+                proposed[tensor] = replace(
+                    original, strides=strides, storage_shape=storage_shape
+                )
+                affected.update(consumers.get(tensor, {}))
+        if affected:
+            candidate = ChainMap(proposed, layout.buffers)
+            try:
+                for call in affected.values():
+                    _bind_call(call, candidate)
+            except (ValueError, OverflowError):
+                continue
+        layout.buffers.update(proposed)
+        buffer = layout.buffers[operator.outputs[0]]
+        buffer.storage, buffer.source = "cache", cache.name
 
-    tensors_by_name = {buffer.name: tensor for tensor, buffer in layout.buffers.items()}
+    by_name = {buffer.name: buffer for buffer in layout.buffers.values()}
 
     def cache_source(name: str) -> str | None:
         buffer = by_name[name]
@@ -213,17 +240,8 @@ def _bind_caches(
         if overlapping:
             if args.action != "assign":
                 continue
-            parameters = call.kernel.bind(
-                _KernelBindingContext(
-                    {
-                        name: layout.buffers[tensor]._binding()
-                        for name, tensor in call.bindings.items()
-                    },
-                    tuple(layout.buffers[tensor]._binding() for tensor in call.outputs),
-                    call.attributes,
-                )
-            )
-            if _requirements(schema, parameters).outputs[output_slot] > _byte_size(
+            parameters, required = _bind_call(call, layout.buffers)
+            if required.outputs[output_slot] > _byte_size(
                 args.cache.dtype, capacity_shape
             ):
                 continue

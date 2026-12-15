@@ -2,13 +2,22 @@ from __future__ import annotations
 
 import ctypes as c
 from collections.abc import Mapping
-from typing import cast
+from typing import TYPE_CHECKING, cast
 
+from ...rdl.core.core_pydantic_models import _ConstructArgs
+from ...rdl.core.tensor import Tensor
 from ..compiler_dataclasses import _ShapeExpression
-from ..kernels.kernel_dataclasses import _ParameterSchema, _ParameterValue
+from ..kernels.kernel_dataclasses import (
+    _KernelBindingContext,
+    _ParameterSchema,
+    _ParameterValue,
+)
 from ..kernels.native import _NATIVE_TYPES
-from .artifact_dataclasses import _PackedParameters, _Requirements
+from .artifact_dataclasses import _Buffer, _PackedParameters, _Requirements
 from .expressions import _bound
+
+if TYPE_CHECKING:
+    from ..passes.passes_dataclasses import _KernelMatch
 
 
 def _checked_scalar(kind: str, value: float, name: str) -> int | float:
@@ -106,6 +115,28 @@ def _requirements(
     if status:
         raise ValueError(f"kernel rejected bounded parameters (status {status})")
     return _Requirements(tuple(inputs), tuple(outputs), scratch.value)
+
+
+def _bind_call(
+    call: _KernelMatch, buffers: Mapping[Tensor, _Buffer]
+) -> tuple[dict[str, _ParameterValue], _Requirements]:
+    args = call.anchor.args
+    attributes = call.attributes or (
+        args.arguments if isinstance(args, _ConstructArgs) else vars(args)
+    )
+    context = _KernelBindingContext(
+        {name: buffers[tensor]._binding() for name, tensor in call.bindings.items()},
+        tuple(buffers[tensor]._binding() for tensor in call.outputs),
+        attributes,
+    )
+    parameters = call.kernel.bind(context)
+    required = _requirements(call.kernel.parameter_schema, parameters)
+    for tensor, size in zip(call.inputs, required.inputs, strict=True):
+        if size > buffers[tensor].size:
+            raise ValueError(
+                f"{call.kernel.name}: input span exceeds allocated capacity"
+            )
+    return parameters, required
 
 
 def _can_alias(

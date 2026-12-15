@@ -26,7 +26,7 @@ from ..artifacts.expressions import (
     _parameter_references,
     _references,
 )
-from ..artifacts.parameters import _requirements
+from ..artifacts.parameters import _bind_call, _requirements
 from ..compiler_dataclasses import _Inference, _ShapeExpression
 from ..dtype import _encode
 from ..kernels.bindings import (
@@ -380,29 +380,7 @@ def _allocate(
     _views(graph._region, writers, layout)
     _lifetimes(layout, live)
     for operator, call in selection.calls.items():
-        context = _KernelBindingContext(
-            {
-                name: layout.buffers[tensor]._binding()
-                for name, tensor in call.bindings.items()
-            },
-            tuple(layout.buffers[tensor]._binding() for tensor in call.outputs),
-            dict(vars(operator.args)),
-        )
-        if call.attributes:
-            context = _KernelBindingContext(
-                context.inputs, context.outputs, call.attributes
-            )
-        elif isinstance(operator.args, _ConstructArgs):
-            context = _KernelBindingContext(
-                context.inputs, context.outputs, operator.args.arguments
-            )
-        parameters = call.kernel.bind(context)
-        required = _requirements(call.kernel.parameter_schema, parameters)
-        for tensor, size in zip(call.inputs, required.inputs, strict=True):
-            if size > layout.buffers[tensor].size:
-                raise ValueError(
-                    f"{call.kernel.name}: input span exceeds allocated capacity"
-                )
+        parameters, required = _bind_call(call, layout.buffers)
         for tensor, size in zip(call.outputs, required.outputs, strict=True):
             buffer = layout.buffers[tensor]
             buffer.size = max(buffer.size, size)
