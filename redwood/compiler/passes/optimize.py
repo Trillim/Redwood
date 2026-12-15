@@ -38,7 +38,7 @@ from ...rdl.core.operator import _Operator
 from ...rdl.core.tensor import Tensor
 from ...rdl.core.types import DType
 from ..compiler_dataclasses import _Inference, _OptimizationState, _TensorInfo
-from ..dtype import _QUANTIZED_DTYPES, _decode, _encode
+from ..dtype import _NATIVE_DTYPES, _QUANTIZED_DTYPES, _decode, _encode
 from .rewrite import _rebuild, _replace_arguments, _replace_tensors
 from .walk import _ordered_operators, _walk
 
@@ -180,13 +180,17 @@ def _metadata_constant(
     if (
         info is None
         or info.values is None
+        or tensor.dtype is None
+        or tensor.dtype not in _NATIVE_DTYPES
         or shape is None
         or prod(shape) > _LIMIT
         or any(value.op != "const" for value in info.values)
     ):
         return None
-    data = np.asarray([value.value for value in info.values])
-    return _convert(data.reshape(shape), tensor.dtype)
+    data = np.asarray(
+        [value.value for value in info.values], dtype=_NATIVE_DTYPES[tensor.dtype]
+    )
+    return data.reshape(shape)
 
 
 def _gather(
