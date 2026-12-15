@@ -22,10 +22,14 @@ struct RedwoodMetalContext : RedwoodBackend {
     RedwoodMetal metal;
     NS::SharedPtr<MTL::Device> device;
     NS::SharedPtr<MTL::CommandQueue> queue;
+    NS::SharedPtr<MTL::Buffer> error;
     std::unordered_map<const unsigned char *, MetalLibrary> libraries;
     std::vector<MetalBuffer> storage;
     std::vector<MetalBuffer> inputs;
     NS::SharedPtr<MTL::CommandBuffer> command;
+    NS::SharedPtr<MTL::ComputeCommandEncoder> encoder;
+    NS::SharedPtr<MTL::CommandBuffer> pending[32];
+    size_t pending_count = 0;
     size_t dispatches = 0;
 };
 

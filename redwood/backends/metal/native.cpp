@@ -77,7 +77,11 @@ static bool bind_buffer(
     MTL::ComputeCommandEncoder *encoder, size_t index, const RedwoodMetalBinding &binding,
     const RedwoodMetalContext &backend
 ) {
-    if (!binding.data) return false;
+    if (!binding.data) {
+        if (binding.constant_bytes) return false;
+        encoder->setBuffer(backend.error.get(), 0, index);
+        return true;
+    }
     if (binding.constant_bytes) {
         if (binding.constant_bytes > 4096) return false;
         encoder->setBytes(binding.data, binding.constant_bytes, index);
@@ -95,23 +99,45 @@ static bool bind_buffer(
     return false;
 }
 
+static void submit(RedwoodMetalContext &backend) {
+    backend.encoder->endEncoding();
+    backend.encoder.reset();
+    backend.dispatches = 0;
+    if (is_cancelled(&backend)) {
+        backend.command.reset();
+        return;
+    }
+    backend.command->commit();
+    backend.pending[backend.pending_count++] = std::move(backend.command);
+}
+
 static RedwoodStatus synchronize(RedwoodBackend *context) {
     auto &backend = *static_cast<RedwoodMetalContext *>(context);
-    if (!backend.command) return REDWOOD_OK;
+    if (!backend.command && !backend.pending_count) {
+        return is_cancelled(context) ? REDWOOD_CANCELLED : REDWOOD_OK;
+    }
     auto pool = NS::TransferPtr(NS::AutoreleasePool::alloc()->init());
-    auto command = std::move(backend.command);
-    backend.dispatches = 0;
-    if (is_cancelled(context)) return REDWOOD_CANCELLED;
-    command->commit();
-    // Once submitted, the GPU must release the worker's buffers even on cancellation.
-    command->waitUntilCompleted();
-    if (command->status() != MTL::CommandBufferStatusCompleted) {
-        if (auto error = command->error()) {
-            std::fprintf(stderr, "Metal dispatch: %s\n", error->localizedDescription()->utf8String());
+    if (backend.command) submit(backend);
+
+    // Submitted commands must release the worker's buffers even on failure or cancellation.
+    RedwoodStatus status = REDWOOD_OK;
+    for (size_t i = 0; i < backend.pending_count; ++i) {
+        auto command = std::move(backend.pending[i]);
+        command->waitUntilCompleted();
+        if (command->status() != MTL::CommandBufferStatusCompleted) {
+            if (auto error = command->error()) {
+                std::fprintf(stderr, "Metal dispatch: %s\n", error->localizedDescription()->utf8String());
+            }
+            status = REDWOOD_ERROR;
         }
+    }
+    backend.pending_count = 0;
+    auto &error = *static_cast<uint32_t *>(backend.error->contents());
+    if (error) {
+        error = 0;
         return REDWOOD_ERROR;
     }
-    return is_cancelled(context) ? REDWOOD_CANCELLED : REDWOOD_OK;
+    return status == REDWOOD_OK && is_cancelled(context) ? REDWOOD_CANCELLED : status;
 }
 
 static RedwoodStatus dispatch(
@@ -140,13 +166,16 @@ static RedwoodStatus dispatch(
     if (!backend.command) {
         backend.command = NS::RetainPtr(backend.queue->commandBuffer());
         if (!backend.command) return REDWOOD_ERROR;
+        backend.encoder = NS::RetainPtr(backend.command->computeCommandEncoder());
+        if (!backend.encoder) {
+            backend.command.reset();
+            return REDWOOD_ERROR;
+        }
     }
-    auto encoder = backend.command->computeCommandEncoder();
-    if (!encoder) return REDWOOD_ERROR;
+    auto encoder = backend.encoder.get();
     encoder->setComputePipelineState(state);
     for (size_t i = 0; i < count; ++i) {
         if (!bind_buffer(encoder, i, bindings[i], backend)) {
-            encoder->endEncoding();
             return REDWOOD_ERROR;
         }
     }
@@ -154,10 +183,13 @@ static RedwoodStatus dispatch(
         MTL::Size(grid.threads[0], grid.threads[1], grid.threads[2]),
         MTL::Size(grid.group[0], grid.group[1], grid.group[2])
     );
-    encoder->endEncoding();
-    // Bound the amount of queued work between cancellation points.
-    if (++backend.dispatches < 64) return REDWOOD_OK;
-    return synchronize(&backend);
+    // Start the GPU early, then amortize submission over larger batches.
+    const size_t batch = backend.pending_count ? 64 : 16;
+    if (++backend.dispatches == batch) {
+        submit(backend);
+        if (backend.pending_count == std::size(backend.pending)) return synchronize(&backend);
+    }
+    return REDWOOD_OK;
 }
 
 RedwoodBackend *redwood_create(size_t) {
@@ -168,6 +200,9 @@ RedwoodBackend *redwood_create(size_t) {
     if (!backend->device) return nullptr;
     backend->queue = NS::TransferPtr(backend->device->newCommandQueue());
     if (!backend->queue) return nullptr;
+    backend->error = NS::TransferPtr(backend->device->newBuffer(sizeof(uint32_t), MTL::ResourceStorageModeShared));
+    if (!backend->error) return nullptr;
+    *static_cast<uint32_t *>(backend->error->contents()) = 0;
     backend->alignment = static_cast<size_t>(getpagesize());
     backend->bind = redwood_bind;
     backend->synchronize = synchronize;
@@ -178,5 +213,7 @@ RedwoodBackend *redwood_create(size_t) {
 
 void redwood_destroy(RedwoodBackend *context) {
     auto pool = NS::TransferPtr(NS::AutoreleasePool::alloc()->init());
+    redwood_cancel(context);
+    synchronize(context);
     delete static_cast<RedwoodMetalContext *>(context);
 }

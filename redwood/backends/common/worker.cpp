@@ -156,6 +156,13 @@ void write_cancelled() {
     write_header(Json{{"ok", false}, {"error", "model execution cancelled"}, {"cancelled", true}});
 }
 
+void abort_request(RedwoodBackend *backend) {
+    redwood_cancel(backend);
+    if (backend->synchronize) {
+        backend->synchronize(backend);
+    }
+}
+
 void materialize(Runtime &runtime, const std::string &name, Allocation &output,
                  Shape &shape, std::string &dtype) {
     Allocation decoded;
@@ -282,6 +289,7 @@ int serve(Runtime &runtime) {
                 write_exact(output.data, output.size, &runtime);
             }
         } catch (const Cancelled &) {
+            abort_request(runtime.backend);
             if (!response_incomplete) {
                 try {
                     write_cancelled();
@@ -291,6 +299,7 @@ int serve(Runtime &runtime) {
             }
             return 130;
         } catch (const std::exception &error) {
+            abort_request(runtime.backend);
             if (!response_incomplete) {
                 write_header(Json{{"ok", false}, {"error", error.what()}, {"cancelled", false}});
             }

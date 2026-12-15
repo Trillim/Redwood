@@ -1,6 +1,7 @@
 #include "backend.h"
 
 #include <cstring>
+#include <memory>
 #ifdef _WIN32
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
@@ -102,7 +103,8 @@ RedwoodStatus redwood_invoke(
     if (is_cancelled(backend)) {
         return REDWOOD_CANCELLED;
     }
-    return kernel(outputs, inputs, scratch, parameters, &backend->context);
+    const auto status = kernel(outputs, inputs, scratch, parameters, &backend->context);
+    return status == REDWOOD_OK && is_cancelled(backend) ? REDWOOD_CANCELLED : status;
 }
 
 RedwoodStatus redwood_run(
@@ -110,28 +112,22 @@ RedwoodStatus redwood_run(
     void *const *outputs, const void *const *inputs, void *scratch,
     const void *parameters, size_t samples, double *seconds
 ) {
-#ifdef _WIN32
-    if (signal(SIGTERM, cancel_signal) == SIG_ERR) {
-        return REDWOOD_ERROR;
+    const auto entered = redwood_enter(backend);
+    if (entered != REDWOOD_OK) {
+        return entered;
     }
-#else
-    struct sigaction action;
-    memset(&action, 0, sizeof(action));
-    action.sa_handler = cancel_signal;
-    sigemptyset(&action.sa_mask);
-    if (sigaction(SIGTERM, &action, nullptr) != 0) {
-        return REDWOOD_ERROR;
-    }
-#endif
-    std::atomic_store_explicit(&signal_cancelled, false, std::memory_order_relaxed);
+    const std::unique_ptr<RedwoodBackend, decltype(&redwood_leave)> execution(backend, redwood_leave);
     for (size_t index = 0; index < samples; ++index) {
         uint64_t start = monotonic_nanoseconds();
         if (start == 0) {
             return REDWOOD_ERROR;
         }
         RedwoodStatus status = redwood_invoke(backend, kernel, outputs, inputs, scratch, parameters);
-        if (status == REDWOOD_OK && backend->synchronize) {
-            status = backend->synchronize(backend);
+        if (backend->synchronize) {
+            const auto completed = backend->synchronize(backend);
+            if (status == REDWOOD_OK) {
+                status = completed;
+            }
         }
         if (status != REDWOOD_OK) {
             return status;
@@ -142,5 +138,5 @@ RedwoodStatus redwood_run(
         }
         seconds[index] = (double)(end - start) * 1e-9;
     }
-    return REDWOOD_OK;
+    return is_cancelled(backend) ? REDWOOD_CANCELLED : REDWOOD_OK;
 }
