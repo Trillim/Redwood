@@ -110,6 +110,30 @@ def _entry(
         other.shape != source.shape or other.dtype != source.dtype for other in tied
     ):
         raise ValueError(f"tied checkpoint tensors disagree in shape or dtype: {name}")
+
+    def tied_components(
+        *components: _WeightSource, strip_weight: bool = False
+    ) -> tuple[tuple[_WeightSource, _WeightSource], ...]:
+        pairs = []
+        prefix = canonical.removesuffix(".weight") if strip_weight else canonical
+        for alias in alias_names:
+            stem = alias.removesuffix(".weight") if strip_weight else alias
+            for component in components:
+                suffix = component.tensor.removeprefix(prefix)
+                other = checkpoint.tensors.get(stem + suffix)
+                if other is None:
+                    continue
+                if other.shape != component.shape or other.dtype not in {
+                    "F16",
+                    "BF16",
+                    "F32",
+                }:
+                    raise ValueError(
+                        f"tied checkpoint components disagree in shape or dtype: {other.tensor}"
+                    )
+                pairs.append((component, other))
+        return tuple(pairs)
+
     quantization = config.quantization_config
     if source.dtype == "U32" and config.quantization is not None:
         quantization = config.quantization
@@ -139,14 +163,10 @@ def _entry(
             (scales, biases),
             aliases,
             tied,
+            tied_components=tied_components(scales, biases, strip_weight=True),
         )
     if source.dtype == "F8_E4M3":
         scales = checkpoint.tensors.get(canonical + "_scale_inv")
-        tied_scales = tuple(
-            checkpoint.tensors[alias + "_scale_inv"]
-            for alias in alias_names
-            if alias + "_scale_inv" in checkpoint.tensors
-        )
         if (
             len(source.shape) != 2
             or quantization is None
@@ -160,20 +180,16 @@ def _entry(
             raise ValueError(
                 f"FP8 weight requires E4M3 128x128 blocks and matching floating scales: {name}"
             )
-        if any(
-            other.shape != scales.shape or other.dtype not in {"F16", "BF16", "F32"}
-            for other in tied_scales
-        ):
-            raise ValueError(f"tied FP8 scales disagree in shape or dtype: {name}")
         return _WeightEntry(
             f"{checkpoint.name}.{canonical}",
             source.shape,
             "fp8_e4m3",
             source,
             "fp8_e4m3",
-            (scales, *tied_scales),
+            (scales,),
             aliases,
             tied,
+            tied_components=tied_components(scales),
         )
     bitnet = (
         config.model_type == "bitnet"
@@ -208,6 +224,7 @@ def _entry(
                 aliases,
                 tied,
                 quantization.linear_class,
+                tied_components=tied_components(scale),
             )
         if source.dtype not in ("BF16", "F16", "F32"):
             raise ValueError(f"unsupported BitNet latent weight dtype: {source.dtype}")
@@ -672,8 +689,9 @@ def _resolve_payloads(
     for request in requests:
         entry = index.sources[request.logical]
         _validate_packing(request.dtype, entry.shape, request.packing)
+        copies = (other for _, other in entry.tied_components)
         sources = tuple(
-            dict.fromkeys((entry.source, *entry.components, *entry.tied_sources))
+            dict.fromkeys((entry.source, *entry.components, *entry.tied_sources, *copies))
         )
         for source in sources:
             if source not in fingerprints:
@@ -683,18 +701,21 @@ def _resolve_payloads(
                 raise ValueError(
                     f"tied checkpoint weights have different values: {entry.identity}"
                 )
-        if entry.method == "fp8_e4m3" and len(entry.components) > 1:
-            canonical_scales = entry.components[0]
-            values = _read_values(
-                canonical_scales, 0, math.prod(canonical_scales.shape)
-            ).astype(np.float32)
-            for tied_scales in entry.components[1:]:
-                other = _read_values(
-                    tied_scales, 0, math.prod(tied_scales.shape)
-                ).astype(np.float32)
-                if not np.array_equal(values, other):
+        for component, other in entry.tied_components:
+            if (
+                component.dtype == other.dtype
+                and fingerprints[component].sha256 == fingerprints[other].sha256
+            ):
+                continue
+            count = math.prod(component.shape)
+            for start in range(0, count, _CHUNK_BYTES // 4):
+                size = min(count - start, _CHUNK_BYTES // 4)
+                if not np.array_equal(
+                    _read_values(component, start, size).astype(np.float32),
+                    _read_values(other, start, size).astype(np.float32),
+                ):
                     raise ValueError(
-                        f"tied checkpoint FP8 scales have different values: {entry.identity}"
+                        f"tied checkpoint components have different values: {component.tensor} and {other.tensor}"
                     )
         record = _WeightRecord(
             name=request.name or request.logical,

@@ -66,6 +66,7 @@ class _WeightEntry:
     aliases: tuple[str, ...] = ()
     tied_sources: tuple[_WeightSource, ...] = ()
     linear_class: str = ""
+    tied_components: tuple[tuple[_WeightSource, _WeightSource], ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
