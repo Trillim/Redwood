@@ -44,7 +44,7 @@ Return `REDWOOD_OK`, `REDWOOD_CANCELLED` or `REDWOOD_ERROR`. Poll cancellation a
 
 ## Metal kernels
 
-Keep the shader and host code in one `.c` file. Put the shader under `#if defined(__METAL_VERSION__)` and the C implementation under `#else`. Both compilers can read a shared layout struct above the conditional. The build embeds the compiled shader library in the host object.
+Keep the shader and host code in one `.c` file. Put the shader under `#if defined(__METAL_VERSION__)` and the C implementation under `#else`. Both compilers can read a shared layout struct above the conditional. The build embeds one compiled shader library in each host object.
 
 Include `common.h` on the C side, declare `REDWOOD_METAL_LIBRARY(my_add)` at file scope and require `REDWOOD_CAP_METAL` in the capabilities function. The C function reads parameters, computes offsets and chooses the shader. Only the shader may read or write tensor, cache and scratch contents.
 
@@ -76,7 +76,11 @@ Kernel metadata can use version-specific compiler binding helpers. These helpers
 
 Return `REDWOOD_KERNEL_ABI_VERSION` and a bitmask using the defined constants. For example, an AVX2/FMA implementation declares both `REDWOOD_CAP_X86_AVX2` and `REDWOOD_CAP_X86_FMA`.
 
-NEON dot-product instructions need their own capability. Software dependencies such as OpenBLAS and Accelerate also require bits.
+Give each implementation its own file and four exported symbols. A baseline NEON kernel requires `REDWOOD_CAP_NEON`. A separate dot-product implementation requires `REDWOOD_CAP_NEON | REDWOOD_CAP_NEON_DOTPROD`. Include software requirements such as OpenBLAS or Accelerate too.
+
+The compiler chooses from kernels whose required bits are all available. The worker checks them again when it loads a model. Keep hardware detection in the backend. Kernels can still choose tiles or shaders by shape, layout and dtype.
+
+Stock and custom CPU kernels use `redwood_blas(context)` for BLAS and Accelerate calls. Only the backend loads libraries and resolves symbols. See [CPU library functions](kernel-metadata.md#cpu-library-functions) for the available functions, optional fallbacks and how to expose a new function.
 
 ## Compile and use
 

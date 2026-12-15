@@ -81,4 +81,34 @@ The compiler selects physical packing to satisfy kernel requirements. Model auth
 
 Hardware bits belong to the backend. Software bits include `REDWOOD_CAP_LIBM`, `REDWOOD_CAP_OPENBLAS` and `REDWOOD_CAP_ACCELERATE`. `REDWOOD_CAP_PLATFORM_BLAS` selects Accelerate on Apple platforms and OpenBLAS elsewhere.
 
-Declare instructions actually executed and libraries actually required. The directory identifies the backend; the capability mask declares its required features.
+Declare every feature the implementation can use. For example, put a Metal 3.0 kernel requiring `REDWOOD_CAP_METAL` in one file. Put the native BF16 variant in another file and declare `REDWOOD_CAP_METAL | REDWOOD_CAP_METAL_BF16`. The build targets Metal 3.1 for that variant. Each object contains one library and exports its own four functions.
+
+The compiler checks `(required & available) == required` before matching a kernel. The worker validates the selected kernel's requirements when loading the model. ABI v1 keeps the device capability mask out of the kernel execution context.
+
+Metadata functions and memory callbacks must run on the baseline architecture. Apply target attributes only to computation functions. Scalar kernels use portable code without explicit SIMD.
+
+## CPU library functions
+
+The CPU backend loads the platform BLAS provider once. Stock and custom kernels use the read-only `RedwoodBlas` table returned by `redwood_blas(context)`. Kernels must never load libraries or resolve symbols themselves.
+
+Declare `REDWOOD_CAP_PLATFORM_BLAS` for portable BLAS calls or `REDWOOD_CAP_ACCELERATE` for an Apple-only implementation. The x86 packed OpenBLAS layout also requires `REDWOOD_CAP_OPENBLAS_PACKED`.
+
+| Table field | Library function | Availability |
+| --- | --- | --- |
+| `sgemm` | `cblas_sgemm` for FP32 matrix multiplication | Guaranteed when the declared BLAS provider is available |
+| `get_threading` | `BLASGetThreading` | Optional on Accelerate |
+| `set_threading` | `BLASSetThreading` | Optional on Accelerate |
+| `vector_exp` | `vvexpf` for elementwise exponentials | Optional on Accelerate |
+| `matmul_workspace` | `BNNSMatMulWorkspaceSize` | Optional on Accelerate |
+| `matmul` | `BNNSMatMul` | Optional on Accelerate |
+
+Call `sgemm` directly. Optional pointers are `NULL` when the provider lacks that function. Check every pointer a path needs and provide a fallback. For example, check both threading callbacks before changing a setting you need to restore. Cast the BNNS pointers to their SDK signatures before calling them.
+
+### Exposing another function
+
+1. Append a function pointer to `RedwoodBlas` in `redwood/kernels/common.h`. Preserve the order of existing fields.
+2. Resolve the symbol in `load_blas()` in `redwood/backends/cpu/blas.cpp`. Leave optional entries `NULL` when unavailable. If a kernel requires the function and has no fallback, declare a capability that the backend advertises only when the function exists.
+3. Rebuild the CPU worker with `uv run task build-cpu` and recompile the affected kernels against the updated header. Use the same backend revision for the CPU benchmark library. A source checkout builds it on demand unless a prebuilt copy is installed.
+4. Verify the kernel with the function available and unavailable. Update the table above.
+
+An older backend has no storage for a newly appended field. Even checking that field for `NULL` requires the updated backend.
