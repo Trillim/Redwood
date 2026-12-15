@@ -2,9 +2,7 @@
 #include <arm_neon.h>
 #include <math.h>
 #include <stdatomic.h>
-#include <stdlib.h>
 #if defined(__APPLE__)
-#include <dlfcn.h>
 #include <limits.h>
 #endif
 
@@ -17,6 +15,7 @@ static bool default_fpcr(void) {
 typedef struct {
     size_t tokens, width, outputs;
     uint32_t input_dtype, weight_dtype, output_dtype;
+    void *workspace;
 } LinearParameters;
 
 typedef struct {
@@ -822,51 +821,9 @@ enum {
     PACKED_PREFILL_ACTIVATION_ELEMENTS = 1 << 20,
 };
 
-typedef void (*PackedPrefillSgemm)(int, int, int, int, int, int, float, const float *, int,
-                                   const float *, int, float, float *, int);
-typedef unsigned (*PackedPrefillGetThreading)(void);
-typedef int (*PackedPrefillSetThreading)(unsigned);
-
-static PackedPrefillSgemm packed_prefill_sgemm;
-static PackedPrefillGetThreading packed_prefill_get_threading;
-static PackedPrefillSetThreading packed_prefill_set_threading;
-
-static bool initialize_packed_prefill_blas(void) {
-    static atomic_uint state;
-    if (atomic_load_explicit(&state, memory_order_acquire) != 2) {
-        unsigned expected = 0;
-        if (atomic_compare_exchange_strong_explicit(&state, &expected, 1,
-                                                    memory_order_acq_rel, memory_order_acquire)) {
-            void *library = dlopen("/System/Library/Frameworks/Accelerate.framework/Accelerate",
-                                  RTLD_LOCAL | RTLD_LAZY);
-            if (library != NULL) {
-                void *gemm = dlsym(library, "cblas_sgemm$NEWLAPACK");
-                if (gemm == NULL) {
-                    gemm = dlsym(library, "cblas_sgemm");
-                }
-                void *getter = dlsym(library, "BLASGetThreading");
-                void *setter = dlsym(library, "BLASSetThreading");
-                if (gemm != NULL && getter != NULL && setter != NULL) {
-                    _Static_assert(sizeof(packed_prefill_sgemm) == sizeof(gemm), "function pointer size");
-                    memcpy(&packed_prefill_sgemm, &gemm, sizeof(packed_prefill_sgemm));
-                    memcpy(&packed_prefill_get_threading, &getter, sizeof(packed_prefill_get_threading));
-                    memcpy(&packed_prefill_set_threading, &setter, sizeof(packed_prefill_set_threading));
-                } else {
-                    dlclose(library);
-                }
-            }
-            atomic_store_explicit(&state, 2, memory_order_release);
-        } else {
-            while (atomic_load_explicit(&state, memory_order_acquire) != 2) {
-                atomic_signal_fence(memory_order_acquire);
-            }
-        }
-    }
-    return packed_prefill_sgemm != NULL;
-}
-
 typedef struct {
     const LinearTask *task;
+    const RedwoodBlas *blas;
     const float *activation;
     float *weights;
     size_t columns, depth, tiles, lanes;
@@ -916,7 +873,7 @@ static inline __attribute__((always_inline)) RedwoodStatus project_packed_prefil
                 return REDWOOD_CANCELLED;
             }
             size_t batch = p->tokens - row_index < PACKED_PREFILL_M ? p->tokens - row_index : PACKED_PREFILL_M;
-            packed_prefill_sgemm(101, 111, 112, (int)batch, (int)columns, (int)depth, 1.0f,
+            job->blas->sgemm(101, 111, 112, (int)batch, (int)columns, (int)depth, 1.0f,
                 job->activation + row_index * p->width + begin, (int)p->width,
                 weights, (int)depth, begin == 0 ? 0.0f : 1.0f,
                 (float *)task->output + row_index * p->outputs + first, (int)p->outputs);
@@ -936,8 +893,8 @@ static RedwoodStatus NAME(void *opaque, size_t tile, size_t worker) { \
         atomic_store_explicit(&job->ordinary, false, memory_order_relaxed); \
         return REDWOOD_OK; \
     } \
-    unsigned previous = packed_prefill_get_threading(); \
-    if (previous != 1 && packed_prefill_set_threading(1) != 0) { \
+    unsigned previous = job->blas->get_threading(); \
+    if (previous != 1 && job->blas->set_threading(1) != 0) { \
         atomic_store_explicit(&job->ordinary, false, memory_order_relaxed); \
         return REDWOOD_OK; \
     } \
@@ -950,7 +907,7 @@ static RedwoodStatus NAME(void *opaque, size_t tile, size_t worker) { \
         } \
     } \
     if (previous != 1) { \
-        (void)packed_prefill_set_threading(previous); \
+        (void)job->blas->set_threading(previous); \
     } \
     return status; \
 }
@@ -994,18 +951,22 @@ static RedwoodStatus pack_prefill_activations(const LinearTask *task, float *pac
     return REDWOOD_OK;
 }
 
+static bool packed_prefill_shape(size_t tokens, size_t width, size_t outputs) {
+    return tokens >= 32 && outputs >= 1024 && width >= 256 && width % 32 == 0 &&
+        width <= INT_MAX && width > ((1 << 21) - 1) / outputs;
+}
+
 static RedwoodStatus try_packed_prefill(const LinearTask *task, bool *handled) {
     const LinearParameters *p = task->p;
     const RedwoodThreadPool *pool = task->context->thread_pool;
     *handled = false;
-    if (pool->worker_count == 0 || p->tokens == 0 || p->outputs < 1024 || p->width < 256 || p->width % 32 != 0 ||
-        p->width > INT_MAX || p->outputs > INT_MAX ||
-        p->width < ((1 << 21) + p->outputs - 1) / p->outputs ||
+    if (pool->worker_count == 0 || p->outputs > INT_MAX || !packed_prefill_shape(p->tokens, p->width, p->outputs) ||
         (uintptr_t)task->output % _Alignof(float) != 0 || p->output_dtype != REDWOOD_FP32) {
         return REDWOOD_OK;
     }
     RedwoodTask operation = packed_prefill_operation(p->weight_dtype);
-    if (operation == NULL || !default_fpcr() || !initialize_packed_prefill_blas()) {
+    const RedwoodBlas *blas = redwood_blas(task->context);
+    if (operation == NULL || !default_fpcr() || blas->get_threading == NULL || blas->set_threading == NULL) {
         return REDWOOD_OK;
     }
     size_t columns = p->outputs / pool->worker_count / 16 * 16;
@@ -1026,10 +987,7 @@ static RedwoodStatus try_packed_prefill(const LinearTask *task, bool *handled) {
         capacity = capacity / PACKED_PREFILL_M * PACKED_PREFILL_M;
     }
     size_t activations = direct ? 0 : capacity * p->width;
-    float *workspace = malloc((activations + lanes * columns * depth) * sizeof(float));
-    if (workspace == NULL) {
-        return REDWOOD_OK;
-    }
+    float *workspace = p->workspace;
     RedwoodStatus status = REDWOOD_OK;
     for (size_t first = 0; first < p->tokens;) {
         LinearParameters panel_parameters = *p;
@@ -1041,19 +999,16 @@ static RedwoodStatus try_packed_prefill(const LinearTask *task, bool *handled) {
         bool ordinary;
         status = pack_prefill_activations(&panel, direct ? NULL : workspace, &ordinary);
         if (status != REDWOOD_OK || !ordinary) {
-            free(workspace);
             return status;
         }
-        PackedPrefillTask job = {&panel, direct ? panel.input : workspace, workspace + activations,
+        PackedPrefillTask job = {&panel, blas, direct ? panel.input : workspace, workspace + activations,
             columns, depth, tiles, lanes, ATOMIC_VAR_INIT(true)};
         status = pool->run(pool->context, lanes, operation, &job);
         if (status != REDWOOD_OK || !atomic_load_explicit(&job.ordinary, memory_order_relaxed)) {
-            free(workspace);
             return status;
         }
         first += panel_parameters.tokens;
     }
-    free(workspace);
     *handled = true;
     return status;
 }
@@ -2293,6 +2248,15 @@ static RedwoodStatus project_q8_bias_prefill(void *opaque, size_t index, size_t 
     return project_int8_prefill(opaque, index, worker, REDWOOD_GRP_INT8, true);
 }
 
+static size_t int8_panel_tiles(size_t tokens, size_t tile_rows, size_t tile_bytes) {
+    size_t capacity = (4 * 1024 * 1024) / tile_bytes;
+    if (capacity > INT8_PREFILL_PANEL_TOKENS / tile_rows) {
+        capacity = INT8_PREFILL_PANEL_TOKENS / tile_rows;
+    }
+    const size_t needed = tokens / tile_rows + (tokens % tile_rows != 0);
+    return capacity < needed ? capacity : needed;
+}
+
 static RedwoodStatus try_int8_prefill(
     const LinearTask *task, const uint8_t *gate, float (*silu)(float),
     float32x4_t (*activate4)(float32x4_t), bool output_bf16, const uint8_t *bias,
@@ -2313,21 +2277,11 @@ static RedwoodStatus try_int8_prefill(
     const size_t groups = p->width / group;
     const size_t tile_rows = q6 ? INT8_PREFILL_ROWS : Q8_PREFILL_ROWS;
     const size_t record_size = q6 ? sizeof(Q6PrefillActivation) : sizeof(Q8PrefillActivation);
-    size_t capacity = (4 * 1024 * 1024) / record_size / groups;
-    if (capacity > INT8_PREFILL_PANEL_TOKENS / tile_rows) {
-        capacity = INT8_PREFILL_PANEL_TOKENS / tile_rows;
-    }
-    size_t needed = p->tokens / tile_rows + (p->tokens % tile_rows != 0);
-    if (capacity > needed) {
-        capacity = needed;
-    }
+    size_t capacity = int8_panel_tiles(p->tokens, tile_rows, groups * record_size);
     if (capacity == 0) {
         return REDWOOD_OK;
     }
-    void *activation = malloc(capacity * groups * record_size);
-    if (activation == NULL) {
-        return REDWOOD_OK;
-    }
+    void *activation = p->workspace;
     capacity *= tile_rows;
     const size_t chunk = q6 ? p->outputs / workers / 2 : p->outputs / workers;
     const size_t columns = chunk < 16 ? 16 : (chunk + 15) / 16 * 16;
@@ -2351,19 +2305,16 @@ static RedwoodStatus try_int8_prefill(
         status = q6 ? pack_q6_prefill_activation(&panel, activation, rows, &ordinary) :
             pack_q8_prefill_activation(&panel, activation, rows, &ordinary);
         if (status != REDWOOD_OK || !ordinary) {
-            free(activation);
             return status;
         }
         Int8PrefillTask job = {&panel, gate, silu, activate4, activation, ATOMIC_VAR_INIT(true),
             output_bf16, bias};
         status = tiles == 1 ? project(&job, 0, 0) : pool->run(pool->context, tiles, project, &job);
         if (status != REDWOOD_OK || !atomic_load_explicit(&job.ordinary, memory_order_relaxed)) {
-            free(activation);
             return status;
         }
         first += panel_parameters.tokens;
     }
-    free(activation);
     *handled = true;
     return status;
 }
@@ -2423,11 +2374,7 @@ static __attribute__((noinline)) RedwoodStatus try_int8_projection(
         return REDWOOD_OK;
     }
     const size_t groups = p->width / width;
-    const size_t storage = groups * (width == 256 ? sizeof(Q8KActivationBlock) : sizeof(Q8ActivationBlock));
-    void *activation = malloc(storage);
-    if (activation == NULL) {
-        return REDWOOD_OK;
-    }
+    void *activation = p->workspace;
     RedwoodStatus status = REDWOOD_OK;
     for (size_t g = 0; g < groups; ++g) {
         if (g % (1024 / width) == 0 && task->context->is_cancelled(task->context->cancellation_context)) {
@@ -2439,7 +2386,6 @@ static __attribute__((noinline)) RedwoodStatus try_int8_projection(
                 (Q8KActivationBlock *)activation + g, operation != project_int8_q6_sdot)
             : quantize_activation_q8(task->input, g * width, p->input_dtype, (Q8ActivationBlock *)activation + g);
         if (!valid) {
-            free(activation);
             return REDWOOD_OK;
         }
     }
@@ -2469,8 +2415,43 @@ static __attribute__((noinline)) RedwoodStatus try_int8_projection(
         }
         *handled = true;
     }
-    free(activation);
     return status;
+}
+
+static size_t linear_workspace(size_t tokens, size_t width, size_t outputs, uint32_t dtype, bool expand) {
+    size_t bytes = 0;
+    const bool q6 = dtype == REDWOOD_DUBGRP_INT6;
+    const size_t group = q6 ? INT8_ACTIVATION_Q8_K : INT8_ACTIVATION_Q8_0;
+    if (outputs >= 16 && width <= INT8_ACTIVATION_MAX_WIDTH && width % group == 0) {
+        // A prefill allocation must also cover single-token decode.
+        const size_t groups = width / group;
+        bytes = groups * (q6 ? sizeof(Q8KActivationBlock) : sizeof(Q8ActivationBlock));
+        if (tokens >= 4 && dtype != REDWOOD_GRP_INT5) {
+            const size_t rows = q6 ? INT8_PREFILL_ROWS : Q8_PREFILL_ROWS;
+            const size_t tile = groups * (q6 ? sizeof(Q6PrefillActivation) : sizeof(Q8PrefillActivation));
+            const size_t panel = int8_panel_tiles(tokens, rows, tile) * tile;
+            if (panel > bytes) {
+                bytes = panel;
+            }
+        }
+    }
+#if defined(__APPLE__)
+    if (packed_prefill_shape(tokens, width, outputs)) {
+        // Worker count is unknown here. Lanes pack disjoint columns, bounded by the panel limits.
+        const size_t limit = PACKED_PREFILL_LANES * PACKED_PREFILL_N;
+        const size_t columns = outputs < limit ? outputs : limit;
+        const size_t depth = width < PACKED_PREFILL_K ? width : PACKED_PREFILL_K;
+        const size_t rows = expand ? PACKED_PREFILL_ACTIVATION_ELEMENTS / width : 0;
+        const size_t activations = (tokens < rows ? tokens : rows) * width;
+        const size_t panel = (activations + columns * depth) * sizeof(float);
+        if (panel > bytes) {
+            bytes = panel;
+        }
+    }
+#else
+    (void)expand;
+#endif
+    return bytes;
 }
 
 static RedwoodStatus run_linear(
@@ -2775,6 +2756,13 @@ static RedwoodStatus requirements(const void *parameters, size_t *inputs, size_t
     }
     inputs[2] = inputs[1];
     *scratch *= 2;
+    const size_t expand = linear_workspace(p->tokens, p->width, p->hidden, REDWOOD_GRP_INT4, true);
+    const size_t down = linear_workspace(p->tokens, p->hidden, p->outputs, REDWOOD_GRP_INT4, false);
+    const size_t workspace = expand > down ? expand : down;
+    if (*scratch > SIZE_MAX - 15 - workspace) {
+        return REDWOOD_ERROR;
+    }
+    *scratch = ((*scratch + 15) & ~(size_t)15) + workspace;
     return REDWOOD_OK;
 }
 
@@ -2944,7 +2932,9 @@ REDWOOD_KERNEL RedwoodStatus redwood_neon_packed_gelu_ffn_dotprod_i8mm(
         return REDWOOD_OK;
     }
     float *hidden = scratch;
-    LinearParameters projection = {p->tokens, p->width, p->hidden, REDWOOD_BF16, REDWOOD_GRP_INT4, REDWOOD_FP32};
+    const size_t offset = (2 * p->tokens * p->hidden * sizeof(float) + 15) & ~(size_t)15;
+    void *workspace = (uint8_t *)scratch + offset;
+    LinearParameters projection = {p->tokens, p->width, p->hidden, REDWOOD_BF16, REDWOOD_GRP_INT4, REDWOOD_FP32, workspace};
     bool hidden_handled = false;
 #if defined(__APPLE__) || defined(__linux__)
     if (p->tokens == 1 || p->tokens >= 4) {
@@ -2993,7 +2983,7 @@ REDWOOD_KERNEL RedwoodStatus redwood_neon_packed_gelu_ffn_dotprod_i8mm(
             return status;
         }
     }
-    LinearParameters down = {p->tokens, p->hidden, p->outputs, REDWOOD_FP32, REDWOOD_GRP_INT4, REDWOOD_FP32};
+    LinearParameters down = {p->tokens, p->hidden, p->outputs, REDWOOD_FP32, REDWOOD_GRP_INT4, REDWOOD_FP32, workspace};
     return run_linear(outputs[0], hidden, inputs[3], &down, context);
 }
 
@@ -3034,7 +3024,7 @@ REDWOOD_KERNEL const RedwoodParameterSchema *redwood_neon_packed_gelu_ffn_dotpro
     };
     static const size_t inputs[] = {1, 1, 1, 1}, outputs[] = {4};
     static const RedwoodParameterSchema schema = {
-        sizeof(Parameters), REDWOOD_ALIGNOF(Parameters), 4, fields, 4, 1, requirements, NULL, inputs, outputs, 4
+        sizeof(Parameters), REDWOOD_ALIGNOF(Parameters), 4, fields, 4, 1, requirements, NULL, inputs, outputs, 16
     };
     return &schema;
 }
