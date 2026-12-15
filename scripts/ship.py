@@ -18,8 +18,10 @@ from redwood.compiler.kernels.build import (
     _FLAGS,
     _KERNEL_ROOT,
     _backend_sources,
+    _builtin_sources,
     _embed_metal,
     _kernel_symbol,
+    _link_kernels,
     _run,
 )
 from redwood.compiler.kernels.kernel_pydantic_models import _KernelIndex
@@ -147,9 +149,6 @@ def main() -> None:
                     if selected == "metal"
                     else compiler
                 )
-                sources = sorted((_KERNEL_ROOT / selected).glob("*.c"))
-                if selected not in ("scalar", "metal"):
-                    sources.extend(sorted((_KERNEL_ROOT / "scalar").glob("*.c")))
                 with ThreadPoolExecutor(max_workers=jobs) as pool:
                     results = list(
                         pool.map(
@@ -160,33 +159,21 @@ def main() -> None:
                                 workspace=workspace,
                                 macos=macos,
                             ),
-                            sources,
+                            _builtin_sources(selected),
                         )
                     )
                 index = _KernelIndex(
                     symbols=tuple(sorted(symbol for symbol, _ in results))
                 )
-                response = workspace / "objects.rsp"
-                response.write_text(
-                    "\n".join(
-                        '"' + path.as_posix().replace('"', '\\"') + '"'
-                        for _, path in sorted(results)
-                    )
-                )
                 directory = native / "kernels" / selected
                 directory.mkdir(parents=True)
-                _run(
-                    [
-                        *cc,
-                        "-s",
-                        "-dynamiclib" if macos else "-shared",
-                        f"@{response}",
-                        "-lm",
-                        *(["-ldl"] if "linux" in target else []),
-                        "-o",
-                        str(directory / "kernels.so"),
-                    ],
+                _link_kernels(
+                    [*cc, "-s"],
+                    (path for _, path in sorted(results)),
+                    directory / "kernels.so",
                     workspace=workspace,
+                    macos=macos,
+                    linux="linux" in target,
                     timeout=LINK_TIMEOUT,
                 )
                 (directory / "index.json").write_text(index.model_dump_json() + "\n")

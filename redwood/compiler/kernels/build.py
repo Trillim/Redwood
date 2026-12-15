@@ -9,7 +9,7 @@ import signal
 import subprocess
 import sys
 import tempfile
-from collections.abc import Callable, Generator
+from collections.abc import Callable, Generator, Iterable, Sequence
 from contextlib import ExitStack, contextmanager
 from pathlib import Path
 
@@ -194,6 +194,42 @@ def _build(request: _KernelRequest, *, progress: Callable[[str], None]) -> None:
     progress(f"Built {backend} custom kernels in {destination}")
 
 
+def _builtin_sources(backend: str) -> tuple[Path, ...]:
+    sources = sorted((_KERNEL_ROOT / backend).rglob("*.c"))
+    if backend not in ("scalar", "metal"):
+        sources.extend(sorted((_KERNEL_ROOT / "scalar").rglob("*.c")))
+    return tuple(sources)
+
+
+def _link_kernels(
+    compiler: Sequence[str],
+    objects: Iterable[Path],
+    output: Path,
+    *,
+    workspace: Path,
+    macos: bool,
+    linux: bool,
+    timeout: float | None = None,
+) -> None:
+    response = workspace / "objects.rsp"
+    response.write_text(
+        "\n".join('"' + path.as_posix().replace('"', '\\"') + '"' for path in objects)
+    )
+    _run(
+        [
+            *compiler,
+            "-dynamiclib" if macos else "-shared",
+            f"@{response}",
+            "-lm",
+            *(["-ldl"] if linux else []),
+            "-o",
+            str(output),
+        ],
+        workspace=workspace,
+        timeout=timeout,
+    )
+
+
 def _build_builtin(
     backend: _Backend | None = None, *, progress: Callable[[str], None]
 ) -> None:
@@ -204,16 +240,12 @@ def _build_builtin(
     )
     compilers = (("clang",),) if backend == "metal" else _compilers()
     for selected_backend in backends:
-        sources = tuple(
-            sorted((_KERNEL_ROOT / selected_backend).rglob("*.c"))
-            + (
-                sorted((_KERNEL_ROOT / "scalar").rglob("*.c"))
-                if selected_backend not in ("scalar", "metal")
-                else []
-            )
-        )
         destination = _build_backend(
-            selected_backend, sources, compilers, progress, builtin=True
+            selected_backend,
+            _builtin_sources(selected_backend),
+            compilers,
+            progress,
+            builtin=True,
         )
         progress(f"Built {selected_backend} kernels in {destination}")
 
@@ -328,44 +360,23 @@ def _build_backend(
                         workspace=temporary,
                     )
                     symbols.add(name)
-                (temporary / "source.c").unlink(missing_ok=True)
-                (temporary / "kernel.s").unlink()
                 index = _KernelIndex(symbols=tuple(sorted(symbols)))
-                backend_object = temporary / "backend.o"
-                _run(
-                    [
-                        *compiler,
-                        "-r",
-                        *(
-                            str(
-                                objects
-                                / (f".{name}.new.o" if name in updated else f"{name}.o")
-                            )
-                            for name in index.symbols
-                        ),
-                        "-o",
-                        str(backend_object),
-                    ],
+                _link_kernels(
+                    compiler,
+                    (
+                        objects / (f".{name}.new.o" if name in updated else f"{name}.o")
+                        for name in index.symbols
+                    ),
+                    library_new,
                     workspace=temporary,
-                )
-                _run(
-                    [
-                        *compiler,
-                        "-dynamiclib" if sys.platform == "darwin" else "-shared",
-                        str(backend_object),
-                        "-lm",
-                        "-o",
-                        str(library_new),
-                    ],
-                    workspace=temporary,
+                    macos=sys.platform == "darwin",
+                    linux=sys.platform == "linux",
                 )
                 library = _load_library(library_new)
                 for name in index.symbols:
                     _read_capabilities(library, name)
                     _read_schema(library, name)
                 index_new.write_text(index.model_dump_json() + "\n")
-                shutil.rmtree(temporary / ".zig", ignore_errors=True)
-                backend_object.unlink(missing_ok=True)
             except BaseException as error:
                 shutil.rmtree(temporary)
                 for name in updated:
