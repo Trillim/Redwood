@@ -1,19 +1,11 @@
 #include "common.h"
 #include <limits.h>
-#include <stdatomic.h>
-#ifdef _WIN32
-#include <windows.h>
-#else
-#include <dlfcn.h>
-#endif
 
 #define ROW_TILE 32
 #define POSITION_TILE 256
 #define REDUCTION_TILE 1024
 #define MAX_LANES 32
 #define WORKSPACE_LIMIT (64 * 1024 * 1024)
-
-static bool initialize_blas(void);
 
 typedef struct {
     size_t dimensions, channels, outputs, groups;
@@ -128,87 +120,11 @@ static RedwoodStatus requirements(const void *parameters, size_t *inputs, size_t
     size_t weights;
     if (!product(p->outputs, input_group, &weights) ||
         !product(weights, kernel_volume, &weights) || weights >= WORKSPACE_LIMIT ||
-        lanes > (WORKSPACE_LIMIT - weights) / ROW_TILE / POSITION_TILE || !initialize_blas()) {
+        lanes > (WORKSPACE_LIMIT - weights) / ROW_TILE / POSITION_TILE) {
         return REDWOOD_ERROR;
     }
     *scratch = (weights + lanes * ROW_TILE * POSITION_TILE) * sizeof(float);
     return REDWOOD_OK;
-}
-
-typedef void (*Sgemm)(int, int, int, int, int, int, float, const float *, int,
-                      const float *, int, float, float *, int);
-static Sgemm sgemm;
-#ifdef __APPLE__
-typedef unsigned (*GetThreading)(void);
-typedef int (*SetThreading)(unsigned);
-static GetThreading get_threading;
-static SetThreading set_threading;
-#endif
-static atomic_uint blas_state = 0;
-
-static bool initialize_blas(void) {
-    if (atomic_load_explicit(&blas_state, memory_order_acquire) == 2) {
-        return sgemm != NULL;
-    }
-    unsigned expected = 0;
-    if (atomic_compare_exchange_strong_explicit(&blas_state, &expected, 1,
-                                                memory_order_acq_rel, memory_order_acquire)) {
-#ifdef _WIN32
-        static const char *const names[] = {"libopenblas.dll", "openblas.dll"};
-        for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); ++i) {
-            HMODULE library = LoadLibraryA(names[i]);
-            if (library != NULL) {
-                FARPROC address = GetProcAddress(library, "cblas_sgemm");
-                if (address != NULL) {
-                    _Static_assert(sizeof(sgemm) == sizeof(address), "function pointer size");
-                    memcpy(&sgemm, &address, sizeof(sgemm));
-#ifdef __APPLE__
-                    void *getter = dlsym(library, "BLASGetThreading");
-                    void *setter = dlsym(library, "BLASSetThreading");
-                    if (getter != NULL && setter != NULL) {
-                        memcpy(&get_threading, &getter, sizeof(get_threading));
-                        memcpy(&set_threading, &setter, sizeof(set_threading));
-                    }
-#endif
-                    break;
-                }
-                FreeLibrary(library);
-            }
-        }
-#else
-#ifdef __APPLE__
-        static const char *const names[] = {"/System/Library/Frameworks/Accelerate.framework/Accelerate"};
-#else
-        static const char *const names[] = {"libopenblas.so.0", "libopenblas.so"};
-#endif
-        for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); ++i) {
-            void *library = dlopen(names[i], RTLD_LOCAL | RTLD_LAZY);
-            if (library != NULL) {
-                void *address = dlsym(library, "cblas_sgemm");
-                if (address != NULL) {
-                    _Static_assert(sizeof(sgemm) == sizeof(address), "function pointer size");
-                    memcpy(&sgemm, &address, sizeof(sgemm));
-#ifdef __APPLE__
-                    void *getter = dlsym(library, "BLASGetThreading");
-                    void *setter = dlsym(library, "BLASSetThreading");
-                    if (getter != NULL && setter != NULL) {
-                        memcpy(&get_threading, &getter, sizeof(get_threading));
-                        memcpy(&set_threading, &setter, sizeof(set_threading));
-                    }
-#endif
-                    break;
-                }
-                dlclose(library);
-            }
-        }
-#endif
-        atomic_store_explicit(&blas_state, 2, memory_order_release);
-    } else {
-        while (atomic_load_explicit(&blas_state, memory_order_acquire) != 2) {
-            atomic_signal_fence(memory_order_acquire);
-        }
-    }
-    return sgemm != NULL;
 }
 
 static float load(const void *data, size_t index, uint32_t dtype) {
@@ -275,6 +191,7 @@ static RedwoodStatus initialize_output(const Task *task, size_t first, size_t ro
 #ifdef __APPLE__
 /* Keep the overlapping tail on the same worker as its next input block. */
 static RedwoodStatus upsample(const Task *task, size_t lane, size_t lanes) {
+    const RedwoodBlas *blas = redwood_blas(task->context);
     const Parameters *p = task->p;
     size_t length = p->input_shape[0], stride = p->stride[0], width = p->kernel[0];
     size_t columns = p->outputs * width;
@@ -302,9 +219,9 @@ static RedwoodStatus upsample(const Task *task, size_t lane, size_t lanes) {
                 return REDWOOD_CANCELLED;
             }
             size_t n = length - first < positions ? length - first : positions;
-            sgemm(101, 112, 111, (int)n, (int)panel, (int)p->channels, 1.0f,
-                  task->input + first, (int)length, task->packed + output * width, (int)columns,
-                  0.0f, partial, (int)panel);
+            blas->sgemm(101, 112, 111, (int)n, (int)panel, (int)p->channels, 1.0f,
+                        task->input + first, (int)length, task->packed + output * width, (int)columns,
+                        0.0f, partial, (int)panel);
             for (size_t row = 0; row < rows; ++row) {
                 float bias = load(task->bias, output + row, p->bias_dtype);
                 float *target = task->output + (output + row) * p->output_shape[0] + first * stride;
@@ -331,13 +248,14 @@ static RedwoodStatus upsample(const Task *task, size_t lane, size_t lanes) {
 static RedwoodStatus upsample_lane(void *opaque, size_t lane, size_t worker) {
     (void)worker;
     const Task *task = opaque;
-    unsigned previous = get_threading();
-    if (previous != 1 && set_threading(1) != 0) {
+    const RedwoodBlas *blas = redwood_blas(task->context);
+    unsigned previous = blas->get_threading();
+    if (previous != 1 && blas->set_threading(1) != 0) {
         return REDWOOD_ERROR;
     }
     RedwoodStatus status = upsample(task, lane, task->count);
     if (previous != 1) {
-        (void)set_threading(previous);
+        (void)blas->set_threading(previous);
     }
     return status;
 }
@@ -346,6 +264,7 @@ static RedwoodStatus upsample_lane(void *opaque, size_t lane, size_t worker) {
 static RedwoodStatus convolve_impl(void *opaque, size_t lane, size_t worker) {
     (void)worker;
     const Task *task = opaque;
+    const RedwoodBlas *blas = redwood_blas(task->context);
     const Parameters *p = task->p;
     size_t input_length = p->input_shape[0], output_length = p->output_shape[0], stride = p->stride[0];
     float *partial = task->partials + lane * ROW_TILE * POSITION_TILE;
@@ -384,10 +303,10 @@ static RedwoodStatus convolve_impl(void *opaque, size_t lane, size_t worker) {
                         return REDWOOD_CANCELLED;
                     }
                     size_t width = task->input_group - k < REDUCTION_TILE ? task->input_group - k : REDUCTION_TILE;
-                    sgemm(101, 111, 111, (int)m, (int)n, (int)width, 1.0f,
-                          task->packed + (offset * p->outputs + output) * task->input_group + k, (int)task->input_group,
-                          task->input + (group * task->input_group + k) * input_length + first, (int)input_length,
-                          k == 0 ? 0.0f : 1.0f, partial, POSITION_TILE);
+                    blas->sgemm(101, 111, 111, (int)m, (int)n, (int)width, 1.0f,
+                                task->packed + (offset * p->outputs + output) * task->input_group + k, (int)task->input_group,
+                                task->input + (group * task->input_group + k) * input_length + first, (int)input_length,
+                                k == 0 ? 0.0f : 1.0f, partial, POSITION_TILE);
                 }
                 for (size_t row = 0; row < m; ++row) {
                     if ((row & 3) == 0 && task->context->is_cancelled(task->context->cancellation_context)) {
@@ -411,11 +330,13 @@ static RedwoodStatus convolve_impl(void *opaque, size_t lane, size_t worker) {
 
 static RedwoodStatus convolve(void *opaque, size_t index, size_t worker) {
 #ifdef __APPLE__
-    if (get_threading != NULL && set_threading != NULL) {
-        unsigned previous = get_threading();
-        if (previous != 1 && set_threading(1) == 0) {
+    const Task *task = opaque;
+    const RedwoodBlas *blas = redwood_blas(task->context);
+    if (blas->get_threading != NULL && blas->set_threading != NULL) {
+        unsigned previous = blas->get_threading();
+        if (previous != 1 && blas->set_threading(1) == 0) {
             RedwoodStatus status = convolve_impl(opaque, index, worker);
-            (void)set_threading(previous);
+            (void)blas->set_threading(previous);
             return status;
         }
     }
@@ -434,9 +355,6 @@ REDWOOD_KERNEL RedwoodStatus redwood_scalar_conv_transpose_bias_blas(void *const
             return REDWOOD_OK;
         }
     }
-    if (!initialize_blas()) {
-        return REDWOOD_ERROR;
-    }
     Task task = {(float *)outputs[0], (const float *)inputs[0], inputs[1], inputs[2],
                  (float *)scratch, NULL, p, p->channels / p->groups, p->outputs / p->groups, 0, 0, 0, 0, context};
     task.phases = p->stride[0] < p->output_shape[0] ? p->stride[0] : p->output_shape[0];
@@ -446,7 +364,8 @@ REDWOOD_KERNEL RedwoodStatus redwood_scalar_conv_transpose_bias_blas(void *const
     size_t weights = p->outputs * task.input_group * p->kernel[0];
     task.partials = task.packed + weights;
 #ifdef __APPLE__
-    if (get_threading && set_threading &&
+    const RedwoodBlas *blas = redwood_blas(context);
+    if (blas->get_threading && blas->set_threading &&
         p->groups == 1 && p->input_shape[0] && p->channels <= REDUCTION_TILE &&
         p->weight_dtype == REDWOOD_BF16 && p->kernel[0] == 2 * p->stride[0] &&
         p->kernel[0] <= 32 && !p->padding[0] && !p->output_padding[0] && p->dilation[0] == 1) {

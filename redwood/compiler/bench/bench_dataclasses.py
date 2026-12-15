@@ -6,6 +6,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Literal
 
 from ...rdl.core.types import DType
+from ..kernels.kernel_dataclasses import _Backend
 
 if TYPE_CHECKING:
     import numpy as np
@@ -41,6 +42,7 @@ class _Invocation:
     parameters: dict[str, _ConcreteParameter]
     inputs: tuple[bytes | _BenchmarkInput, ...]
     outputs: tuple[_BenchmarkOutput, ...]
+    backend: _Backend
     threads: int = 1
 
 

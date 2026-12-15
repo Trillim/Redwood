@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from collections.abc import Hashable
+from contextlib import ExitStack
 from math import prod
 from pathlib import Path
 from statistics import mean
@@ -29,8 +30,8 @@ from ..artifacts.artifact_dataclasses import _JSON
 from ..artifacts.parameters import _requirements
 from ..compiler_dataclasses import _Inference, _ShapeExpression
 from ..compiler_pydantic_models import _CompileRequest
-from ..kernels.build import _build_cpu
-from ..kernels.kernel_dataclasses import _ParameterValue
+from ..kernels.build import _build_harness
+from ..kernels.kernel_dataclasses import _Backend, _ParameterValue
 from ..passes.match import _shape_rewriter
 from ..passes.passes_dataclasses import _KernelMatch, _MatchSet, _Selection
 from ..passes.select import _INTRINSICS, _anchors, _greedy, _specialization
@@ -419,6 +420,7 @@ def _invocation(
         parameters,
         tuple(inputs),
         tuple(outputs),
+        candidate.kernel.backend,
         state.request.threads,
     ), descriptions
 
@@ -608,7 +610,7 @@ def _region_seconds(
     references: _MatchSet,
     point: int,
     state: _TuningState,
-    harness: Path,
+    harness: dict[_Backend, Path],
     fixtures: dict[tuple[Tensor, str], bytes | _BenchmarkInput],
     deadline: float,
     result: _Tuning,
@@ -653,7 +655,7 @@ def _improve(
     graph: Graph,
     matches: _MatchSet,
     state: _TuningState,
-    harness: Path,
+    harness: dict[_Backend, Path],
     result: _Tuning,
     *,
     high: bool,
@@ -805,7 +807,11 @@ def _tune(
         np.random.default_rng(0),
         views=frozenset(matches.views),
     )
-    with _build_cpu() as harness:
+    with ExitStack() as stack:
+        cpu = stack.enter_context(_build_harness("cpu"))
+        harness: dict[_Backend, Path] = {"scalar": cpu, request.backend: cpu}
+        if request.backend == "metal":
+            harness["metal"] = stack.enter_context(_build_harness("metal"))
         _improve(
             graph, structural, state, harness, result, high=False, seconds=_LOW_SECONDS
         )

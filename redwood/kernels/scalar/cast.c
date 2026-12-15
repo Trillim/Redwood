@@ -1,9 +1,6 @@
 #include "common.h"
 #include <math.h>
 #include <string.h>
-#ifdef __ARM_NEON
-#include <arm_neon.h>
-#endif
 
 static inline float redwood_packed_round_even(float value) {
     float integer;
@@ -370,13 +367,9 @@ static inline RedwoodStatus redwood_convert(RedwoodValue input, uint32_t from, u
         if (!isfinite(input.f)) {
             return REDWOOD_ERROR;
         }
-        size_t bits = redwood_itemsize(to) * 8;
-        long double modulus = ldexpl(1.0L, (int)bits);
-        long double value = fmodl(truncl((long double)input.f), modulus);
-        if (value < 0.0L) {
-            value += modulus;
-        }
-        output->u = (uint64_t)value;
+        // Negate after conversion so adding 2^64 cannot round away the low bits.
+        uint64_t magnitude = (uint64_t)fmodf(fabsf(input.f), 0x1p64f);
+        output->u = input.f < 0.0f ? -magnitude : magnitude;
     } else {
         output->u = input.u;
     }
@@ -397,7 +390,7 @@ static inline RedwoodStatus redwood_cast_requirements(const void *parameters, si
         p->output_rows > SIZE_MAX / p->output_columns ||
         p->count != p->output_rows * p->output_columns ||
         !redwood_span(p->rank, p->shape, p->strides, &span) ||
-        span > p->source_rows * p->source_columns ||
+        !span || span > p->source_rows * p->source_columns ||
         p->source_offset > p->source_rows * p->source_columns - span ||
         !redwood_packed_payload_size(p->source_rows, p->source_columns, p->input_dtype, &inputs[0]) ||
         !redwood_packed_payload_size(p->output_rows, p->output_columns, p->output_dtype, &outputs[0])) {
@@ -482,29 +475,15 @@ static bool dense_layout(const RedwoodCastParameters *p, size_t *rows, size_t *c
 }
 
 static inline void cast_dense_run(uint8_t *output, const uint8_t *input, size_t count, bool narrow) {
-    size_t i = 0;
     if (narrow) {
-#ifdef __ARM_NEON
-        for (; count - i >= 4; i += 4) {
-            uint32x4_t bits = vreinterpretq_u32_u8(vld1q_u8(input + i * 4));
-            uint32x4_t upper = vshrq_n_u32(bits, 16);
-            uint32x4_t nan = vcgtq_u32(vandq_u32(bits, vdupq_n_u32(0x7fffffff)),
-                                       vdupq_n_u32(0x7f800000));
-            uint32x4_t bias = vaddq_u32(vdupq_n_u32(0x7fff), vandq_u32(upper, vdupq_n_u32(1)));
-            uint32x4_t rounded = vshrq_n_u32(vaddq_u32(bits, bias), 16);
-            uint32x4_t quiet = vorrq_u32(upper, vdupq_n_u32(64));
-            uint16x4_t result = vmovn_u32(vbslq_u32(nan, quiet, rounded));
-            vst1_u8(output + i * 2, vreinterpret_u8_u16(result));
-        }
-#endif
-        for (; i < count; ++i) {
+        for (size_t i = 0; i < count; ++i) {
             float value;
             memcpy(&value, input + i * sizeof(value), sizeof(value));
             uint16_t bits = redwood_to_bf16(value);
             memcpy(output + i * sizeof(bits), &bits, sizeof(bits));
         }
     } else {
-        for (; i < count; ++i) {
+        for (size_t i = 0; i < count; ++i) {
             uint16_t bits;
             memcpy(&bits, input + i * sizeof(bits), sizeof(bits));
             uint32_t value = (uint32_t)bits << 16;

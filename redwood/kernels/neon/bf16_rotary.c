@@ -2,13 +2,6 @@
 #include <arm_neon.h>
 #include <math.h>
 
-#if defined(__APPLE__) && defined(__aarch64__)
-/* AArch64 NEON is baseline; the macOS catalog does not read CPU feature flags. */
-#define REDWOOD_NEON_REQUIRED UINT64_C(0)
-#else
-#define REDWOOD_NEON_REQUIRED REDWOOD_CAP_NEON
-#endif
-
 typedef struct {
     size_t tokens, heads, dim, rotary_dim;
     float frequency_step;
@@ -244,7 +237,7 @@ REDWOOD_KERNEL const RedwoodParameterSchema *redwood_neon_bf16_rotary_parameters
 
 REDWOOD_KERNEL const RedwoodCapabilities *redwood_neon_bf16_rotary_capabilities(void) {
     static const RedwoodCapabilities capabilities = {
-        REDWOOD_KERNEL_ABI_VERSION, REDWOOD_NEON_REQUIRED | REDWOOD_CAP_LIBM
+        REDWOOD_KERNEL_ABI_VERSION, REDWOOD_CAP_NEON | REDWOOD_CAP_LIBM
     };
     return &capabilities;
 }

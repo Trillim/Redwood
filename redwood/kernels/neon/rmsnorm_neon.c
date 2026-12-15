@@ -3,13 +3,6 @@
 #include <math.h>
 #include <string.h>
 
-#if defined(__APPLE__) && defined(__aarch64__)
-/* AArch64 NEON is baseline; the macOS catalog does not read CPU feature flags. */
-#define REDWOOD_NEON_REQUIRED UINT64_C(0)
-#else
-#define REDWOOD_NEON_REQUIRED REDWOOD_CAP_NEON
-#endif
-
 
 static inline float32x4_t load4(const void *data, size_t index, uint32_t dtype) {
     if (dtype == REDWOOD_FP32) {
@@ -594,6 +587,6 @@ REDWOOD_KERNEL const RedwoodParameterSchema *redwood_neon_rmsnorm_parameters(voi
 }
 
 REDWOOD_KERNEL const RedwoodCapabilities *redwood_neon_rmsnorm_capabilities(void) {
-    static const RedwoodCapabilities capabilities = {REDWOOD_KERNEL_ABI_VERSION, REDWOOD_NEON_REQUIRED | REDWOOD_CAP_LIBM};
+    static const RedwoodCapabilities capabilities = {REDWOOD_KERNEL_ABI_VERSION, REDWOOD_CAP_NEON | REDWOOD_CAP_LIBM};
     return &capabilities;
 }

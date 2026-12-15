@@ -199,6 +199,6 @@ REDWOOD_KERNEL const RedwoodParameterSchema *redwood_neon_routed_bias_add_parame
 }
 
 REDWOOD_KERNEL const RedwoodCapabilities *redwood_neon_routed_bias_add_capabilities(void) {
-    static const RedwoodCapabilities capabilities = {REDWOOD_KERNEL_ABI_VERSION, 0};
+    static const RedwoodCapabilities capabilities = {REDWOOD_KERNEL_ABI_VERSION, REDWOOD_CAP_NEON};
     return &capabilities;
 }

@@ -1,19 +1,16 @@
 #include "common.h"
 #include <immintrin.h>
-#if defined(__clang__)
-#pragma clang attribute push(__attribute__((target("avx2"))), apply_to = function)
-#elif defined(__GNUC__)
-#pragma GCC target("avx2")
-#endif
+
+#define REDWOOD_AVX2 __attribute__((target("avx2")))
 
 #include <math.h>
 
-static inline float sum8(__m256 value) {
+REDWOOD_AVX2 static inline float sum8(__m256 value) {
     __m128 sum = _mm_add_ps(_mm256_castps256_ps128(value), _mm256_extractf128_ps(value, 1));
     sum = _mm_hadd_ps(sum,sum);
     return _mm_cvtss_f32(_mm_hadd_ps(sum,sum));
 }
-static inline __m256 exp_negative(__m256 original) {
+REDWOOD_AVX2 static inline __m256 exp_negative(__m256 original) {
     __m256 x = _mm256_max_ps(_mm256_set1_ps(-104.0f), _mm256_min_ps(original, _mm256_set1_ps(0.0f)));
     __m256 exponent = _mm256_floor_ps(_mm256_add_ps(_mm256_set1_ps(0.5f), _mm256_mul_ps(x, _mm256_set1_ps(1.4426950408889634f))));
     __m256 r = _mm256_sub_ps(x, _mm256_mul_ps(exponent, _mm256_set1_ps(0.693359375f)));
@@ -74,7 +71,7 @@ typedef struct {
     const RedwoodKernelContext *context;
 } RedwoodAttentionTask;
 
-static inline __m256 load8(const void *data, size_t index, uint32_t dtype) {
+REDWOOD_AVX2 static inline __m256 load8(const void *data, size_t index, uint32_t dtype) {
     if (dtype == REDWOOD_FP32) return _mm256_loadu_ps((const float *)data + index);
     if (dtype == REDWOOD_BF16) {
         __m128i bits = _mm_loadu_si128((const __m128i *)((const uint16_t *)data + index));
@@ -164,7 +161,7 @@ static RedwoodStatus redwood_attention_requirements(
     return REDWOOD_OK;
 }
 
-static RedwoodStatus attend_tile(const RedwoodAttentionTask *task, size_t index, size_t slot) {
+REDWOOD_AVX2 static RedwoodStatus attend_tile(const RedwoodAttentionTask *task, size_t index, size_t slot) {
     const RedwoodAttentionParameters *p = task->parameters;
     const RedwoodKernelContext *context = task->context;
     size_t groups = query_groups(p);
@@ -365,7 +362,7 @@ static RedwoodStatus attend_tile(const RedwoodAttentionTask *task, size_t index,
     return REDWOOD_OK;
 }
 
-static RedwoodStatus attend(void *opaque, size_t slot, size_t worker) {
+REDWOOD_AVX2 static RedwoodStatus attend(void *opaque, size_t slot, size_t worker) {
     (void)worker;
     const RedwoodAttentionTask *task = opaque;
     const RedwoodAttentionParameters *p = task->parameters;
@@ -385,7 +382,7 @@ static RedwoodStatus attend(void *opaque, size_t slot, size_t worker) {
     return REDWOOD_OK;
 }
 
-REDWOOD_KERNEL RedwoodStatus redwood_x86_attention_tiled(
+REDWOOD_AVX2 REDWOOD_KERNEL RedwoodStatus redwood_x86_attention_tiled(
     void *const *outputs, const void *const *inputs, void *scratch,
     const void *parameters, const RedwoodKernelContext *context
 ) {
@@ -449,7 +446,3 @@ REDWOOD_KERNEL const RedwoodCapabilities *redwood_x86_attention_tiled_capabiliti
     static const RedwoodCapabilities capabilities = {REDWOOD_KERNEL_ABI_VERSION, REDWOOD_CAP_X86_AVX2 | REDWOOD_CAP_LIBM};
     return &capabilities;
 }
-
-#if defined(__clang__)
-#pragma clang attribute pop
-#endif

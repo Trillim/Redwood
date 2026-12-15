@@ -1,18 +1,5 @@
-#if defined(__linux__) && defined(__x86_64__) && (defined(__clang__) ? __clang_major__ >= 14 : __GNUC__ >= 12)
-#ifndef _GNU_SOURCE
-#define _GNU_SOURCE
-#endif
-#include <asm/prctl.h>
-#include <sys/syscall.h>
-#include <unistd.h>
-#if defined(ARCH_REQ_XCOMP_PERM) && defined(ARCH_GET_XCOMP_PERM)
-#define HAVE_AMX_BF16 1
-#endif
-#endif
 #include "common.h"
-#include <cpuid.h>
 #include <immintrin.h>
-#define FAST __attribute__((target("avx2,fma,f16c")))
 #define WIDE __attribute__((target("avx2,fma")))
 typedef struct {
     size_t batches;
@@ -44,14 +31,9 @@ typedef struct {
     size_t tile_width;
 } Task;
 
-enum { AM = 384, AN = 512, AK = 192, MAX_LANES = 16 };
+enum { MAX_LANES = 16 };
 enum { PACK_ROWS = 48, PACK_COLS = 256, PACK_DEPTH = 384 };
-typedef union {
-    struct {
-        float c[AM * AN];
-        uint8_t b[AN * AK * 2];
-        uint16_t a[3 * AM * AK];
-    };
+typedef struct {
     float packed[PACK_COLS * PACK_DEPTH];
 } MixedPanel;
 
@@ -95,10 +77,9 @@ static RedwoodStatus requirements(const void *parameters, size_t *inputs, size_t
     outputs[0] = p->m * p->n * redwood_itemsize(p->out_dtype);
     return REDWOOD_OK;
 }
-FAST static inline __attribute__((always_inline)) __m256 load8(const void *data, size_t index, uint32_t dtype) {
+WIDE static inline __attribute__((always_inline)) __m256 load8(const void *data, size_t index, uint32_t dtype) {
     if (dtype == REDWOOD_FP32) return _mm256_loadu_ps((const float *)data + index);
     __m128i v = _mm_loadu_si128((const __m128i *)((const uint16_t *)data + index));
-    if (dtype == REDWOOD_FP16) return _mm256_cvtph_ps(v);
     return _mm256_castsi256_ps(_mm256_slli_epi32(_mm256_cvtepu16_epi32(v), 16));
 }
 WIDE static float sum8(__m256 v) {
@@ -116,13 +97,12 @@ WIDE static inline __m256 load_bf16(const uint16_t *data) {
 }
 
 WIDE static inline __attribute__((always_inline)) RedwoodStatus decode_blocks(
-    const Task *task, size_t first, size_t end, bool fp32_input, bool staged
+    const Task *task, size_t first, size_t end, bool fp32_input
 ) {
     const RedwoodMatmulParameters *p = task->p;
     const uint16_t *weights = task->weight;
     const size_t width = p->k;
-    // Sapphire Rapids benefits from a shorter prefetch distance than Zen 4.
-    size_t distance = width >= 2048 && __builtin_cpu_is("intel") ? 512 : width;
+    size_t distance = width;
     if (fp32_input && distance > 1792) distance = 1792;
     for (size_t col = first; col < end; col += 4) {
         __m256 sums[4] = {0};
@@ -131,26 +111,12 @@ WIDE static inline __attribute__((always_inline)) RedwoodStatus decode_blocks(
             if (task->context->is_cancelled(task->context->cancellation_context)) return REDWOOD_CANCELLED;
             size_t stop = width - start < 4096 ? width : start + 4096;
             for (size_t k = start; k < stop; k += 32) {
-                if (staged) {
-                    if (p->n - col >= 8) {
-                        // Prefetch farther into the cache hierarchy before requesting each line in L1.
-                        for (size_t i = 0; i < 4; ++i) {
-                            _mm_prefetch((const char *)(w + i * width + k + 1024), _MM_HINT_T2);
-                        }
-                        size_t ahead = k + distance;
-                        if (ahead >= width) ahead += 3 * width;
-                        for (size_t i = 0; i < 4; ++i) {
-                            _mm_prefetch((const char *)(w + i * width + ahead), _MM_HINT_T0);
-                        }
-                    }
-                } else {
-                    // Continue each stream at the corresponding column in the next group.
-                    size_t ahead = k + distance;
-                    if (ahead < width || p->n - col >= 8) {
-                        if (ahead >= width) ahead += 3 * width;
-                        for (size_t i = 0; i < 4; ++i) {
-                            _mm_prefetch((const char *)(w + i * width + ahead), _MM_HINT_T2);
-                        }
+                // Continue each stream at the corresponding column in the next group.
+                size_t ahead = k + distance;
+                if (ahead < width || p->n - col >= 8) {
+                    if (ahead >= width) ahead += 3 * width;
+                    for (size_t i = 0; i < 4; ++i) {
+                        _mm_prefetch((const char *)(w + i * width + ahead), _MM_HINT_T2);
                     }
                 }
                 for (size_t j = 0; j < 32; j += 8) {
@@ -178,10 +144,7 @@ WIDE static RedwoodStatus decode_bf16(void *opaque, size_t tile, size_t worker) 
     size_t end = p->n - first < task->tile_width ? p->n : first + task->tile_width;
     bool fp32_input = p->a_dtype == REDWOOD_FP32;
     if (p->k % 32 == 0 && p->n % 4 == 0) {
-        if (fp32_input && p->k >= 8192 && __builtin_cpu_is("intel")) {
-            return decode_blocks(task, first, end, true, true);
-        }
-        return fp32_input ? decode_blocks(task, first, end, true, false) : decode_blocks(task, first, end, false, false);
+        return fp32_input ? decode_blocks(task, first, end, true) : decode_blocks(task, first, end, false);
     }
     const uint16_t *weights = task->weight;
     for (size_t column = first; column < end;) {
@@ -218,7 +181,7 @@ WIDE static RedwoodStatus decode_bf16(void *opaque, size_t tile, size_t worker) 
     return task->context->is_cancelled(task->context->cancellation_context) ? REDWOOD_CANCELLED : REDWOOD_OK;
 }
 
-FAST static inline __attribute__((always_inline)) RedwoodStatus project_rows(
+WIDE static inline __attribute__((always_inline)) RedwoodStatus project_rows(
     const Task *t, size_t row, size_t rows, size_t first, size_t end,
     uint32_t input_type, uint32_t weight_type) {
     const RedwoodMatmulParameters *p = t->p;
@@ -265,7 +228,7 @@ FAST static inline __attribute__((always_inline)) RedwoodStatus project_rows(
     return REDWOOD_OK;
 }
 
-FAST static RedwoodStatus decode_fp32(void *opaque, size_t tile, size_t worker) {
+WIDE static RedwoodStatus decode_fp32(void *opaque, size_t tile, size_t worker) {
     (void)worker;
     const Task *task = opaque;
     const RedwoodMatmulParameters *p = task->p;
@@ -301,7 +264,7 @@ FAST static RedwoodStatus decode_fp32(void *opaque, size_t tile, size_t worker) 
 
 enum { PREFILL_COLUMNS = 48 };
 
-FAST static RedwoodStatus prefill(void *opaque, size_t tile, size_t worker) {
+WIDE static RedwoodStatus prefill(void *opaque, size_t tile, size_t worker) {
     (void)worker;
     const Task *t = opaque;
     const RedwoodMatmulParameters *p = t->p;
@@ -346,7 +309,7 @@ FAST static RedwoodStatus prefill(void *opaque, size_t tile, size_t worker) {
     return project_rows(t, row, 4, column, end, REDWOOD_FP32, REDWOOD_BF16);
 }
 
-FAST static RedwoodStatus project(void *opaque, size_t tile, size_t worker) {
+WIDE static RedwoodStatus project(void *opaque, size_t tile, size_t worker) {
     (void)worker;
     const Task *t = opaque;
     const RedwoodMatmulParameters *p = t->p;
@@ -368,6 +331,7 @@ FAST static RedwoodStatus project(void *opaque, size_t tile, size_t worker) {
     }
     return project_rows(t, row, rows, first, end, p->a_dtype, p->b_dtype);
 }
+
 static RedwoodStatus portable(void *opaque, size_t tile, size_t worker) {
     (void)worker;
     const Task *t = opaque;
@@ -385,182 +349,6 @@ static RedwoodStatus portable(void *opaque, size_t tile, size_t worker) {
     }
     return REDWOOD_OK;
 }
-
-#ifdef HAVE_AMX_BF16
-// Tile data is an opt-in extended register state on Linux.
-static bool tiles_available(void) {
-    unsigned a, b, c, d;
-    const unsigned features = (1u << 24) | (1u << 22);
-    if (!__get_cpuid_count(7, 0, &a, &b, &c, &d) || (d & features) != features) return false;
-    if (!__get_cpuid(1, &a, &b, &c, &d) || !(c & bit_OSXSAVE)) return false;
-    unsigned long state;
-    if (syscall(SYS_arch_prctl, ARCH_GET_XCOMP_PERM, &state) != 0) return false;
-    return (state & (1ul << 18)) || syscall(SYS_arch_prctl, ARCH_REQ_XCOMP_PERM, 18) == 0;
-}
-
-// A tile row holds the same adjacent pair of BF16 weights from each output column.
-WIDE static void transpose_pairs(const uint8_t *w, size_t stride, uint8_t *dest) {
-    __m256i a[8], b[8];
-    for (size_t i = 0; i < 8; ++i)
-        a[i] = _mm256_loadu_si256((const __m256i *)(w + i * stride));
-    for (size_t i = 0; i < 8; i += 2) {
-        b[i] = _mm256_unpacklo_epi32(a[i], a[i + 1]);
-        b[i + 1] = _mm256_unpackhi_epi32(a[i], a[i + 1]);
-    }
-    for (size_t i = 0; i < 8; i += 4) {
-        a[i] = _mm256_unpacklo_epi64(b[i], b[i + 2]);
-        a[i + 1] = _mm256_unpackhi_epi64(b[i], b[i + 2]);
-        a[i + 2] = _mm256_unpacklo_epi64(b[i + 1], b[i + 3]);
-        a[i + 3] = _mm256_unpackhi_epi64(b[i + 1], b[i + 3]);
-    }
-    for (size_t i = 0; i < 4; ++i) {
-        _mm256_storeu_si256((__m256i *)(dest + i * 128), _mm256_permute2x128_si256(a[i], a[i + 4], 0x20));
-        _mm256_storeu_si256((__m256i *)(dest + (i + 4) * 128), _mm256_permute2x128_si256(a[i], a[i + 4], 0x31));
-    }
-}
-
-WIDE static inline __m128i high_bits(__m256 x) {
-    __m256i v = _mm256_srli_epi32(_mm256_castps_si256(x), 16);
-    return _mm_packus_epi32(_mm256_castsi256_si128(v), _mm256_extracti128_si256(v, 1));
-}
-
-// Truncate the leading byte of significand at a time. Three BF16 parts retain all 24 FP32 bits.
-WIDE static bool pack_fp32(const float *x, size_t rows, size_t stride, size_t length, uint16_t *a) {
-    const __m256 mask = _mm256_castsi256_ps(_mm256_set1_epi32(-65536));
-    __m256i rejected = _mm256_setzero_si256();
-    for (size_t row = 0; row < rows; ++row) {
-        for (size_t k = 0; k < length; k += 8) {
-            __m256 v = _mm256_loadu_ps(x + row * stride + k);
-            __m256i bits = _mm256_and_si256(_mm256_castps_si256(v), _mm256_set1_epi32(0x7fffffff));
-            // Reject nonzero values with exponents below -103 to avoid subnormal parts.
-            // Biasing wraps Inf and NaN into the same signed comparison.
-            __m256i biased = _mm256_add_epi32(bits, _mm256_set1_epi32(1 << 23));
-            __m256i bad = _mm256_cmpgt_epi32(_mm256_set1_epi32(25 << 23), biased);
-            rejected = _mm256_or_si256(rejected, _mm256_and_si256(bad, bits));
-            // Keep each group of three tile rows contiguous for AMX loads.
-            uint16_t *target = a + row * AK * 3 + k / 32 * 96 + k % 32;
-            for (size_t part = 0; part < 3; ++part) {
-                _mm_storeu_si128((__m128i *)(target + part * 32), high_bits(v));
-                v = _mm256_sub_ps(v, _mm256_and_ps(v, mask));
-            }
-        }
-    }
-    if (!_mm256_testz_si256(rejected, rejected)) return false;
-    if (rows % 32) {
-        memset(a + rows * AK * 3, 0, (32 - rows % 32) * AK * 6);
-    }
-    return true;
-}
-
-__attribute__((target("amx-tile,amx-bf16")))
-static void mixed_panel(const uint16_t *a, const uint8_t *b, float *out, size_t rows, size_t n,
-                        size_t depth, size_t length) {
-    static const struct {
-        uint8_t palette, reserved[15];
-        uint16_t columns[16];
-        uint8_t rows[16];
-    } config = {1, {0}, {64, 64, 64, 64, 64, 64, 64, 64}, {16, 16, 16, 16, 16, 16, 16, 16}};
-    // Keep four result tiles live while reusing each weight pair across all three parts.
-    _tile_loadconfig(&config);
-    for (size_t i = 0; i < rows; i += 32) {
-        for (size_t j = 0; j < n; j += 32) {
-            float *c = out + i * AN + j;
-            if (!depth) {
-                _tile_zero(0);
-                _tile_zero(1);
-                _tile_zero(2);
-                _tile_zero(3);
-            } else {
-                _tile_loadd(0, c, AN * 4);
-                _tile_loadd(1, c + 16, AN * 4);
-                _tile_loadd(2, c + 16 * AN, AN * 4);
-                _tile_loadd(3, c + 16 * AN + 16, AN * 4);
-            }
-            for (size_t t = 0; t < length; t += 32) {
-                const uint8_t *w = b + j * length * 2 + t * 64;
-                _tile_loadd(6, w, 128);
-                _tile_loadd(7, w + 64, 128);
-                for (size_t part = 0; part < 3; ++part) {
-                    const uint16_t *x = a + (i * AK + t) * 3 + part * 32;
-                    _tile_loadd(4, x, AK * 6);
-                    _tile_loadd(5, x + 16 * AK * 3, AK * 6);
-                    _tile_dpbf16ps(0, 4, 6);
-                    _tile_dpbf16ps(1, 4, 7);
-                    _tile_dpbf16ps(2, 5, 6);
-                    _tile_dpbf16ps(3, 5, 7);
-                }
-            }
-            _tile_stored(0, c, AN * 4);
-            _tile_stored(1, c + 16, AN * 4);
-            _tile_stored(2, c + 16 * AN, AN * 4);
-            _tile_stored(3, c + 16 * AN + 16, AN * 4);
-        }
-    }
-    _tile_release();
-}
-
-// AMX flushes subnormals. Keep exceptional values on the vector reduction path.
-WIDE static bool tile_inputs(const uint8_t *data, size_t width) {
-    __m256i rejected = _mm256_setzero_si256();
-    for (size_t i = 0; i < width; i += 16) {
-        __m256i bits = _mm256_loadu_si256((const __m256i *)(data + i * 2));
-        __m256i mag = _mm256_and_si256(bits, _mm256_set1_epi16(0x7fff));
-        // Adding 128 wraps exponent 255 to negative. Ignore both signed zeros.
-        __m256i biased = _mm256_add_epi16(mag, _mm256_set1_epi16(128));
-        __m256i bad = _mm256_cmpgt_epi16(_mm256_set1_epi16(256), biased);
-        rejected = _mm256_or_si256(rejected, _mm256_and_si256(bad, mag));
-    }
-    return _mm256_testz_si256(rejected, rejected);
-}
-
-FAST static RedwoodStatus mixed_block(const Task *task, MixedPanel *panel, size_t row, size_t col, size_t n) {
-    const RedwoodMatmulParameters *p = task->p;
-    size_t m = p->m - row < AM ? p->m - row : AM;
-    float *c = panel->c;
-    uint8_t *b = panel->b;
-    uint16_t *a = panel->a;
-    for (size_t d = 0; d < p->k; d += AK) {
-        if (task->context->is_cancelled(task->context->cancellation_context)) return REDWOOD_CANCELLED;
-        const float *x = (const float *)task->input + row * p->a_row_stride + d;
-        size_t length = p->k - d < AK ? p->k - d : AK;
-        for (size_t j = 0; j < n; j += 8) {
-            const uint8_t *w = (const uint8_t *)task->weight + ((j + col) * p->b_col_stride + d) * 2;
-            uint8_t *dst = b + j / 32 * 32 * length * 2 + (j % 32) * 4;
-            for (size_t k = 0; k < length; k += 16)
-                transpose_pairs(w + k * 2, p->b_col_stride * 2, dst + k * 64);
-        }
-        if (!tile_inputs(b, n * length) || !pack_fp32(x, m, p->a_row_stride, length, a)) {
-            for (size_t i = 0; i < m; i += 4) {
-                size_t count = m - i < 4 ? m - i : 4;
-                RedwoodStatus status = project_rows(task, row + i, count, col, col + n, REDWOOD_FP32, REDWOOD_BF16);
-                if (status != REDWOOD_OK) return status;
-            }
-            return REDWOOD_OK;
-        }
-        mixed_panel(a, b, c, m, n, d, length);
-    }
-    for (size_t i = 0; i < m; ++i)
-        memcpy((float *)task->output + (row + i) * p->n + col, c + i * AN, n * 4);
-    return REDWOOD_OK;
-}
-
-static RedwoodStatus mixed_prefill(void *opaque, size_t lane, size_t worker) {
-    (void)worker;
-    const MixedTask *work = opaque;
-    const RedwoodMatmulParameters *p = work->task->p;
-    size_t blocks = p->n / 32;
-    size_t first = blocks * lane / work->lanes * 32;
-    size_t end = blocks * (lane + 1) / work->lanes * 32;
-    for (size_t col = first; col < end; col += AN) {
-        size_t n = end - col < AN ? end - col : AN;
-        for (size_t row = 0; row < p->m; row += AM) {
-            RedwoodStatus status = mixed_block(work->task, work->panels + lane, row, col, n);
-            if (status != REDWOOD_OK) return status;
-        }
-    }
-    return REDWOOD_OK;
-}
-#endif
 
 // Transpose eight columns into one half of a 16-column FP32 panel.
 WIDE static inline void pack_weights8(const uint16_t *w, size_t stride, float *b) {
@@ -654,47 +442,34 @@ REDWOOD_KERNEL RedwoodStatus redwood_x86_dense_avx2(void *const *outputs, const 
     if (context->is_cancelled(context->cancellation_context)) return REDWOOD_CANCELLED;
     if (!p->m || !p->n) return REDWOOD_OK;
     Task task = {outputs[0], inputs[0], inputs[1], p, context, 64};
-    // F16C is optional; the portable path keeps the advertised requirements
-    // sufficient.
-    unsigned eax, ebx, ecx, edx;
-    bool features = __get_cpuid(1, &eax, &ebx, &ecx, &edx);
+    if (p->a_dtype == REDWOOD_FP16 || p->b_dtype == REDWOOD_FP16) {
+        size_t tiles = p->n / 16 + (p->n % 16 != 0);
+        return context->thread_pool->run(context->thread_pool->context, p->m * tiles, portable, &task);
+    }
     bool bf16_weight_vector = p->b_dtype == REDWOOD_BF16 && p->b_col_stride == p->k &&
         (p->a_dtype == REDWOOD_BF16 || (p->a_dtype == REDWOOD_FP32 && p->out_dtype == REDWOOD_FP32));
-    if (features && p->m == 1 && p->n >= 8 && p->k >= 64 && bf16_weight_vector) {
-        // Short tiles balance mixed projections. Use longer streams with at least eight tiles per worker.
-        size_t workers = context->thread_pool->worker_count;
-        if (workers > 1 && __builtin_cpu_is("amd")) {
-            if (p->n / 4096 >= workers) task.tile_width = 512;
-            else if (p->a_dtype == REDWOOD_FP32) task.tile_width = 32;
-        }
+    if (p->m == 1 && p->n >= 8 && p->k >= 64 && bf16_weight_vector) {
         size_t tiles = p->n / task.tile_width + (p->n % task.tile_width != 0);
         return context->thread_pool->run(context->thread_pool->context, tiles, decode_bf16, &task);
     }
-    if (features && (ecx & (1u << 29))) {
-        size_t rows = p->m / 4 + (p->m % 4 != 0), tiles = p->n / 64 + (p->n % 64 != 0);
-        if (p->m == 1 && p->k >= 64 && p->k % 16 == 0 && p->b_col_stride == p->k &&
-            p->b_dtype == REDWOOD_FP32 && (p->a_dtype == REDWOOD_FP32 || p->a_dtype == REDWOOD_BF16)) {
-            return context->thread_pool->run(context->thread_pool->context, tiles, decode_fp32, &task);
-        }
-        if (p->m > 1 && p->n >= 3 && p->k >= 8 && p->k % 8 == 0 &&
-            p->a_dtype == REDWOOD_FP32 && p->b_dtype == REDWOOD_BF16 && p->out_dtype == REDWOOD_FP32) {
-            size_t lanes = mixed_lanes(p);
-            if (scratch && lanes && p->k % 64 == 0 && p->n % 32 == 0) {
-                const RedwoodThreadPool *pool = context->thread_pool;
-                if (pool->worker_count && pool->worker_count < lanes) lanes = pool->worker_count;
-                MixedTask work = {&task, scratch, lanes};
-#ifdef HAVE_AMX_BF16
-                if (tiles_available()) return pool->run(pool->context, lanes, mixed_prefill, &work);
-#endif
-                if (p->m >= 192) return pool->run(pool->context, lanes, packed_prefill, &work);
-            }
-            tiles = p->n / PREFILL_COLUMNS + (p->n % PREFILL_COLUMNS != 0);
-            return context->thread_pool->run(context->thread_pool->context, rows * tiles, prefill, &task);
-        }
-        return context->thread_pool->run(context->thread_pool->context, rows * tiles, project, &task);
+    size_t rows = p->m / 4 + (p->m % 4 != 0), tiles = p->n / 64 + (p->n % 64 != 0);
+    if (p->m == 1 && p->k >= 64 && p->k % 16 == 0 && p->b_col_stride == p->k &&
+        p->b_dtype == REDWOOD_FP32 && (p->a_dtype == REDWOOD_FP32 || p->a_dtype == REDWOOD_BF16)) {
+        return context->thread_pool->run(context->thread_pool->context, tiles, decode_fp32, &task);
     }
-    size_t tiles = p->n / 16 + (p->n % 16 != 0);
-    return context->thread_pool->run(context->thread_pool->context, p->m * tiles, portable, &task);
+    if (p->m > 1 && p->n >= 3 && p->k >= 8 && p->k % 8 == 0 &&
+        p->a_dtype == REDWOOD_FP32 && p->b_dtype == REDWOOD_BF16 && p->out_dtype == REDWOOD_FP32) {
+        size_t lanes = mixed_lanes(p);
+        if (scratch && lanes && p->k % 64 == 0 && p->n % 32 == 0) {
+            const RedwoodThreadPool *pool = context->thread_pool;
+            if (pool->worker_count && pool->worker_count < lanes) lanes = pool->worker_count;
+            MixedTask work = {&task, scratch, lanes};
+            if (p->m >= 192) return pool->run(pool->context, lanes, packed_prefill, &work);
+        }
+        tiles = p->n / PREFILL_COLUMNS + (p->n % PREFILL_COLUMNS != 0);
+        return context->thread_pool->run(context->thread_pool->context, rows * tiles, prefill, &task);
+    }
+    return context->thread_pool->run(context->thread_pool->context, rows * tiles, project, &task);
 }
 REDWOOD_KERNEL const char *redwood_x86_dense_avx2_rdl(void) {
     return "from redwood.rdl import *\n"
@@ -740,7 +515,9 @@ REDWOOD_KERNEL const RedwoodParameterSchema *redwood_x86_dense_avx2_parameters(v
 }
 
 REDWOOD_KERNEL const RedwoodCapabilities *redwood_x86_dense_avx2_capabilities(void) {
-    static const RedwoodCapabilities capabilities = {REDWOOD_KERNEL_ABI_VERSION,
-                                                     REDWOOD_CAP_X86_AVX2 | REDWOOD_CAP_X86_FMA | REDWOOD_CAP_LIBM};
-    return &capabilities;
+    static const RedwoodCapabilities caps = {
+        REDWOOD_KERNEL_ABI_VERSION,
+        REDWOOD_CAP_X86_AVX2 | REDWOOD_CAP_X86_FMA | REDWOOD_CAP_LIBM
+    };
+    return &caps;
 }

@@ -1,10 +1,6 @@
 #include "common.h"
 #include <math.h>
 
-#define USE_NEON 0
-#if USE_NEON
-#include <arm_neon.h>
-#endif
 #if defined(__clang__)
 #pragma clang fp contract(off)
 #elif defined(__GNUC__)
@@ -131,36 +127,6 @@ static RedwoodStatus rotate(void *opaque, size_t tile, size_t worker) {
         for (size_t axis = 0; axis < p->axes; ++axis) {
             size_t pairs = p->sections[axis] / 2;
             size_t pair = 0;
-#if USE_NEON
-            if (p->strides[2] == 1) {
-                for (; pairs - pair >= 4; pair += 4) {
-                    if ((pair & 63) == 0 && task->context->is_cancelled(task->context->cancellation_context)) {
-                        return REDWOOD_CANCELLED;
-                    }
-                    float32x4_t a, b;
-                    if (p->interleaved) {
-                        float32x4x2_t values = vld2q_f32(task->input + base + offset + pair * 2);
-                        a = values.val[0];
-                        b = values.val[1];
-                    } else {
-                        a = vld1q_f32(task->input + base + offset + pair);
-                        b = vld1q_f32(task->input + base + offset + pairs + pair);
-                    }
-                    float32x4_t c = vld1q_f32(cosines + offset / 2 + pair);
-                    float32x4_t s = vld1q_f32(sines + offset / 2 + pair);
-                    float32x4_t ac = vmulq_f32(a, c), bs = vmulq_f32(b, s);
-                    float32x4_t bc = vmulq_f32(b, c), as = vmulq_f32(a, s);
-                    float32x4_t first_value = vsubq_f32(ac, bs), second_value = vaddq_f32(bc, as);
-                    if (p->interleaved) {
-                        float32x4x2_t values = {{first_value, second_value}};
-                        vst2q_f32(output + offset + pair * 2, values);
-                    } else {
-                        vst1q_f32(output + offset + pair, first_value);
-                        vst1q_f32(output + offset + pairs + pair, second_value);
-                    }
-                }
-            }
-#endif
             for (; pair < pairs; ++pair) {
                 if ((pair & 63) == 0 && task->context->is_cancelled(task->context->cancellation_context)) {
                     return REDWOOD_CANCELLED;

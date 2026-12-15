@@ -1,39 +1,8 @@
 #include "common.h"
 #include <math.h>
 
-#define USE_NEON 0
-#if USE_NEON
-#include <arm_neon.h>
-#endif
-
 #define QUERY_BLOCK 4
 #define KEY_BLOCK 32
-
-#if USE_NEON
-static inline float32x4_t exp_negative(float32x4_t original) {
-    float32x4_t x = vmaxq_f32(vdupq_n_f32(-104.0f), vminq_f32(original, vdupq_n_f32(0.0f)));
-    float32x4_t exponent = vrndmq_f32(vfmaq_n_f32(vdupq_n_f32(0.5f), x, 1.4426950408889634f));
-    float32x4_t r = vfmsq_n_f32(x, exponent, 0.693359375f);
-    r = vfmaq_n_f32(r, exponent, 0.00021219444005469058f);
-    /* Range reduction keeps |r| <= ln(2)/2 for the degree-seven polynomial. */
-    float32x4_t value = vdupq_n_f32(1.0f / 5040.0f);
-    value = vfmaq_f32(vdupq_n_f32(1.0f / 720.0f), value, r);
-    value = vfmaq_f32(vdupq_n_f32(1.0f / 120.0f), value, r);
-    value = vfmaq_f32(vdupq_n_f32(1.0f / 24.0f), value, r);
-    value = vfmaq_f32(vdupq_n_f32(1.0f / 6.0f), value, r);
-    value = vfmaq_f32(vdupq_n_f32(0.5f), value, r);
-    value = vfmaq_f32(vdupq_n_f32(1.0f), value, r);
-    value = vfmaq_f32(vdupq_n_f32(1.0f), value, r);
-    int32x4_t n = vcvtq_s32_f32(exponent);
-    int32x4_t low = vminq_s32(vaddq_s32(n, vdupq_n_s32(126)), vdupq_n_s32(0));
-    int32x4_t high = vsubq_s32(n, low);
-    float32x4_t main_scale = vreinterpretq_f32_s32(vshlq_n_s32(vaddq_s32(high, vdupq_n_s32(127)), 23));
-    float32x4_t tail_scale = vreinterpretq_f32_s32(vshlq_n_s32(vaddq_s32(low, vdupq_n_s32(127)), 23));
-    value = vmulq_f32(vmulq_f32(value, main_scale), tail_scale);
-    return vbslq_f32(vceqq_f32(original, original), value, original);
-}
-
-#endif
 
 typedef struct {
     size_t length;
@@ -117,20 +86,6 @@ static RedwoodStatus dot_pair(
     const RelativeParameters *p = task->parameters;
     float content = 0, position = 0;
     size_t channel = 0;
-#if USE_NEON
-    if (p->k_strides[2] == 1 && p->r_strides[2] == 1) {
-        float32x4_t content_sum = vdupq_n_f32(0), position_sum = vdupq_n_f32(0);
-        for (; p->key_dim - channel >= 4; channel += 4) {
-            if (p->key_dim > 256 && (channel & 255) == 0 && task->context->is_cancelled(task->context->cancellation_context)) {
-                return REDWOOD_CANCELLED;
-            }
-            content_sum = vfmaq_f32(content_sum, vld1q_f32(content_query + channel), vld1q_f32(task->keys + key + channel));
-            position_sum = vfmaq_f32(position_sum, vld1q_f32(position_query + channel), vld1q_f32(task->relative + relative + channel));
-        }
-        content = vaddvq_f32(content_sum);
-        position = vaddvq_f32(position_sum);
-    }
-#endif
     for (; channel < p->key_dim; ++channel) {
         if (p->key_dim > 256 && (channel & 255) == 0 && task->context->is_cancelled(task->context->cancellation_context)) {
             return REDWOOD_CANCELLED;
@@ -207,15 +162,6 @@ static RedwoodStatus run_tile(const RelativeTask *task, size_t index, size_t slo
             maximum[row] = peak;
             float sum = 0;
             size_t key = 0;
-#if USE_NEON
-            float32x4_t vector_sum = vdupq_n_f32(0);
-            for (; count - key >= 4; key += 4) {
-                float32x4_t weights = exp_negative(vsubq_f32(vld1q_f32(scores + key), vdupq_n_f32(normalization_peak)));
-                vst1q_f32(scores + key, weights);
-                vector_sum = vaddq_f32(vector_sum, weights);
-            }
-            sum = vaddvq_f32(vector_sum);
-#endif
             for (; key < count; ++key) {
                 scores[key] = expf(scores[key] - normalization_peak);
                 sum += scores[key];
@@ -237,16 +183,6 @@ static RedwoodStatus run_tile(const RelativeTask *task, size_t index, size_t slo
                 float *accumulator = workspace + row * row_size + 2 * p->key_dim;
                 float weight = accumulator[p->value_dim + key];
                 size_t channel = 0;
-#if USE_NEON
-                if (p->v_strides[2] == 1) {
-                    for (; p->value_dim - channel >= 4; channel += 4) {
-                        if (p->value_dim > 256 && (channel & 255) == 0 && context->is_cancelled(context->cancellation_context)) {
-                            return REDWOOD_CANCELLED;
-                        }
-                        vst1q_f32(accumulator + channel, vfmaq_n_f32(vld1q_f32(accumulator + channel), vld1q_f32(task->values + value + channel), weight));
-                    }
-                }
-#endif
                 for (; channel < p->value_dim; ++channel) {
                     if ((channel & 255) == 0 && context->is_cancelled(context->cancellation_context)) {
                         return REDWOOD_CANCELLED;

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import ctypes as c
+import json
 import os
 import platform
 import re
@@ -17,7 +18,7 @@ from ... import _VERSION_ROOT
 from ..toolchain import _compilers
 from .kernel_dataclasses import _Backend
 from .kernel_pydantic_models import _KernelIndex, _KernelRequest
-from .native import _load_library, _read_capabilities, _read_schema
+from .native import _CAPABILITY_FLAGS, _load_library, _read_capabilities, _read_schema
 
 _KERNEL_ROOT = Path(__file__).resolve().parents[2] / "kernels"
 _HEADER_ROOT = (
@@ -139,9 +140,67 @@ def _kernel_symbol(source: Path, assembly: bytes, *, leading_underscore: bool) -
     return roots[0]
 
 
+def _embed_metal(source: Path, name: str, assembly: Path) -> None:
+    # Link just the ABI metadata before the shader symbols exist.
+    metadata = assembly.with_suffix(".metadata.dylib")
+    _run(
+        [
+            "clang",
+            "-dynamiclib",
+            "-Wl,-dead_strip",
+            f"-Wl,-exported_symbol,_{name}_capabilities",
+            str(assembly),
+            "-o",
+            str(metadata),
+        ]
+    )
+    required = _read_capabilities(_load_library(metadata), name)
+    metal31 = required & _CAPABILITY_FLAGS["metal"]["metal_bf16"]
+    tools = os.environ.get("REDWOOD_METAL_TOOLCHAIN")
+    shader = assembly.with_suffix(".metal")
+    air = assembly.with_suffix(".air")
+    library = assembly.with_suffix(".metallib")
+    shutil.copyfile(source, shader)
+    sdk = subprocess.check_output(["xcrun", "--show-sdk-path"], text=True).strip()
+    compiler = (
+        [str(Path(tools) / "metal")] if tools else ["xcrun", "-sdk", "macosx", "metal"]
+    )
+    linker = (
+        [str(Path(tools) / "metallib")]
+        if tools
+        else ["xcrun", "-sdk", "macosx", "metallib"]
+    )
+    _run(
+        [
+            *compiler,
+            "-std=metal3.1" if metal31 else "-std=metal3.0",
+            "-mmacosx-version-min=14.0" if metal31 else "-mmacosx-version-min=13.0",
+            "-isysroot",
+            sdk,
+            "-O3",
+            "-c",
+            str(shader),
+            "-o",
+            str(air),
+        ]
+    )
+    _run([*linker, str(air), "-o", str(library)])
+    # Append the library to the host assembly so each kernel still produces one object.
+    path = json.dumps(str(library.resolve()), ensure_ascii=False)
+    start, end = f"_{name}_metal_start", f"_{name}_metal_end"
+    with assembly.open("a") as stream:
+        stream.write(
+            f"\n.section __TEXT,__const\n.p2align 4\n"
+            f".private_extern {start}\n{start}:\n"
+            f".incbin {path}\n"
+            f".private_extern {end}\n{end}:\n"
+        )
+
+
 def _build(request: _KernelRequest, *, progress: Callable[[str], None]) -> None:
     backend = request.backend or _host_backend()
-    destination = _build_backend(backend, request.sources, _compilers(), progress)
+    compilers = (("clang",),) if backend == "metal" else _compilers()
+    destination = _build_backend(backend, request.sources, compilers, progress)
     progress(f"Built {backend} custom kernels in {destination}")
 
 
@@ -153,13 +212,13 @@ def _build_builtin(
         if backend is not None
         else tuple(dict.fromkeys(("scalar", _host_backend())))
     )
-    compilers = _compilers()
+    compilers = (("clang",),) if backend == "metal" else _compilers()
     for selected_backend in backends:
         sources = tuple(
             sorted((_KERNEL_ROOT / selected_backend).rglob("*.c"))
             + (
                 sorted((_KERNEL_ROOT / "scalar").rglob("*.c"))
-                if selected_backend != "scalar"
+                if selected_backend not in ("scalar", "metal")
                 else []
             )
         )
@@ -177,7 +236,10 @@ def _build_backend(
     *,
     builtin: bool = False,
 ) -> Path:
-    if backend != "scalar" and backend != _host_backend():
+    if backend == "metal":
+        if sys.platform != "darwin" or _host_backend() != "neon":
+            raise ValueError("Metal kernels require an Apple Silicon Mac")
+    elif backend != "scalar" and backend != _host_backend():
         raise ValueError(
             f"cannot build {backend} kernels on a {platform.machine()} host"
         )
@@ -272,6 +334,8 @@ def _build_backend(
                         )
                     if name in updated:
                         raise ValueError(f"duplicate kernel symbol: {name}")
+                    if backend == "metal":
+                        _embed_metal(source, name, assembly)
                     objects.mkdir(exist_ok=True)
                     output = objects / f".{name}.new.o"
                     updated.add(name)
@@ -376,17 +440,38 @@ def _build_backend(
     return destination
 
 
+def _backend_sources(backend: str, *, harness: bool = False) -> list[str]:
+    root = _KERNEL_ROOT.parent / "backends"
+    common = root / "common"
+    sources = [common / "execution.cpp"] if harness else sorted(common.glob("*.cpp"))
+    sources.extend(sorted((root / backend).glob("*.cpp")))
+    arguments = [str(source) for source in sources]
+    if backend == "metal":
+        arguments.extend(
+            [
+                "-isystem",
+                str(root / "metal/vendor"),
+                "-fblocks",
+                "-framework",
+                "Foundation",
+                "-framework",
+                "Metal",
+            ]
+        )
+    return arguments
+
+
 @contextmanager
-def _build_cpu() -> Generator[Path]:
-    installed = _VERSION_ROOT / "bench/native.so"
+def _build_harness(backend: str) -> Generator[Path]:
+    installed = _VERSION_ROOT / "bench" / f"{backend}.so"
     if installed.is_file():
         yield installed
         return
-    source = Path(__file__).resolve().parents[2] / "backends/cpu/native.cpp"
+    source = _KERNEL_ROOT.parent / "backends" / backend / "native.cpp"
     if not source.is_file():
         raise FileNotFoundError(
-            f"CPU benchmark library not found: {installed}. "
-            "Run 'redwood version' to initialize the installed wheel or"
+            f"{backend} benchmark library not found: {installed}. "
+            "Run 'redwood version' to initialize the installed wheel or "
             "force reinstall the package if the executables are deleted."
         )
     flags = (
@@ -399,7 +484,7 @@ def _build_cpu() -> Generator[Path]:
     with tempfile.TemporaryDirectory(prefix="redwood-benchmark-") as name:
         directory = Path(name)
         output = directory / "native.so"
-        for compiler in _compilers(cxx=True):
+        for compiler in (("clang++",),) if backend == "metal" else _compilers(cxx=True):
             try:
                 _run(
                     [
@@ -407,7 +492,8 @@ def _build_cpu() -> Generator[Path]:
                         *flags,
                         "-I",
                         str(_HEADER_ROOT),
-                        str(source),
+                        *_backend_sources(backend, harness=True),
+                        *(["-ldl"] if sys.platform == "linux" else []),
                         "-o",
                         str(output),
                     ],
@@ -419,5 +505,6 @@ def _build_cpu() -> Generator[Path]:
             yield output
             return
     raise RuntimeError(
-        "all C++ compilers failed for CPU benchmark helper:\n" + "\n".join(failures)
+        f"all C++ compilers failed for {backend} benchmark helper:\n"
+        + "\n".join(failures)
     )

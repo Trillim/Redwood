@@ -2,12 +2,6 @@
 #include <arm_neon.h>
 
 #define ROWS_PER_TASK 8
-#if defined(__APPLE__)
-#define HADAMARD_CAPS 0
-#else
-#define HADAMARD_CAPS REDWOOD_CAP_NEON
-#endif
-
 typedef struct { size_t rows, row_stride; } Parameters;
 typedef struct {
     const float *input;
@@ -132,6 +126,6 @@ REDWOOD_KERNEL const RedwoodParameterSchema *redwood_neon_hadamard_matmul_parame
 }
 
 REDWOOD_KERNEL const RedwoodCapabilities *redwood_neon_hadamard_matmul_capabilities(void) {
-    static const RedwoodCapabilities capabilities = {REDWOOD_KERNEL_ABI_VERSION, HADAMARD_CAPS};
+    static const RedwoodCapabilities capabilities = {REDWOOD_KERNEL_ABI_VERSION, REDWOOD_CAP_NEON};
     return &capabilities;
 }

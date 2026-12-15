@@ -176,12 +176,7 @@ REDWOOD_KERNEL const RedwoodParameterSchema *redwood_neon_activation_softplus_pa
 REDWOOD_KERNEL const RedwoodCapabilities *redwood_neon_activation_softplus_capabilities(void) {
     static const RedwoodCapabilities capabilities = {
         REDWOOD_KERNEL_ABI_VERSION,
-#if defined(__APPLE__) && defined(__aarch64__)
-        /* AArch64 NEON is baseline; macOS catalog hardware flags are unavailable. */
-        REDWOOD_CAP_LIBM
-#else
         REDWOOD_CAP_NEON | REDWOOD_CAP_LIBM
-#endif
     };
     return &capabilities;
 }

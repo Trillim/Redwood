@@ -1,23 +1,5 @@
-#if defined(__linux__) && defined(__x86_64__) && (defined(__clang__) ? __clang_major__ >= 14 : __GNUC__ >= 12)
-#ifndef _GNU_SOURCE
-#define _GNU_SOURCE
-#endif
-#include <asm/prctl.h>
-#include <cpuid.h>
-#include <sys/syscall.h>
-#include <unistd.h>
-#if defined(ARCH_REQ_XCOMP_PERM) && defined(ARCH_GET_XCOMP_PERM)
-#define HAVE_AMX_BF16 1
-#endif
-#endif
 #include "common.h"
 #include <immintrin.h>
-#include <stdatomic.h>
-#ifdef _WIN32
-#include <windows.h>
-#else
-#include <dlfcn.h>
-#endif
 
 enum { BLOCK_M = 512, BLOCK_N = 128, DIRECT_N = 64, BLOCK_K = 256, MAX_LANES = 16 };
 enum { WORKSPACE = BLOCK_M * BLOCK_K + BLOCK_N * BLOCK_K + BLOCK_M * BLOCK_N };
@@ -34,84 +16,10 @@ typedef struct {
     const uint8_t *input, *weight;
     void *output;
     float *scratch;
-    size_t lanes, column_tiles, tile_width, group;
-    bool rejected[MAX_LANES];
+    size_t lanes, column_tiles, tile_width;
     const Parameters *p;
     const RedwoodKernelContext *context;
 } Task;
-
-typedef void (*Sgemm)(int, int, int, int, int, int, float, const float *, int,
-                      const float *, int, float, float *, int);
-
-static Sgemm sgemm;
-static bool prefer_packed;
-static atomic_uint provider_state;
-
-static bool initialize_blas(void) {
-    if (atomic_load_explicit(&provider_state, memory_order_acquire) == 2) {
-        return sgemm != NULL;
-    }
-    unsigned expected = 0;
-    if (atomic_compare_exchange_strong_explicit(&provider_state, &expected, 1,
-                                                memory_order_acq_rel, memory_order_acquire)) {
-#ifdef _WIN32
-        static const char *const names[] = {"libopenblas.dll", "openblas.dll"};
-        for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); ++i) {
-            HMODULE library = LoadLibraryA(names[i]);
-            if (library != NULL) {
-                FARPROC address = GetProcAddress(library, "cblas_sgemm");
-                if (address != NULL) {
-                    _Static_assert(sizeof(sgemm) == sizeof(address), "function pointer size");
-                    memcpy(&sgemm, &address, sizeof(sgemm));
-                    break;
-                }
-                FreeLibrary(library);
-            }
-        }
-#else
-#ifdef __APPLE__
-        static const char *const names[] = {"/System/Library/Frameworks/Accelerate.framework/Accelerate"};
-#else
-        static const char *const names[] = {"libopenblas.so.0", "libopenblas.so"};
-#endif
-        for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); ++i) {
-            void *library = dlopen(names[i], RTLD_LOCAL | RTLD_LAZY);
-            if (library != NULL) {
-#ifdef __APPLE__
-                void *address = dlsym(library, "cblas_sgemm$NEWLAPACK");
-                if (address == NULL) {
-                    address = dlsym(library, "cblas_sgemm");
-                }
-#else
-                void *address = dlsym(library, "cblas_sgemm");
-#endif
-                if (address != NULL) {
-                    _Static_assert(sizeof(sgemm) == sizeof(address), "function pointer size");
-                    memcpy(&sgemm, &address, sizeof(sgemm));
-#ifndef __APPLE__
-                    void *query = dlsym(library, "openblas_get_corename");
-                    if (query != NULL && __builtin_cpu_is("amd")) {
-                        const char *(*core_name)(void);
-                        _Static_assert(sizeof(core_name) == sizeof(query), "function pointer size");
-                        memcpy(&core_name, &query, sizeof(core_name));
-                        const char *name = core_name();
-                        prefer_packed = name && (!strcmp(name, "Haswell") || !strcmp(name, "Zen"));
-                    }
-#endif
-                    break;
-                }
-                dlclose(library);
-            }
-        }
-#endif
-        atomic_store_explicit(&provider_state, 2, memory_order_release);
-    } else {
-        while (atomic_load_explicit(&provider_state, memory_order_acquire) != 2) {
-            atomic_signal_fence(memory_order_acquire);
-        }
-    }
-    return sgemm != NULL;
-}
 
 static size_t ceil_div(size_t n, size_t d) {
     return n / d + (n % d != 0);
@@ -233,7 +141,7 @@ VECTOR static RedwoodStatus direct(void *opaque, size_t tile, size_t worker) {
     size_t end = p->columns - first < task->tile_width ? p->columns : first + task->tile_width;
     // The next tile can run on another core during parallel decode.
     size_t limit = p->rows == 1 && task->context->thread_pool->worker_count > 1 ? end : p->columns;
-    size_t group = task->group;
+    const size_t group = 8;
     for (size_t column = first; column < end;) {
         size_t count = end - column >= group ? group : 1;
         RedwoodStatus status = count == 8 ? direct_columns(task, row, column, 8, limit)
@@ -284,178 +192,6 @@ VECTOR static void store_block(const Task *task, const float *c, size_t row, siz
         }
     }
 }
-
-#ifdef HAVE_AMX_BF16
-// Tile data is an opt-in extended register state on Linux.
-static bool tiles_available(void) {
-    unsigned a, b, c, d;
-    const unsigned features = (1u << 24) | (1u << 22);
-    if (!__get_cpuid_count(7, 0, &a, &b, &c, &d) || (d & features) != features) return false;
-    if (!__get_cpuid(1, &a, &b, &c, &d) || !(c & bit_OSXSAVE)) return false;
-    unsigned long state;
-    if (syscall(SYS_arch_prctl, ARCH_GET_XCOMP_PERM, &state) != 0) return false;
-    return (state & (1ul << 18)) || syscall(SYS_arch_prctl, ARCH_REQ_XCOMP_PERM, 18) == 0;
-}
-
-// AMX flushes subnormals. Also reject infinities and NaNs, preserving both signed zeros.
-VECTOR static inline __m256i exceptional(__m256i bits) {
-    __m256i mag = _mm256_and_si256(bits, _mm256_set1_epi16(0x7fff));
-    // Adding 128 wraps exponent 255 to negative.
-    __m256i biased = _mm256_add_epi16(mag, _mm256_set1_epi16(128));
-    __m256i bad = _mm256_cmpgt_epi16(_mm256_set1_epi16(256), biased);
-    return _mm256_and_si256(bad, mag);
-}
-
-// A tile row holds the same adjacent pair of BF16 weights from each output column.
-VECTOR static inline __attribute__((always_inline)) __m256i transpose_pairs(
-    const uint8_t *w, size_t stride, uint8_t *dest, __m256i rejected
-) {
-    __m256i a[8], b[8];
-    for (size_t i = 0; i < 8; ++i)
-        a[i] = _mm256_loadu_si256((const __m256i *)(w + i * stride));
-    for (size_t i = 0; i < 8; ++i) {
-        rejected = _mm256_or_si256(rejected, exceptional(a[i]));
-    }
-    for (size_t i = 0; i < 8; i += 2) {
-        b[i] = _mm256_unpacklo_epi32(a[i], a[i + 1]);
-        b[i + 1] = _mm256_unpackhi_epi32(a[i], a[i + 1]);
-    }
-    for (size_t i = 0; i < 8; i += 4) {
-        a[i] = _mm256_unpacklo_epi64(b[i], b[i + 2]);
-        a[i + 1] = _mm256_unpackhi_epi64(b[i], b[i + 2]);
-        a[i + 2] = _mm256_unpacklo_epi64(b[i + 1], b[i + 3]);
-        a[i + 3] = _mm256_unpackhi_epi64(b[i + 1], b[i + 3]);
-    }
-    for (size_t i = 0; i < 4; ++i) {
-        _mm256_storeu_si256((__m256i *)(dest + i * 64), _mm256_permute2x128_si256(a[i], a[i + 4], 0x20));
-        _mm256_storeu_si256((__m256i *)(dest + (i + 4) * 64), _mm256_permute2x128_si256(a[i], a[i + 4], 0x31));
-    }
-    return rejected;
-}
-
-enum { TILE_K = 2048 };
-_Static_assert(BLOCK_N * TILE_K * 2 + BLOCK_M * BLOCK_N * 4 <= WORKSPACE * 4, "tile workspace");
-
-__attribute__((target("amx-tile,amx-bf16")))
-static void tile_panel(const uint8_t *x, size_t stride, const uint8_t *weights, float *out,
-                       size_t rows, size_t n, size_t k, size_t depth, const uint8_t *last) {
-    static const struct {
-        uint8_t palette, reserved[15];
-        uint16_t columns[16];
-        uint8_t rows[16];
-    } config = {1, {0}, {64, 64, 64, 64, 64, 64, 64, 64}, {16, 16, 16, 16, 16, 16, 16, 16}};
-    // The eight registers hold a 2 x 2 output tile and two tiles from each input.
-    _tile_loadconfig(&config);
-    for (size_t i = 0; i < rows; i += 32) {
-        const uint8_t *a = rows - i < 32 ? last : x + i * stride;
-        for (size_t j = 0; j < n; j += 32) {
-            const uint8_t *b = weights + j * k * 2;
-            float *c = out + i * n + j;
-            if (!depth) {
-                _tile_zero(0);
-                _tile_zero(1);
-                _tile_zero(2);
-                _tile_zero(3);
-            } else {
-                _tile_loadd(0, c, n * 4);
-                _tile_loadd(1, c + 16, n * 4);
-                _tile_loadd(2, c + 16 * n, n * 4);
-                _tile_loadd(3, c + 16 * n + 16, n * 4);
-            }
-            for (size_t t = 0; t < k; t += 32) {
-                _tile_loadd(4, a + t * 2, stride);
-                _tile_stream_loadd(6, b + t * 32, 64);
-                _tile_dpbf16ps(0, 4, 6);
-                _tile_loadd(5, a + 16 * stride + t * 2, stride);
-                _tile_dpbf16ps(2, 5, 6);
-                _tile_stream_loadd(7, b + t * 32 + k * 32, 64);
-                _tile_dpbf16ps(1, 4, 7);
-                _tile_dpbf16ps(3, 5, 7);
-            }
-            _tile_stored(0, c, n * 4);
-            _tile_stored(1, c + 16, n * 4);
-            _tile_stored(2, c + 16 * n, n * 4);
-            _tile_stored(3, c + 16 * n + 16, n * 4);
-        }
-    }
-    _tile_release();
-}
-
-VECTOR static RedwoodStatus check_activations(void *opaque, size_t lane, size_t worker) {
-    (void)worker;
-    Task *task = opaque;
-    const Parameters *p = task->p;
-    size_t first = p->rows * lane / task->lanes;
-    size_t end = p->rows * (lane + 1) / task->lanes;
-    __m256i rejected = _mm256_setzero_si256();
-    for (size_t row = first; row < end; ++row) {
-        if (!(row % 32) && task->context->is_cancelled(task->context->cancellation_context)) {
-            return REDWOOD_CANCELLED;
-        }
-        const uint8_t *x = task->input + row * p->width * 2;
-        for (size_t i = 0; i < p->width; i += 16) {
-            __m256i bits = _mm256_loadu_si256((const __m256i *)(x + i * 2));
-            rejected = _mm256_or_si256(rejected, exceptional(bits));
-        }
-    }
-    task->rejected[lane] = !_mm256_testz_si256(rejected, rejected);
-    return REDWOOD_OK;
-}
-
-VECTOR static RedwoodStatus tile_prefill(void *opaque, size_t lane, size_t worker) {
-    (void)worker;
-    const Task *task = opaque;
-    const Parameters *p = task->p;
-    size_t blocks = p->columns / 32;
-    size_t first = blocks * lane / task->lanes * 32;
-    size_t end = blocks * (lane + 1) / task->lanes * 32;
-    float *c = task->scratch + lane * WORKSPACE;
-    uint8_t *b = (uint8_t *)(c + BLOCK_M * BLOCK_N);
-    // The final partial tile rereads the last 32 input rows. Store only its new suffix.
-    const uint8_t *last = task->input + (p->rows - 32) * p->width * 2;
-    for (size_t j = first; j < end; j += BLOCK_N) {
-        size_t n = end - j < BLOCK_N ? end - j : BLOCK_N;
-        for (size_t row = 0; row < p->rows; row += BLOCK_M) {
-            size_t m = p->rows - row < BLOCK_M ? p->rows - row : BLOCK_M;
-            size_t d = 0;
-            for (; d < p->width; d += TILE_K) {
-                if (task->context->is_cancelled(task->context->cancellation_context)) return REDWOOD_CANCELLED;
-                size_t k = p->width - d < TILE_K ? p->width - d : TILE_K;
-                __m256i rejected = _mm256_setzero_si256();
-                for (size_t col = 0; col < n; col += 16) {
-                    const uint8_t *w = task->weight + ((j + col) * p->width + d) * 2;
-                    uint8_t *dst = b + col * k * 2;
-                    for (size_t t = 0; t < k; t += 16) {
-                        rejected = transpose_pairs(w + t * 2, p->width * 2, dst + t * 32, rejected);
-                        rejected = transpose_pairs(w + t * 2 + p->width * 16, p->width * 2,
-                                                   dst + t * 32 + 32, rejected);
-                    }
-                }
-                const uint8_t *x = task->input + (row * p->width + d) * 2;
-                if (!_mm256_testz_si256(rejected, rejected)) {
-                    for (size_t i = row; i < row + m; ++i) {
-                        for (size_t col = j; col < j + n; col += 8) {
-                            RedwoodStatus status = direct_columns(task, i, col, 8, j + n);
-                            if (status != REDWOOD_OK) return status;
-                        }
-                    }
-                    break;
-                }
-                tile_panel(x, p->width * 2, b, c, m, n, k, d, last + d * 2);
-            }
-            if (task->context->is_cancelled(task->context->cancellation_context)) return REDWOOD_CANCELLED;
-            if (d < p->width) continue;
-            size_t count = m % 32;
-            store_block(task, c, row, j, m - count, n);
-            if (count) {
-                size_t start = m - count;
-                store_block(task, c + (start + 32 - count) * n, row + start, j, count, n);
-            }
-        }
-    }
-    return REDWOOD_OK;
-}
-#endif
 
 // Transpose 8x8 weights into a 16-column panel, widening BF16 while packing.
 VECTOR static inline void transpose8(const uint8_t *weight, size_t stride, float *dest) {
@@ -535,7 +271,7 @@ VECTOR static RedwoodStatus pack_narrow(void *opaque, size_t tile, size_t worker
 }
 
 VECTOR static inline __attribute__((always_inline)) RedwoodStatus multiply_block(
-    const Task *task, size_t row, size_t column, size_t m, size_t n, float *a, float *b, float *c
+    const Task *task, size_t row, size_t column, size_t m, size_t n, float *a, float *c
 ) {
     const Parameters *p = task->p;
     for (size_t start = 0; start < p->width; start += PACK_K) {
@@ -547,10 +283,7 @@ VECTOR static inline __attribute__((always_inline)) RedwoodStatus multiply_block
         if (m % MR) {
             memset(a + m * k, 0, (MR - m % MR) * k * sizeof(float));
         }
-        if (b) {
-            pack_panels(task, column, start, n, k, b);
-        }
-        const float *panels = b ? b : task->scratch + start * n;
+        const float *panels = task->scratch + start * n;
         for (size_t j = 0; j < n; j += NR) {
             for (size_t i = 0; i < m; i += MR) {
                 multiply_tile(a + i * k, panels + j * k, c + i * n + j, n, k, start == 0);
@@ -568,35 +301,13 @@ VECTOR static RedwoodStatus narrow_prefill(void *opaque, size_t tile, size_t wor
     size_t row = tile * MR;
     size_t m = p->rows - row < MR ? p->rows - row : MR;
     float a[MR * PACK_K], c[MR * BLOCK_N];
-    return multiply_block(task, row, 0, m, p->columns, a, NULL, c);
-}
-
-VECTOR static RedwoodStatus packed_prefill(void *opaque, size_t lane, size_t worker) {
-    (void)worker;
-    const Task *task = opaque;
-    const Parameters *p = task->p;
-    size_t blocks = p->columns / NR;
-    size_t begin = blocks * lane / task->lanes * NR;
-    size_t end = blocks * (lane + 1) / task->lanes * NR;
-    float *a = task->scratch + lane * WORKSPACE;
-    float *b = a + PACK_M * PACK_K;
-    float *c = b + PACK_N * PACK_K;
-    for (size_t row = 0; row < p->rows; row += PACK_M) {
-        size_t m = p->rows - row < PACK_M ? p->rows - row : PACK_M;
-        for (size_t column = begin; column < end; column += PACK_N) {
-            size_t n = end - column < PACK_N ? end - column : PACK_N;
-            RedwoodStatus status = multiply_block(task, row, column, m, n, a, b, c);
-            if (status != REDWOOD_OK) {
-                return status;
-            }
-        }
-    }
-    return REDWOOD_OK;
+    return multiply_block(task, row, 0, m, p->columns, a, c);
 }
 
 static RedwoodStatus prefill(void *opaque, size_t lane, size_t worker) {
     (void)worker;
     const Task *task = opaque;
+    const RedwoodBlas *blas = redwood_blas(task->context);
     const Parameters *p = task->p;
     size_t blocks = ceil_div(p->columns, 16);
     size_t begin = blocks * lane / task->lanes * 16;
@@ -622,8 +333,8 @@ static RedwoodStatus prefill(void *opaque, size_t lane, size_t worker) {
             size_t k = p->width - start < BLOCK_K ? p->width - start : BLOCK_K;
             pack(task->input, row, start, p->width, m, k, a);
             pack(task->weight, column, start, p->width, n, k, b);
-            sgemm(101, 111, 112, (int)m, (int)n, (int)k, 1.0f,
-                  a, (int)k, b, (int)k, start ? 1.0f : 0.0f, c, (int)n);
+            blas->sgemm(101, 111, 112, (int)m, (int)n, (int)k, 1.0f,
+                        a, (int)k, b, (int)k, start ? 1.0f : 0.0f, c, (int)n);
             start += k;
         }
         if (task->context->is_cancelled(task->context->cancellation_context)) {
@@ -650,21 +361,8 @@ REDWOOD_KERNEL RedwoodStatus redwood_x86_linear_bf16_blas_avx2(
     const RedwoodThreadPool *pool = context->thread_pool;
     Task task = {
         .input = inputs[0], .weight = inputs[1], .output = outputs[0], .scratch = scratch,
-        .tile_width = DIRECT_N, .group = 8, .p = p, .context = context
+        .tile_width = DIRECT_N, .p = p, .context = context
     };
-#ifdef HAVE_AMX_BF16
-    if (prefill_shape(p) && p->width % 32 == 0 && p->columns % 32 == 0 && tiles_available()) {
-        task.lanes = pool->worker_count && pool->worker_count < MAX_LANES ? pool->worker_count : MAX_LANES;
-        if (task.lanes > p->columns / 32) task.lanes = p->columns / 32;
-        status = pool->run(pool->context, task.lanes, check_activations, &task);
-        if (status != REDWOOD_OK) return status;
-        bool rejected = false;
-        for (size_t lane = 0; lane < task.lanes; ++lane) {
-            rejected |= task.rejected[lane];
-        }
-        if (!rejected) return pool->run(pool->context, task.lanes, tile_prefill, &task);
-    }
-#endif
     bool aligned = p->columns % NR == 0 && p->width % 8 == 0;
     size_t workers = pool->worker_count;
     if (scratch_size && aligned && p->columns < BLOCK_N && p->width <= MAX_NARROW_K &&
@@ -677,24 +375,7 @@ REDWOOD_KERNEL RedwoodStatus redwood_x86_linear_bf16_blas_avx2(
     if (prefill_shape(p)) {
         size_t reserved = scratch_lanes(p);
         task.lanes = workers && workers < reserved ? workers : reserved;
-        bool available = initialize_blas();
-        if (aligned && (!available || prefer_packed)) {
-            return pool->run(pool->context, task.lanes, packed_prefill, &task);
-        }
-        if (available) {
-            return pool->run(pool->context, task.lanes, prefill, &task);
-        }
-    }
-    if (p->rows == 1 && p->width >= 8 && pool->worker_count) {
-        size_t share = ceil_div(p->columns, pool->worker_count);
-        if (__builtin_cpu_is("intel") && pool->worker_count > 1) {
-            // Long contiguous streams let each worker prefetch across column groups.
-            task.tile_width = ceil_div(share, 8) * 8;
-        } else if (__builtin_cpu_is("amd") && p->width <= 1536) {
-            // Narrow rows need fewer concurrent streams on Zen.
-            task.group = 4;
-            task.tile_width = share < 144 ? ceil_div(share, 4) * 4 : 144;
-        }
+        return pool->run(pool->context, task.lanes, prefill, &task);
     }
     task.column_tiles = ceil_div(p->columns, task.tile_width);
     return pool->run(pool->context, p->rows * task.column_tiles, direct, &task);
@@ -732,7 +413,8 @@ REDWOOD_KERNEL const RedwoodParameterSchema *redwood_x86_linear_bf16_blas_avx2_p
 
 REDWOOD_KERNEL const RedwoodCapabilities *redwood_x86_linear_bf16_blas_avx2_capabilities(void) {
     static const RedwoodCapabilities caps = {
-        REDWOOD_KERNEL_ABI_VERSION, REDWOOD_CAP_X86_AVX2 | REDWOOD_CAP_X86_FMA | REDWOOD_CAP_PLATFORM_BLAS
+        REDWOOD_KERNEL_ABI_VERSION,
+        REDWOOD_CAP_X86_AVX2 | REDWOOD_CAP_X86_FMA | REDWOOD_CAP_PLATFORM_BLAS
     };
     return &caps;
 }

@@ -60,7 +60,7 @@ typedef struct {
     size_t a_step, b_step;
 } Task;
 
-REDWOOD_AVX2 static RedwoodStatus requirements(const void *parameters, size_t *inputs, size_t *outputs, size_t *scratch) {
+static RedwoodStatus requirements(const void *parameters, size_t *inputs, size_t *outputs, size_t *scratch) {
     const Parameters *p = parameters;
     inputs[0] = inputs[1] = outputs[0] = *scratch = 0;
     if (!redwood_float(p->dtype) || (p->rank && (!p->shape || !p->a_strides || !p->b_strides))) return REDWOOD_ERROR;
@@ -120,7 +120,7 @@ REDWOOD_AVX2 static RedwoodStatus apply(void *opaque, size_t tile, size_t worker
     return REDWOOD_OK;
 }
 
-REDWOOD_AVX2 static bool can_alias(const void *parameters, size_t output, size_t input) {
+static bool can_alias(const void *parameters, size_t output, size_t input) {
     if (output != 0 || input >= 2) return false;
     if (!parameters) return true;
     const Parameters *p = parameters;

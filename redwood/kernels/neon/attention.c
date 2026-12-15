@@ -162,51 +162,7 @@ static inline __attribute__((always_inline)) void redwood_packed_neon_decode16(
     }
 }
 
-#if defined(__apple_build_version__) && __clang_major__ <= 17
-/* Older Apple assemblers discard .arch when C is emitted as assembly text. */
-__asm__(
-    ".irp reg,0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31\n"
-    ".set redwood_asm_v\\reg,\\reg\n"
-    ".endr\n"
-);
-#define BF16
-static inline float32x4_t dot_bf16(float32x4_t sum, uint16x8_t a, uint16x8_t b) {
-    __asm__ volatile(".inst 0x6e40fc00 | redwood_asm_%0 | (redwood_asm_%1 << 5) | (redwood_asm_%2 << 16)"
-        : "+w"(sum) : "w"(a), "w"(b));
-    return sum;
-}
-#else
-/* Function targets disappear before the builder's separate assembly step. */
-__asm__(".arch armv8.6-a+bf16");
-#if defined(__clang__)
-#define BF16 __attribute__((target("bf16")))
-#else
-#define BF16 __attribute__((target("+bf16")))
-#endif
-BF16 static inline float32x4_t dot_bf16(float32x4_t sum, uint16x8_t a, uint16x8_t b) {
-    return vbfdotq_f32(sum, vreinterpretq_bf16_u16(a), vreinterpretq_bf16_u16(b));
-}
-#endif
-#if defined(__APPLE__)
-#include <sys/sysctl.h>
-#elif defined(__linux__)
-#include <sys/auxv.h>
-#include <asm/hwcap.h>
-#endif
 #include <string.h>
-#if !defined(_WIN32)
-#include <dlfcn.h>
-#endif
-
-#define BLAS_MAX_QUERIES 512
-#define BLAS_DENSE_KEYS 2048
-#define BLAS_EXP_KEYS 256
-#define BLAS_16BIT_QUERIES 64
-#define BLAS_16BIT_KEYS 128
-#define BLAS_16BIT_LONG_QUERIES 128
-#define BLAS_16BIT_LONG_KEYS 256
-#define BLAS_16BIT_LONG_MIN_LENGTH 512
-#define BLAS_16BIT_SLOTS 32
 #define BF16_DECODE_STAGED_MIN_KEYS 256
 #define BF16_DECODE_STAGED_KEY_TILE 32
 #define BF16_DECODE_STAGED_VALUE_TILE 32
@@ -275,12 +231,7 @@ typedef struct {
     float *scratch;
     const RedwoodAttentionParameters *parameters;
     const RedwoodKernelContext *context;
-    bool use_bf16;
     atomic_bool *ordinary;
-    size_t blas_queries;
-    size_t blas_keys;
-    size_t blas_jobs;
-    size_t blas_kv_capacity;
 } RedwoodAttentionTask;
 
 static bool redwood_attention_blocked(const RedwoodAttentionParameters *p) {
@@ -341,19 +292,6 @@ static bool attention_16bit_types(const RedwoodAttentionParameters *p) {
         p->k_dtype == p->q_dtype && p->v_dtype == p->q_dtype && p->output_dtype == p->q_dtype;
 }
 
-#ifdef __APPLE__
-static bool blas_16bit_layout(const RedwoodAttentionParameters *p) {
-    return attention_16bit_types(p) && p->key_dim >= 64 && p->key_dim <= 256 &&
-        p->value_dim >= 64 && p->value_dim <= 256 &&
-        p->q_strides[2] == 1 && p->k_strides[2] == 1 && p->v_strides[2] == 1;
-}
-
-#endif
-static size_t blas_16bit_stride(size_t key_dim, size_t value_dim, size_t queries, size_t keys) {
-    size_t channels = key_dim > value_dim ? key_dim : value_dim;
-    return queries * (key_dim + value_dim + keys) + keys * channels;
-}
-
 static inline RedwoodStatus redwood_attention_requirements(const void *parameters, size_t *inputs, size_t *outputs, size_t *scratch) {
     const RedwoodAttentionParameters *p = (const RedwoodAttentionParameters *)parameters;
     inputs[0] = 0;
@@ -398,7 +336,6 @@ static inline RedwoodStatus redwood_attention_requirements(const void *parameter
     }
     outputs[0] = p->heads * p->queries * p->value_dim * redwood_itemsize(p->output_dtype);
     *scratch = p->heads * tiles * (p->value_dim + 64) * sizeof(float);
-    size_t fallback_bytes = *scratch;
     if (p->q_dtype == REDWOOD_BF16 && attention_16bit_types(p) && p->length >= BF16_DECODE_STAGED_MIN_KEYS) {
         /* Ignore window and layout for the maximum-shape decode reservation. */
         if (p->heads > SIZE_MAX / sizeof(float) / p->length) {
@@ -435,48 +372,7 @@ static inline RedwoodStatus redwood_attention_requirements(const void *parameter
                 *scratch = bytes;
             }
         }
-        if (p->q_dtype == REDWOOD_FP32 && p->k_dtype == REDWOOD_FP32 && p->v_dtype == REDWOOD_FP32 &&
-            p->queries >= 32 && p->length >= 64) {
-            /* Library availability and smaller execution shapes cannot reduce this envelope. */
-            static const size_t blas_tiles[][2] = {{64, 128}, {64, 256}, {128, 256}};
-            size_t blas_value_dim = p->value_dim < 256 ? p->value_dim : 256;
-            for (size_t tile = 0; tile < sizeof(blas_tiles) / sizeof(blas_tiles[0]); ++tile) {
-                size_t queries = blas_tiles[tile][0], keys = blas_tiles[tile][1];
-                size_t groups = p->queries / queries + (p->queries % queries != 0);
-                size_t slots = p->heads * groups < 128 ? p->heads * groups : 128;
-                size_t bytes = slots * queries * (blas_value_dim + keys) * sizeof(float);
-                if (bytes > SIZE_MAX - fallback_bytes) {
-                    return REDWOOD_ERROR;
-                }
-                bytes += fallback_bytes;
-                if (bytes > *scratch) {
-                    *scratch = bytes;
-                }
-            }
-        }
     }
-#ifdef __APPLE__
-    if (attention_16bit_types(p) && p->queries >= BLAS_16BIT_QUERIES && p->length >= 64 &&
-        p->key_dim >= 64 && p->value_dim >= 64) {
-        /* Maximum shapes must cover smaller eligible widths and strides. */
-        size_t key_dim = p->key_dim < 256 ? p->key_dim : 256;
-        size_t value_dim = p->value_dim < 256 ? p->value_dim : 256;
-        static const size_t blas_tiles[][2] = {
-            {BLAS_16BIT_QUERIES, BLAS_16BIT_KEYS},
-            {BLAS_16BIT_LONG_QUERIES, BLAS_16BIT_LONG_KEYS},
-        };
-        size_t tile_count = p->queries >= BLAS_16BIT_LONG_MIN_LENGTH && p->length >= BLAS_16BIT_LONG_MIN_LENGTH ? 2 : 1;
-        for (size_t tile = 0; tile < tile_count; ++tile) {
-            size_t queries = blas_tiles[tile][0], keys = blas_tiles[tile][1];
-            size_t groups = p->queries / queries + (p->queries % queries != 0);
-            size_t slots = p->heads * groups < BLAS_16BIT_SLOTS ? p->heads * groups : BLAS_16BIT_SLOTS;
-            size_t bytes = slots * blas_16bit_stride(key_dim, value_dim, queries, keys) * sizeof(float);
-            if (bytes > *scratch) {
-                *scratch = bytes;
-            }
-        }
-    }
-#endif
     if (p->heads && p->kv_heads && p->queries >= 4 && p->length >= 8 &&
         p->q_dtype == REDWOOD_FP32 && p->k_dtype == REDWOOD_FP32 &&
         p->v_dtype == REDWOOD_FP32 && p->output_dtype == REDWOOD_FP32 &&
@@ -690,162 +586,10 @@ static inline float scalar_float(
     return redwood_packed_read_float(data, index, dtype, rows, columns);
 }
 
-static bool available_bf16(void) {
-    static atomic_int cached = ATOMIC_VAR_INIT(0);
-    int value = atomic_load_explicit(&cached, memory_order_relaxed);
-    if (value) {
-        return value == 2;
-    }
-    bool available = false;
-#if defined(__APPLE__)
-    int flag = 0;
-    size_t size = sizeof(flag);
-    available = sysctlbyname("hw.optional.arm.FEAT_BF16", &flag, &size, NULL, 0) == 0 && flag != 0;
-#elif defined(__linux__) && defined(HWCAP2_BF16)
-    available = (getauxval(AT_HWCAP2) & HWCAP2_BF16) != 0;
-#endif
-    atomic_store_explicit(&cached, available ? 2 : 1, memory_order_relaxed);
-    return available;
-}
-
-static RedwoodStatus check_bf16(void *opaque, size_t index, size_t worker) {
-    (void)worker;
-    const RedwoodAttentionTask *task = opaque;
-    const RedwoodAttentionParameters *p = task->parameters;
-    if (task->context->is_cancelled(task->context->cancellation_context)) {
-        return REDWOOD_CANCELLED;
-    }
-    if (!atomic_load_explicit(task->ordinary, memory_order_relaxed)) {
-        return REDWOOD_OK;
-    }
-    size_t queries = p->queries * p->heads;
-    size_t total = queries + p->length * p->kv_heads;
-    size_t first = index * 128;
-    size_t last = total - first < 128 ? total : first + 128;
-    uint16x8_t minimum = vdupq_n_u16(UINT16_MAX), maximum = vdupq_n_u16(0);
-    for (size_t row = first; row < last; ++row) {
-        size_t base;
-        const uint16_t *data;
-        if (row < queries) {
-            base = row / p->heads * p->q_strides[1] + row % p->heads * p->q_strides[0];
-            data = task->query;
-        } else {
-            size_t key = row - queries;
-            base = key / p->kv_heads * p->k_strides[1] + key % p->kv_heads * p->k_strides[0];
-            data = task->keys;
-        }
-        size_t channel = 0;
-        for (; p->key_dim - channel >= 8; channel += 8) {
-            if ((channel & 1023) == 0 && task->context->is_cancelled(task->context->cancellation_context)) {
-                return REDWOOD_CANCELLED;
-            }
-            uint16x8_t bits = vandq_u16(vld1q_u16(data + base + channel), vdupq_n_u16(0x7fff));
-            maximum = vmaxq_u16(maximum, bits);
-            bits = vbslq_u16(vceqq_u16(bits, vdupq_n_u16(0)), vdupq_n_u16(UINT16_MAX), bits);
-            minimum = vminq_u16(minimum, bits);
-        }
-        for (; channel < p->key_dim; ++channel) {
-            uint16_t bits = data[base + channel] & 0x7fff;
-            if (bits && (bits < 0x2f80 || bits >= 0x4f80)) {
-                atomic_store_explicit(task->ordinary, false, memory_order_relaxed);
-                return REDWOOD_OK;
-            }
-        }
-    }
-    /* Zeros and [2^-32, 2^32) keep BFDOT products and sums normal and finite. */
-    if (vminvq_u16(minimum) < 0x2f80 || vmaxvq_u16(maximum) >= 0x4f80) {
-        atomic_store_explicit(task->ordinary, false, memory_order_relaxed);
-    }
-    return REDWOOD_OK;
-}
-
-BF16 static RedwoodStatus score_bf16(
-    const RedwoodAttentionTask *task, size_t query, size_t key, float *score
-) {
-    const RedwoodAttentionParameters *p = task->parameters;
-    const uint16_t *q = (const uint16_t *)task->query + query;
-    const uint16_t *k = (const uint16_t *)task->keys + key;
-    float32x4_t a = vdupq_n_f32(0), b = a, c = a, d = a;
-    size_t channel = 0;
-    for (; p->key_dim - channel >= 32; channel += 32) {
-        if ((channel & 1023) == 0 && task->context->is_cancelled(task->context->cancellation_context)) {
-            return REDWOOD_CANCELLED;
-        }
-        a = dot_bf16(a, vld1q_u16(q + channel), vld1q_u16(k + channel));
-        b = dot_bf16(b, vld1q_u16(q + channel + 8), vld1q_u16(k + channel + 8));
-        c = dot_bf16(c, vld1q_u16(q + channel + 16), vld1q_u16(k + channel + 16));
-        d = dot_bf16(d, vld1q_u16(q + channel + 24), vld1q_u16(k + channel + 24));
-    }
-    for (; p->key_dim - channel >= 8; channel += 8) {
-        a = dot_bf16(a, vld1q_u16(q + channel), vld1q_u16(k + channel));
-    }
-    float sum = vaddvq_f32(vaddq_f32(vaddq_f32(a, b), vaddq_f32(c, d)));
-    for (; channel < p->key_dim; ++channel) {
-        sum += redwood_bf16(q[channel]) * redwood_bf16(k[channel]);
-    }
-    *score = sum;
-    return REDWOOD_OK;
-}
-
-BF16 static RedwoodStatus score_bf16_rows(
-    const RedwoodAttentionTask *task, size_t head, size_t first, size_t rows, size_t key, float *scores
-) {
-    const RedwoodAttentionParameters *p = task->parameters;
-    const uint16_t *query = task->query;
-    const uint16_t *keys = (const uint16_t *)task->keys + key;
-    const uint16_t *q0 = query + head * p->q_strides[0] + first * p->q_strides[1];
-    const uint16_t *q1 = q0 + (rows > 1 ? 1 * p->q_strides[1] : 0);
-    const uint16_t *q2 = q0 + (rows > 2 ? 2 * p->q_strides[1] : 0);
-    const uint16_t *q3 = q0 + (rows > 3 ? 3 * p->q_strides[1] : 0);
-    float32x4_t a0 = vdupq_n_f32(0), b0 = a0;
-    float32x4_t a1 = vdupq_n_f32(0), b1 = a1;
-    float32x4_t a2 = vdupq_n_f32(0), b2 = a2;
-    float32x4_t a3 = vdupq_n_f32(0), b3 = a3;
-    size_t channel = 0;
-    for (; p->key_dim - channel >= 16; channel += 16) {
-        if ((channel & 1023) == 0 && task->context->is_cancelled(task->context->cancellation_context)) {
-            return REDWOOD_CANCELLED;
-        }
-        uint16x8_t k0 = vld1q_u16(keys + channel), k1 = vld1q_u16(keys + channel + 8);
-        a0 = dot_bf16(a0, vld1q_u16(q0 + channel), k0);
-        b0 = dot_bf16(b0, vld1q_u16(q0 + channel + 8), k1);
-        a1 = dot_bf16(a1, vld1q_u16(q1 + channel), k0);
-        b1 = dot_bf16(b1, vld1q_u16(q1 + channel + 8), k1);
-        a2 = dot_bf16(a2, vld1q_u16(q2 + channel), k0);
-        b2 = dot_bf16(b2, vld1q_u16(q2 + channel + 8), k1);
-        a3 = dot_bf16(a3, vld1q_u16(q3 + channel), k0);
-        b3 = dot_bf16(b3, vld1q_u16(q3 + channel + 8), k1);
-    }
-    for (; p->key_dim - channel >= 8; channel += 8) {
-        uint16x8_t k0 = vld1q_u16(keys + channel);
-        a0 = dot_bf16(a0, vld1q_u16(q0 + channel), k0);
-        a1 = dot_bf16(a1, vld1q_u16(q1 + channel), k0);
-        a2 = dot_bf16(a2, vld1q_u16(q2 + channel), k0);
-        a3 = dot_bf16(a3, vld1q_u16(q3 + channel), k0);
-    }
-    float sums[] = {
-        vaddvq_f32(vaddq_f32(a0, b0)), vaddvq_f32(vaddq_f32(a1, b1)), vaddvq_f32(vaddq_f32(a2, b2)), vaddvq_f32(vaddq_f32(a3, b3))
-    };
-    for (; channel < p->key_dim; ++channel) {
-        float k = redwood_bf16(keys[channel]);
-        size_t base = head * p->q_strides[0] + first * p->q_strides[1] + channel;
-        for (size_t row = 0; row < rows; ++row) {
-            sums[row] += redwood_bf16(query[base + row * p->q_strides[1]]) * k;
-        }
-    }
-    for (size_t row = 0; row < rows; ++row) {
-        scores[row] = sums[row];
-    }
-    return REDWOOD_OK;
-}
-
 static inline RedwoodStatus redwood_attention_score(
     const RedwoodAttentionTask *task, size_t query, size_t key, float *score
 ) {
     const RedwoodAttentionParameters *p = task->parameters;
-    if (task->use_bf16) {
-        return score_bf16(task, query, key, score);
-    }
     /* Low precision outputs must preserve the reference's rounding boundaries. */
     if (p->output_dtype != REDWOOD_FP32) {
         float sum = 0;
@@ -1013,7 +757,6 @@ static inline RedwoodStatus redwood_attention_scores4(
     vst1q_f32(scores, sums);
     return REDWOOD_OK;
 }
-
 
 static RedwoodStatus attention_short_queries(
     const RedwoodAttentionTask *task, size_t head, size_t kv_head, size_t first, size_t last
@@ -1867,18 +1610,6 @@ static RedwoodStatus redwood_attention_tile(const RedwoodAttentionTask *task, si
             scored = count;
         }
         for (size_t key = scored; key < count; ++key) {
-            if (task->use_bf16) {
-                float sums[4];
-                size_t base = kv_head * p->k_strides[0] + (block + key) * p->k_strides[1];
-                RedwoodStatus status = score_bf16_rows(task, head, first, rows, base, sums);
-                if (status != REDWOOD_OK) {
-                    return status;
-                }
-                for (size_t row = 0; row < rows; ++row) {
-                    scores[row * 64 + key] = block + key >= begin[row] && block + key < end[row] ? sums[row] * scale : -INFINITY;
-                }
-                continue;
-            }
             float32x4_t sums[4][2];
             for (size_t row = 0; row < rows; ++row) {
                 sums[row][0] = sums[row][1] = vdupq_n_f32(0);
@@ -2204,535 +1935,6 @@ static RedwoodStatus redwood_attention_merge(void *opaque, size_t index, size_t 
     return REDWOOD_OK;
 }
 
-typedef void (*Sgemm)(int, int, int, int, int, int, float, const float *, int,
-                      const float *, int, float, float *, int);
-static Sgemm sgemm;
-#ifdef __APPLE__
-typedef unsigned (*GetThreading)(void);
-typedef int (*SetThreading)(unsigned);
-typedef void (*VectorExp)(float *, const float *, const int *);
-static GetThreading get_threading;
-static SetThreading set_threading;
-static VectorExp vector_exp;
-#endif
-#if !defined(_WIN32)
-static atomic_uint blas_state;
-#endif
-
-static bool initialize_blas(const RedwoodKernelContext *context) {
-#if defined(_WIN32)
-    (void)context;
-    return false;
-#else
-    if (atomic_load_explicit(&blas_state, memory_order_acquire) == 2) {
-        return sgemm != NULL;
-    }
-    unsigned expected = 0;
-    if (atomic_compare_exchange_strong_explicit(&blas_state, &expected, 1, memory_order_acq_rel, memory_order_acquire)) {
-#ifdef __APPLE__
-        static const char *const names[] = {"/System/Library/Frameworks/Accelerate.framework/Accelerate"};
-#else
-        static const char *const names[] = {"libopenblas.so.0", "libopenblas.so"};
-#endif
-        for (size_t index = 0; index < sizeof(names) / sizeof(names[0]); ++index) {
-            void *library = dlopen(names[index], RTLD_LOCAL | RTLD_LAZY);
-            if (!library) {
-                continue;
-            }
-#ifdef __APPLE__
-            void *address = dlsym(library, "cblas_sgemm$NEWLAPACK");
-            if (!address) {
-                address = dlsym(library, "cblas_sgemm");
-            }
-#else
-            void *address = dlsym(library, "cblas_sgemm");
-#endif
-            if (address) {
-                _Static_assert(sizeof(sgemm) == sizeof(address), "function pointer size");
-                memcpy(&sgemm, &address, sizeof(sgemm));
-#ifdef __APPLE__
-                void *getter = dlsym(library, "BLASGetThreading");
-                void *setter = dlsym(library, "BLASSetThreading");
-                if (getter && setter) {
-                    memcpy(&get_threading, &getter, sizeof(get_threading));
-                    memcpy(&set_threading, &setter, sizeof(set_threading));
-                    void *exponential = dlsym(library, "vvexpf");
-                    if (exponential != NULL) {
-                        memcpy(&vector_exp, &exponential, sizeof(vector_exp));
-                    }
-                } else {
-                    sgemm = NULL;
-                }
-#endif
-                if (sgemm) {
-                    break;
-                }
-            }
-            dlclose(library);
-        }
-        atomic_store_explicit(&blas_state, 2, memory_order_release);
-    } else {
-        while (atomic_load_explicit(&blas_state, memory_order_acquire) != 2) {
-            if (context->is_cancelled(context->cancellation_context)) {
-                return false;
-            }
-            atomic_signal_fence(memory_order_acquire);
-        }
-    }
-    return sgemm != NULL;
-#endif
-}
-
-static size_t blas_first_key(const RedwoodAttentionParameters *p) {
-    if (p->windowed && p->length >= p->queries && p->length - p->queries + 1 > p->window) {
-        return p->length - p->queries + 1 - p->window;
-    }
-    return 0;
-}
-
-static void convert_16bit(float *dst, const uint16_t *src, size_t rows, size_t width, size_t stride,
-                          uint32_t dtype) {
-    bool fp16 = dtype == REDWOOD_FP16;
-    for (size_t row = 0; row < rows; ++row) {
-        const uint16_t *input = src + row * stride;
-        float *output = dst + row * width;
-        size_t channel = 0;
-        for (; width - channel >= 8; channel += 8) {
-            uint16x8_t bits = vld1q_u16(input + channel);
-            vst1q_f32(output + channel, widen_16bit(vget_low_u16(bits), fp16));
-            vst1q_f32(output + channel + 4, widen_high_16bit(bits, fp16));
-        }
-        for (; channel < width; ++channel) {
-            output[channel] = fp16 ? redwood_fp16(input[channel]) : redwood_bf16(input[channel]);
-        }
-    }
-}
-
-static RedwoodStatus ordinary_inputs(void *opaque, size_t index, size_t worker) {
-    (void)worker;
-    const RedwoodAttentionTask *task = opaque;
-    const RedwoodAttentionParameters *p = task->parameters;
-    if (task->context->is_cancelled(task->context->cancellation_context)) {
-        return REDWOOD_CANCELLED;
-    }
-    if (!atomic_load_explicit(task->ordinary, memory_order_relaxed)) {
-        return REDWOOD_OK;
-    }
-    size_t queries = p->heads * p->queries;
-    size_t first_key = blas_first_key(p);
-    size_t keys = p->kv_heads * (p->length - first_key);
-    size_t total = queries + 2 * keys;
-    size_t first = index * 128;
-    size_t last = total - first < 128 ? total : first + 128;
-    uint32x4_t minimum = vdupq_n_u32(UINT32_MAX), maximum = vdupq_n_u32(0);
-    uint16x8_t min_16bit = vdupq_n_u16(UINT16_MAX), max_16bit = vdupq_n_u16(0);
-    bool fp16 = p->q_dtype == REDWOOD_FP16;
-    /* Keep large logits on the channel-ordered 64-wide kernel. */
-    uint32_t fp32_limit = redwood_attention_blocked(p) ? UINT32_C(0x41000000) : UINT32_C(0x4f800000);
-    uint16_t low = fp16 ? 0 : 0x2f80;
-    uint16_t high = fp16 ? 0x5c00 : 0x4380;  /* 256 in either format */
-    float scale = p->default_scale ? 1.0f / sqrtf((float)p->key_dim) : fabsf(p->scale);
-    for (size_t row = first; row < last; ++row) {
-        if ((row & 7) == 0 && task->context->is_cancelled(task->context->cancellation_context)) {
-            return REDWOOD_CANCELLED;
-        }
-        const void *data;
-        size_t base, channels;
-        if (row < queries) {
-            base = row / p->heads * p->q_strides[1] + row % p->heads * p->q_strides[0];
-            data = task->query;
-            channels = p->key_dim;
-        } else {
-            bool values = row - queries >= keys;
-            size_t key = row - queries - (values ? keys : 0);
-            const size_t *strides = values ? p->v_strides : p->k_strides;
-            base = (key / p->kv_heads + first_key) * strides[1] + key % p->kv_heads * strides[0];
-            data = values ? task->values : task->keys;
-            channels = values ? p->value_dim : p->key_dim;
-        }
-        size_t channel = 0;
-        if (p->q_dtype != REDWOOD_FP32) {
-            const uint16_t *bits = (const uint16_t *)data + base;
-            bool score_operand = row < queries || row - queries < keys;
-            float32x4_t energy0 = vdupq_n_f32(0), energy1 = energy0;
-            for (; channels - channel >= 8; channel += 8) {
-                uint16x8_t value = vandq_u16(vld1q_u16(bits + channel), vdupq_n_u16(0x7fff));
-                max_16bit = vmaxq_u16(max_16bit, value);
-                if (score_operand) {
-                    float32x4_t lo = widen_16bit(vget_low_u16(value), fp16);
-                    float32x4_t hi = widen_high_16bit(value, fp16);
-                    energy0 = vfmaq_f32(energy0, lo, lo);
-                    energy1 = vfmaq_f32(energy1, hi, hi);
-                }
-                value = vbslq_u16(vceqq_u16(value, vdupq_n_u16(0)), vdupq_n_u16(UINT16_MAX), value);
-                min_16bit = vminq_u16(min_16bit, value);
-            }
-            float energy = vaddvq_f32(vaddq_f32(energy0, energy1));
-            for (; channel < channels; ++channel) {
-                uint16_t value = bits[channel] & 0x7fff;
-                if (value && (value < low || value >= high)) {
-                    atomic_store_explicit(task->ordinary, false, memory_order_relaxed);
-                    return REDWOOD_OK;
-                }
-                if (score_operand) {
-                    float x = fp16 ? redwood_fp16(value) : redwood_bf16(value);
-                    energy += x * x;
-                }
-            }
-            /* The row energies bound the scaled sum of absolute dot terms.
-               At width <= 256, this keeps reassociation error below 0.008. */
-            if (score_operand && !(scale * energy <= 256.0f)) {
-                atomic_store_explicit(task->ordinary, false, memory_order_relaxed);
-                return REDWOOD_OK;
-            }
-            continue;
-        }
-        for (; channels - channel >= 4; channel += 4) {
-            uint32x4_t bits = vandq_u32(vreinterpretq_u32_f32(vld1q_f32((const float *)data + base + channel)), vdupq_n_u32(0x7fffffff));
-            maximum = vmaxq_u32(maximum, bits);
-            bits = vbslq_u32(vceqq_u32(bits, vdupq_n_u32(0)), vdupq_n_u32(UINT32_MAX), bits);
-            minimum = vminq_u32(minimum, bits);
-        }
-        for (; channel < channels; ++channel) {
-            uint32_t bits;
-            memcpy(&bits, (const float *)data + base + channel, sizeof(bits));
-            bits &= UINT32_C(0x7fffffff);
-            if (bits && (bits < UINT32_C(0x2f800000) || bits >= fp32_limit)) {
-                atomic_store_explicit(task->ordinary, false, memory_order_relaxed);
-                return REDWOOD_OK;
-            }
-        }
-    }
-    /* Keep large low-precision cancellation cases on the channel-ordered fallback. */
-    if (vminvq_u16(min_16bit) < low || vmaxvq_u16(max_16bit) >= high ||
-        vminvq_u32(minimum) < UINT32_C(0x2f800000) || vmaxvq_u32(maximum) >= fp32_limit) {
-        atomic_store_explicit(task->ordinary, false, memory_order_relaxed);
-    }
-    return REDWOOD_OK;
-}
-
-#ifdef __APPLE__
-static inline float32x4_t dense_exp(float32x4_t x) {
-    /* For -86 <= x <= 0 the scaled result is normal. The bias leaves the rounded
-       power of two in the low mantissa bits for direct exponent adjustment. */
-    float32x4_t bias = vdupq_n_f32(0x1.8p23f);
-    float32x4_t t = vfmaq_n_f32(bias, x, 1.4426950408889634f);
-    float32x4_t value = exp_reduced(x, vsubq_f32(t, bias));
-    uint32x4_t shift = vshlq_n_u32(vreinterpretq_u32_f32(t), 23);
-    return vreinterpretq_f32_u32(vaddq_u32(vreinterpretq_u32_f32(value), shift));
-}
-#endif
-
-static RedwoodStatus blas_tile(const RedwoodAttentionTask *task, size_t index, size_t slot) {
-    const RedwoodAttentionParameters *p = task->parameters;
-    const RedwoodKernelContext *context = task->context;
-    size_t groups = p->queries / task->blas_queries + (p->queries % task->blas_queries != 0);
-    size_t head = index / groups, kv_head = head / (p->heads / p->kv_heads);
-    size_t first = index % groups * task->blas_queries;
-    size_t rows = p->queries - first < task->blas_queries ? p->queries - first : task->blas_queries;
-    size_t fallback_groups = p->queries / 16 + (p->queries % 16 != 0);
-    size_t fallback_size = p->heads * fallback_groups * (p->value_dim + 64);
-    bool packed = p->q_dtype != REDWOOD_FP32;
-    size_t stride = packed ? blas_16bit_stride(p->key_dim, p->value_dim, task->blas_queries, task->blas_keys) :
-        task->blas_queries * (p->value_dim + task->blas_keys);
-    float *workspace = task->scratch + (packed ? 0 : fallback_size);
-    float *scores = workspace + slot * stride;
-#ifdef __APPLE__
-    float shifted[BLAS_EXP_KEYS];
-#endif
-    float *accumulator = scores + task->blas_queries * task->blas_keys;
-    float *packed_query = accumulator + task->blas_queries * p->value_dim;
-    float *packed_kv = packed_query + (packed ? task->blas_queries * p->key_dim : 0);
-    size_t ratio = p->heads / p->kv_heads;
-    bool cache_kv = packed && !p->windowed && groups * ratio >= 3 &&
-        p->length <= task->blas_kv_capacity / (p->key_dim + p->value_dim);
-    if (cache_kv && first == 0 && head % ratio == 0) {
-        for (size_t start = 0; start < p->length; start += 128) {
-            if (context->is_cancelled(context->cancellation_context)) {
-                return REDWOOD_CANCELLED;
-            }
-            size_t count = p->length - start < 128 ? p->length - start : 128;
-            size_t key = kv_head * p->k_strides[0] + start * p->k_strides[1];
-            size_t value = kv_head * p->v_strides[0] + start * p->v_strides[1];
-            convert_16bit(packed_kv + start * p->key_dim, (const uint16_t *)task->keys + key,
-                          count, p->key_dim, p->k_strides[1], p->k_dtype);
-            convert_16bit(packed_kv + p->length * p->key_dim + start * p->value_dim,
-                          (const uint16_t *)task->values + value, count, p->value_dim, p->v_strides[1], p->v_dtype);
-        }
-    }
-    float maximum[BLAS_MAX_QUERIES], denominator[BLAS_MAX_QUERIES];
-    size_t begin[BLAS_MAX_QUERIES], end[BLAS_MAX_QUERIES];
-    size_t first_key = p->length, last_key = 0;
-    float scale = p->default_scale ? 1.0f / sqrtf((float)p->key_dim) : p->scale;
-    for (size_t row = 0; row < rows; ++row) {
-        if (context->is_cancelled(context->cancellation_context)) {
-            return REDWOOD_CANCELLED;
-        }
-        maximum[row] = -INFINITY;
-        denominator[row] = 0;
-        int64_t position = (int64_t)p->length - (int64_t)p->queries + (int64_t)(first + row);
-        end[row] = p->causal ? (position < 0 ? 0 : (size_t)position + 1) : p->length;
-        begin[row] = p->windowed && position >= 0 && (uint64_t)position + 1 > p->window ?
-            (size_t)position + 1 - p->window : 0;
-        if (begin[row] < first_key) {
-            first_key = begin[row];
-        }
-        if (end[row] > last_key) {
-            last_key = end[row];
-        }
-    }
-    if (first_key >= last_key) {
-        memset(accumulator, 0, rows * p->value_dim * sizeof(float));
-    }
-    size_t query_start = head * p->q_strides[0] + first * p->q_strides[1];
-    const float *query;
-    if (packed) {
-        convert_16bit(packed_query, (const uint16_t *)task->query + query_start, rows, p->key_dim, p->q_strides[1], p->q_dtype);
-        query = packed_query;
-    } else {
-        query = (const float *)task->query + query_start;
-    }
-    for (size_t block = first_key; block < last_key; block += task->blas_keys) {
-        if (context->is_cancelled(context->cancellation_context)) {
-            return REDWOOD_CANCELLED;
-        }
-        size_t count = last_key - block < task->blas_keys ? last_key - block : task->blas_keys;
-        size_t key_start = kv_head * p->k_strides[0] + block * p->k_strides[1];
-        const float *keys;
-        if (cache_kv) {
-            keys = packed_kv + block * p->key_dim;
-        } else if (packed) {
-            convert_16bit(packed_kv, (const uint16_t *)task->keys + key_start, count, p->key_dim, p->k_strides[1], p->k_dtype);
-            keys = packed_kv;
-        } else {
-            keys = (const float *)task->keys + key_start;
-        }
-        sgemm(101, 111, 112, (int)rows, (int)count, (int)p->key_dim, scale,
-              query, (int)(packed ? p->key_dim : p->q_strides[1]), keys,
-              (int)(packed ? p->key_dim : p->k_strides[1]), 0, scores, task->blas_keys);
-        if (context->is_cancelled(context->cancellation_context)) {
-            return REDWOOD_CANCELLED;
-        }
-        for (size_t row = 0; row < rows; ++row) {
-            float peak = -INFINITY;
-            float *probabilities = scores + row * task->blas_keys;
-            size_t begin_row = begin[row] > block ? begin[row] - block : 0;
-            size_t end_row = end[row] > block ? end[row] - block : 0;
-            begin_row = begin_row < count ? begin_row : count;
-            end_row = end_row < count ? end_row : count;
-            if (begin_row) {
-                memset(probabilities, 0, begin_row * sizeof(float));
-            }
-            if (end_row < count) {
-                memset(probabilities + end_row, 0, (count - end_row) * sizeof(float));
-            }
-            if (begin_row >= end_row) {
-                continue;
-            }
-            size_t max_key = begin_row;
-            float32x4_t peaks = vdupq_n_f32(-INFINITY);
-            float32x4_t peaks1 = peaks, peaks2 = peaks, peaks3 = peaks;
-            for (; end_row - max_key >= 16; max_key += 16) {
-                float32x4x4_t v = vld1q_f32_x4(probabilities + max_key);
-                peaks = vmaxq_f32(peaks, v.val[0]);
-                peaks1 = vmaxq_f32(peaks1, v.val[1]);
-                peaks2 = vmaxq_f32(peaks2, v.val[2]);
-                peaks3 = vmaxq_f32(peaks3, v.val[3]);
-            }
-            peaks = vmaxq_f32(vmaxq_f32(peaks, peaks1), vmaxq_f32(peaks2, peaks3));
-            for (; end_row - max_key >= 4; max_key += 4) {
-                peaks = vmaxq_f32(peaks, vld1q_f32(probabilities + max_key));
-            }
-            peak = vmaxvq_f32(peaks);
-            for (; max_key < end_row; ++max_key) {
-                peak = fmaxf(peak, probabilities[max_key]);
-            }
-            peak = fmaxf(peak, maximum[row]);
-            float normalization_peak = peak == -INFINITY ? 0 : peak;
-            float previous = maximum[row] == -INFINITY ? 0 : expf(maximum[row] - normalization_peak);
-            maximum[row] = peak;
-            float32x4_t sum = vdupq_n_f32(0);
-            size_t key = begin_row;
-            float block_sum;
-#ifdef __APPLE__
-            if (task->blas_queries == BLAS_MAX_QUERIES || (packed && !p->causal && context->thread_pool->worker_count > 1)) {
-                float32x4_t s1 = sum, s2 = sum, s3 = sum;
-                for (; end_row - key >= 16; key += 16) {
-                    float32x4x4_t v = vld1q_f32_x4(probabilities + key);
-                    float32x4_t least = vminq_f32(vminq_f32(v.val[0], v.val[1]), vminq_f32(v.val[2], v.val[3]));
-                    bool normal = vminvq_f32(least) - normalization_peak >= -86.0f;
-                    for (size_t i = 0; i < 4; ++i) {
-                        float32x4_t x = vsubq_f32(v.val[i], vdupq_n_f32(normalization_peak));
-                        v.val[i] = normal ? dense_exp(x) : exp_negative(x);
-                    }
-                    vst1q_f32_x4(probabilities + key, v);
-                    sum = vaddq_f32(sum, v.val[0]);
-                    s1 = vaddq_f32(s1, v.val[1]);
-                    s2 = vaddq_f32(s2, v.val[2]);
-                    s3 = vaddq_f32(s3, v.val[3]);
-                }
-                sum = vaddq_f32(vaddq_f32(sum, s1), vaddq_f32(s2, s3));
-                block_sum = vaddvq_f32(sum);
-                for (; key < end_row; ++key) {
-                    probabilities[key] = expf(probabilities[key] - normalization_peak);
-                    block_sum += probabilities[key];
-                }
-            } else if (vector_exp != NULL && end_row <= BLAS_EXP_KEYS && end_row - begin_row >= 64) {
-                for (; end_row - key >= 4; key += 4) {
-                    vst1q_f32(shifted + key, vsubq_f32(vld1q_f32(probabilities + key), vdupq_n_f32(normalization_peak)));
-                }
-                for (; key < end_row; ++key) {
-                    shifted[key] = probabilities[key] - normalization_peak;
-                }
-                int elements = (int)(end_row - begin_row);
-                vector_exp(probabilities + begin_row, shifted + begin_row, &elements);
-                for (key = begin_row; end_row - key >= 4; key += 4) {
-                    sum = vaddq_f32(sum, vld1q_f32(probabilities + key));
-                }
-                block_sum = vaddvq_f32(sum);
-                for (; key < end_row; ++key) {
-                    block_sum += probabilities[key];
-                }
-            } else
-#endif
-            {
-                for (; end_row - key >= 4; key += 4) {
-                    float32x4_t value = exp_negative(vsubq_f32(vld1q_f32(probabilities + key), vdupq_n_f32(normalization_peak)));
-                    vst1q_f32(probabilities + key, value);
-                    sum = vaddq_f32(sum, value);
-                }
-                block_sum = vaddvq_f32(sum);
-                for (; key < end_row; ++key) {
-                    probabilities[key] = expf(probabilities[key] - normalization_peak);
-                    block_sum += probabilities[key];
-                }
-            }
-            denominator[row] = denominator[row] * previous + block_sum;
-            if (previous == 1.0f || block == first_key) {
-                continue;
-            }
-            size_t channel = 0;
-            float *output = accumulator + row * p->value_dim;
-            for (; p->value_dim - channel >= 4; channel += 4) {
-                vst1q_f32(output + channel, vmulq_n_f32(vld1q_f32(output + channel), previous));
-            }
-            for (; channel < p->value_dim; ++channel) {
-                output[channel] *= previous;
-            }
-        }
-        size_t value_start = kv_head * p->v_strides[0] + block * p->v_strides[1];
-        const float *values;
-        if (cache_kv) {
-            values = packed_kv + p->length * p->key_dim + block * p->value_dim;
-        } else if (packed) {
-            convert_16bit(packed_kv, (const uint16_t *)task->values + value_start, count, p->value_dim, p->v_strides[1], p->v_dtype);
-            values = packed_kv;
-        } else {
-            values = (const float *)task->values + value_start;
-        }
-        sgemm(101, 111, 111, (int)rows, (int)p->value_dim, (int)count, 1, scores, task->blas_keys,
-              values, (int)(packed ? p->value_dim : p->v_strides[1]), block == first_key ? 0 : 1, accumulator, (int)p->value_dim);
-    }
-    for (size_t row = 0; row < rows; ++row) {
-        if (context->is_cancelled(context->cancellation_context)) {
-            return REDWOOD_CANCELLED;
-        }
-        float reciprocal = 1.0f / (denominator[row] > 0 ? denominator[row] : 1.0f);
-        size_t output_start = ((first + row) * p->heads + head) * p->value_dim;
-        const float *input = accumulator + row * p->value_dim;
-        if (p->output_dtype == REDWOOD_FP16) {
-            uint16_t *output = (uint16_t *)task->output + output_start;
-            size_t channel = 0;
-            for (; p->value_dim - channel >= 4; channel += 4) {
-                vst1_u16(output + channel, vreinterpret_u16_f16(vcvt_f16_f32(
-                    vmulq_n_f32(vld1q_f32(input + channel), reciprocal))));
-            }
-            for (; channel < p->value_dim; ++channel) {
-                output[channel] = redwood_to_fp16(input[channel] * reciprocal);
-            }
-            continue;
-        }
-        if (packed) {
-            for (size_t channel = 0; channel < p->value_dim; ++channel) {
-                RedwoodValue result = {.f = input[channel] * reciprocal};
-                redwood_store(task->output, output_start + channel, REDWOOD_BF16, result);
-            }
-            continue;
-        }
-        float *output = (float *)task->output + output_start;
-        size_t channel = 0;
-        for (; p->value_dim - channel >= 4; channel += 4) {
-            vst1q_f32(output + channel, vmulq_n_f32(vld1q_f32(input + channel), reciprocal));
-        }
-        for (; channel < p->value_dim; ++channel) {
-            output[channel] = input[channel] * reciprocal;
-        }
-    }
-    return REDWOOD_OK;
-}
-
-static RedwoodStatus fallback_blas_tile(void *opaque, size_t index, size_t worker) {
-    const RedwoodAttentionTask *task = opaque;
-    const RedwoodAttentionParameters *p = task->parameters;
-    size_t groups = p->queries / task->blas_queries + (p->queries % task->blas_queries != 0);
-    size_t fallback_groups = p->queries / 16 + (p->queries % 16 != 0);
-    size_t head = index / groups, first = index % groups * task->blas_queries;
-    size_t last = p->queries - first < task->blas_queries ? p->queries : first + task->blas_queries;
-    for (size_t query = first; query < last; query += 16) {
-        RedwoodStatus status = redwood_attention_task(opaque, head * fallback_groups + query / 16, worker);
-        if (status != REDWOOD_OK) {
-            return status;
-        }
-    }
-    return REDWOOD_OK;
-}
-
-static RedwoodStatus blas_task(void *opaque, size_t slot, size_t worker) {
-    const RedwoodAttentionTask *task = opaque;
-    const RedwoodAttentionParameters *p = task->parameters;
-    size_t groups = p->queries / task->blas_queries + (p->queries % task->blas_queries != 0);
-    size_t tiles = p->heads * groups;
-    size_t slots = task->blas_jobs;
-    size_t workspace = slots >= task->context->thread_pool->worker_count ? worker : slot;
-    bool enabled = true;
-#ifdef __APPLE__
-    bool packed = p->q_dtype != REDWOOD_FP32;
-    if (packed && !attention_default_fpcr()) {
-        atomic_store_explicit(task->ordinary, false, memory_order_relaxed);
-        return REDWOOD_OK;
-    }
-    unsigned previous = get_threading();
-    if (previous != 1) {
-        enabled = set_threading(1) == 0;
-    }
-    if (packed && !enabled) {
-        atomic_store_explicit(task->ordinary, false, memory_order_relaxed);
-        return REDWOOD_OK;
-    }
-#endif
-    RedwoodStatus status = REDWOOD_OK;
-    for (size_t index = slot; index < tiles;) {
-#ifdef __APPLE__
-        if (packed && !atomic_load_explicit(task->ordinary, memory_order_relaxed)) {
-            break;
-        }
-#endif
-        /* Schedule longer causal rows first to balance the final tasks. */
-        size_t tile = p->causal && slots > 1 ? (index % p->heads) * groups + (groups - 1 - index / p->heads) : index;
-        status = enabled ? blas_tile(task, tile, workspace) : fallback_blas_tile(opaque, tile, worker);
-        if (status != REDWOOD_OK || tiles - index <= slots) {
-            break;
-        }
-        index += slots;
-    }
-#ifdef __APPLE__
-    if (enabled && previous != 1) {
-        (void)set_threading(previous);
-    }
-#endif
-    return status;
-}
-
 static bool attention_default_fpcr(void) {
     uint64_t fpcr;
     __asm__ volatile("mrs %0, fpcr" : "=r"(fpcr));
@@ -3010,7 +2212,7 @@ REDWOOD_KERNEL RedwoodStatus redwood_neon_attention(
     }
     atomic_bool ordinary = ATOMIC_VAR_INIT(true);
     RedwoodAttentionTask task = {
-        outputs[0], query, key, inputs[2], scratch, p, context, false, &ordinary, 64, 128, 0, 0
+        outputs[0], query, key, inputs[2], scratch, p, context, &ordinary
     };
     size_t visible = p->windowed && p->window < p->length ? p->window : p->length;
     size_t ratio = p->heads / p->kv_heads;
@@ -3058,90 +2260,6 @@ REDWOOD_KERNEL RedwoodStatus redwood_neon_attention(
         }
     }
     bool optimized = optimized_layout(p);
-    task.blas_queries = p->queries >= 512 && visible >= 512 ? 128 : 64;
-    task.blas_keys = visible >= 256 ? 256 : 128;
-    float scale = p->default_scale ? 1.0f / sqrtf((float)p->key_dim) : p->scale;
-    bool blas_rows = !p->length || p->kv_heads <= (SIZE_MAX - p->heads * p->queries) / 2 / p->length;
-    bool blas_fp32 = optimized && p->q_dtype == REDWOOD_FP32 &&
-        p->k_dtype == REDWOOD_FP32 && p->v_dtype == REDWOOD_FP32;
-    bool blas_16bit = false;
-#ifdef __APPLE__
-    blas_16bit = blas_16bit_layout(p) && p->queries >= BLAS_16BIT_QUERIES && attention_default_fpcr() &&
-        (((uintptr_t)inputs[0] | (uintptr_t)inputs[1] | (uintptr_t)inputs[2] | (uintptr_t)outputs[0]) & 1) == 0;
-#else
-    blas_fp32 = blas_fp32 && !redwood_attention_blocked(p);
-#endif
-    if (blas_16bit) {
-        task.blas_queries = BLAS_16BIT_QUERIES;
-        task.blas_keys = BLAS_16BIT_KEYS;
-        if (p->queries >= BLAS_16BIT_LONG_MIN_LENGTH && visible >= BLAS_16BIT_LONG_MIN_LENGTH) {
-            task.blas_queries = BLAS_16BIT_LONG_QUERIES;
-            task.blas_keys = BLAS_16BIT_LONG_KEYS;
-        }
-    }
-    // Long, dense FP32 attention has at least four query tiles to share scratch.
-    size_t max_dim = blas_fp32 && !p->causal && !p->windowed && p->queries >= 512 && visible >= 512 ? 1024 : 256;
-    if ((blas_16bit || blas_fp32) &&
-        p->queries >= 32 && visible >= 64 && p->key_dim >= 64 && p->key_dim <= max_dim &&
-        p->value_dim >= 64 && p->value_dim <= max_dim && p->q_strides[1] >= p->key_dim &&
-        p->k_strides[1] >= p->key_dim && p->v_strides[1] >= p->value_dim && p->q_strides[1] <= INT32_MAX &&
-        p->k_strides[1] <= INT32_MAX && p->v_strides[1] <= INT32_MAX && blas_rows &&
-        isfinite(scale) && fabsf(scale) <= (blas_16bit ? 0.25f : 1.0f) && initialize_blas(context)) {
-        size_t rows = p->heads * p->queries + 2 * p->kv_heads * (p->length - blas_first_key(p));
-        size_t groups = rows / 128 + (rows % 128 != 0);
-        RedwoodStatus status = context->thread_pool->run(context->thread_pool->context, groups, ordinary_inputs, &task);
-        if (status != REDWOOD_OK) {
-            return status;
-        }
-        if (atomic_load_explicit(&ordinary, memory_order_relaxed)) {
-            size_t groups = p->queries / task.blas_queries + (p->queries % task.blas_queries != 0);
-            size_t max_slots = blas_16bit ? BLAS_16BIT_SLOTS : 128;
-            task.blas_jobs = p->heads * groups < max_slots ? p->heads * groups : max_slots;
-            if (p->value_dim > 256) {
-                // Trade concurrent tiles for wider accumulators within the reserved FP32 workspace.
-                task.blas_jobs = task.blas_jobs * (256 + task.blas_keys) / (p->value_dim + task.blas_keys);
-            }
-            size_t workers = context->thread_pool->worker_count;
-            if (workers == 1) {
-                if (blas_16bit) {
-                    /* Reuse spare worker slots for a wider dense tile and one KV head. */
-                    size_t capacity = task.blas_jobs * blas_16bit_stride(
-                        p->key_dim, p->value_dim, task.blas_queries, task.blas_keys
-                    );
-                    if (!p->causal && !p->windowed && p->queries >= BLAS_MAX_QUERIES) {
-                        size_t keys = p->length < BLAS_DENSE_KEYS ? (p->length + 15) & ~(size_t)15 : BLAS_DENSE_KEYS;
-                        if (blas_16bit_stride(p->key_dim, p->value_dim, BLAS_MAX_QUERIES, keys) <= capacity) {
-                            task.blas_queries = BLAS_MAX_QUERIES;
-                            task.blas_keys = keys;
-                        }
-                    }
-                    task.blas_kv_capacity = capacity - task.blas_queries * (task.blas_keys + p->key_dim + p->value_dim);
-                }
-                task.blas_jobs = 1;
-            } else if (workers <= task.blas_jobs) {
-                /* Each worker can reuse one slot while the pool assigns tiles dynamically. */
-                if (blas_16bit && !p->causal && !p->windowed) {
-                    size_t capacity = task.blas_jobs * blas_16bit_stride(
-                        p->key_dim, p->value_dim, task.blas_queries, task.blas_keys
-                    );
-                    while (task.blas_keys < BLAS_DENSE_KEYS && task.blas_keys < p->length) {
-                        size_t keys = task.blas_keys * 2;
-                        if (blas_16bit_stride(p->key_dim, p->value_dim, task.blas_queries, keys) > capacity / workers) {
-                            break;
-                        }
-                        task.blas_keys = keys;
-                    }
-                }
-                task.blas_jobs = p->heads * groups;
-            }
-            status = context->thread_pool->run(context->thread_pool->context, task.blas_jobs, blas_task, &task);
-            if (status != REDWOOD_OK || !blas_16bit ||
-                atomic_load_explicit(&ordinary, memory_order_relaxed)) {
-                return status;
-            }
-            /* BLAS has drained, so the legacy path can reuse scratch and overwrite output. */
-        }
-    }
     if (redwood_attention_blocked(p)) {
         RedwoodStatus status = context->thread_pool->run(context->thread_pool->context, p->kv_heads, redwood_attention_pack, &task);
         if (status != REDWOOD_OK) {
@@ -3150,17 +2268,6 @@ REDWOOD_KERNEL RedwoodStatus redwood_neon_attention(
         size_t tiles = p->queries / 4 + (p->queries % 4 != 0);
         size_t count = p->heads * tiles < 64 ? p->heads * tiles : 64;
         return context->thread_pool->run(context->thread_pool->context, count, redwood_attention_blocks, &task);
-    }
-    bool checked_rows = !p->length || p->kv_heads <= (SIZE_MAX - p->heads * p->queries) / p->length;
-    if (optimized && visible != 0 && p->q_dtype == REDWOOD_BF16 && p->k_dtype == REDWOOD_BF16 && checked_rows &&
-        (p->queries >= 16 || (visible >= 256 && (!p->windowed || p->window >= p->length / 4))) && available_bf16()) {
-        size_t rows = p->queries * p->heads + p->length * p->kv_heads;
-        size_t groups = rows / 128 + (rows % 128 != 0);
-        RedwoodStatus status = context->thread_pool->run(context->thread_pool->context, groups, check_bf16, &task);
-        if (status != REDWOOD_OK) {
-            return status;
-        }
-        task.use_bf16 = atomic_load_explicit(&ordinary, memory_order_relaxed);
     }
     if (optimized && p->queries <= 4 && visible >= 1024 && context->thread_pool->worker_count > p->heads) {
         size_t jobs = p->heads * p->queries;
@@ -3172,7 +2279,7 @@ REDWOOD_KERNEL RedwoodStatus redwood_neon_attention(
         }
         return context->thread_pool->run(context->thread_pool->context, jobs, redwood_attention_merge, &task);
     }
-    if (optimized && visible != 0 && (p->queries >= 16 || !task.use_bf16)) {
+    if (optimized && visible != 0) {
         size_t groups = p->queries / 4 + (p->queries % 4 != 0);
         size_t slots = p->heads * groups < 128 ? p->heads * groups : 128;
         return context->thread_pool->run(context->thread_pool->context, slots, redwood_attention_tiled_task, &task);
@@ -3228,11 +2335,9 @@ REDWOOD_KERNEL const RedwoodParameterSchema *redwood_neon_attention_parameters(v
 }
 
 REDWOOD_KERNEL const RedwoodCapabilities *redwood_neon_attention_capabilities(void) {
-    /* NEON is mandatory in the AArch64 baseline used by Apple builds. */
-#if defined(__APPLE__)
-    static const RedwoodCapabilities capabilities = {REDWOOD_KERNEL_ABI_VERSION, REDWOOD_CAP_LIBM};
-#else
-    static const RedwoodCapabilities capabilities = {REDWOOD_KERNEL_ABI_VERSION, REDWOOD_CAP_NEON | REDWOOD_CAP_LIBM};
-#endif
+    static const RedwoodCapabilities capabilities = {
+        REDWOOD_KERNEL_ABI_VERSION,
+        REDWOOD_CAP_NEON | REDWOOD_CAP_LIBM
+    };
     return &capabilities;
 }

@@ -1,11 +1,5 @@
 #include "common.h"
 #include <arm_neon.h>
-#if defined(__APPLE__) && defined(__aarch64__)
-/* AArch64 NEON is baseline; the macOS catalog does not read CPU feature flags. */
-#define REDWOOD_NEON_REQUIRED UINT64_C(0)
-#else
-#define REDWOOD_NEON_REQUIRED REDWOOD_CAP_NEON
-#endif
 typedef struct {
     size_t rows;
     size_t width;
@@ -142,6 +136,6 @@ REDWOOD_KERNEL const RedwoodParameterSchema *redwood_neon_bias_add_parameters(vo
     return &schema;
 }
 REDWOOD_KERNEL const RedwoodCapabilities *redwood_neon_bias_add_capabilities(void) {
-    static const RedwoodCapabilities caps = {REDWOOD_KERNEL_ABI_VERSION, REDWOOD_NEON_REQUIRED};
+    static const RedwoodCapabilities caps = {REDWOOD_KERNEL_ABI_VERSION, REDWOOD_CAP_NEON};
     return &caps;
 }

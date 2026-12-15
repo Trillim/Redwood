@@ -1,10 +1,6 @@
 #include "common.h"
 #include <math.h>
 #include <string.h>
-#ifdef __APPLE__
-#include <dlfcn.h>
-#include <stdatomic.h>
-#endif
 
 static inline bool redwood_payload_size(size_t rows, size_t columns, uint32_t dtype, size_t *bytes) {
     size_t width = redwood_itemsize(dtype);
@@ -78,47 +74,6 @@ typedef struct {
 #define BLAS_QUERY_TILE 32
 #define BLAS_SLOTS 32
 #define BLAS_ROW_WORK_LIMIT (1024 * 1024)
-
-typedef void (*Sgemm)(int, int, int, int, int, int, float, const float *, int,
-                      const float *, int, float, float *, int);
-typedef unsigned (*GetThreading)(void);
-typedef int (*SetThreading)(unsigned);
-
-static Sgemm sgemm;
-static GetThreading get_threading;
-static SetThreading set_threading;
-static atomic_uint blas_state;
-
-static bool initialize_blas(void) {
-    if (atomic_load_explicit(&blas_state, memory_order_acquire) != 2) {
-        unsigned expected = 0;
-        if (atomic_compare_exchange_strong_explicit(&blas_state, &expected, 1,
-                                                    memory_order_acq_rel, memory_order_acquire)) {
-            void *library = dlopen("/System/Library/Frameworks/Accelerate.framework/Accelerate",
-                                   RTLD_LOCAL | RTLD_LAZY);
-            if (library) {
-                void *multiply = dlsym(library, "cblas_sgemm$NEWLAPACK");
-                if (!multiply) {
-                    multiply = dlsym(library, "cblas_sgemm");
-                }
-                void *get = dlsym(library, "BLASGetThreading");
-                void *set = dlsym(library, "BLASSetThreading");
-                if (multiply && get && set) {
-                    memcpy(&sgemm, &multiply, sizeof(sgemm));
-                    memcpy(&get_threading, &get, sizeof(get_threading));
-                    memcpy(&set_threading, &set, sizeof(set_threading));
-                } else {
-                    dlclose(library);
-                }
-            }
-            atomic_store_explicit(&blas_state, 2, memory_order_release);
-        } else {
-            while (atomic_load_explicit(&blas_state, memory_order_acquire) != 2) {
-            }
-        }
-    }
-    return sgemm != NULL;
-}
 
 static bool blas_shape(const RedwoodAttentionParameters *p) {
     /* Bound work between cancellation checks around each matrix product. */
@@ -444,6 +399,7 @@ static void normalize_scores(float *scores, const void *mask, size_t mask_offset
 
 static RedwoodStatus blas_tile(const RedwoodAttentionTask *task, size_t index,
                               float *scores, float *result) {
+    const RedwoodBlas *blas = redwood_blas(task->context);
     const RedwoodAttentionParameters *p = task->parameters;
     if (task->context->is_cancelled(task->context->cancellation_context)) {
         return REDWOOD_CANCELLED;
@@ -469,8 +425,8 @@ static RedwoodStatus blas_tile(const RedwoodAttentionTask *task, size_t index,
     const float *v = task->scratch + kv_head * p->length * p->value_dim;
     size_t query_stride = direct_q ? p->q_strides[1] : p->key_dim;
     size_t key_stride = direct_k ? p->k_strides[1] : p->key_dim;
-    sgemm(101, 111, 112, (int)count, (int)p->length, (int)p->key_dim, 1.0f,
-          q, (int)query_stride, k, (int)key_stride, 0.0f, scores, (int)p->length);
+    blas->sgemm(101, 111, 112, (int)count, (int)p->length, (int)p->key_dim, 1.0f,
+                q, (int)query_stride, k, (int)key_stride, 0.0f, scores, (int)p->length);
     float scale = p->default_scale ? 1.0f / sqrtf((float)p->key_dim) : p->scale;
     for (size_t row = 0; row < count; ++row) {
         if (task->context->is_cancelled(task->context->cancellation_context)) {
@@ -479,8 +435,8 @@ static RedwoodStatus blas_tile(const RedwoodAttentionTask *task, size_t index,
         size_t offset = head * p->mask_strides[0] + (first + row) * p->mask_strides[1];
         normalize_scores(scores + row * p->length, task->mask, offset, p, scale);
     }
-    sgemm(101, 111, 111, (int)count, (int)p->value_dim, (int)p->length, 1.0f,
-          scores, (int)p->length, v, (int)p->value_dim, 0.0f, result, (int)p->value_dim);
+    blas->sgemm(101, 111, 111, (int)count, (int)p->value_dim, (int)p->length, 1.0f,
+                scores, (int)p->length, v, (int)p->value_dim, 0.0f, result, (int)p->value_dim);
     if (task->context->is_cancelled(task->context->cancellation_context)) {
         return REDWOOD_CANCELLED;
     }
@@ -497,6 +453,7 @@ static RedwoodStatus blas_tile(const RedwoodAttentionTask *task, size_t index,
 static RedwoodStatus blas_task(void *opaque, size_t slot, size_t worker) {
     (void)worker;
     const RedwoodAttentionTask *task = opaque;
+    const RedwoodBlas *blas = redwood_blas(task->context);
     const RedwoodAttentionParameters *p = task->parameters;
     size_t slots = blas_slots(p);
     size_t jobs = p->heads * blas_tiles(p);
@@ -505,8 +462,8 @@ static RedwoodStatus blas_task(void *opaque, size_t slot, size_t worker) {
         packed_rows(p->kv_heads, p->length, p->key_dim, p->k_strides) +
         slot * BLAS_QUERY_TILE * (p->length + p->value_dim);
     float *result = scores + BLAS_QUERY_TILE * p->length;
-    unsigned previous = get_threading();
-    bool restore = previous != 1 && set_threading(1) == 0;
+    unsigned previous = blas->get_threading();
+    bool restore = previous != 1 && blas->set_threading(1) == 0;
     RedwoodStatus status = REDWOOD_OK;
     for (size_t index = slot; index < jobs; index += slots) {
         status = blas_tile(task, index, scores, result);
@@ -515,7 +472,7 @@ static RedwoodStatus blas_task(void *opaque, size_t slot, size_t worker) {
         }
     }
     if (restore) {
-        (void)set_threading(previous);
+        (void)blas->set_threading(previous);
     }
     return status;
 }
@@ -534,7 +491,8 @@ REDWOOD_KERNEL RedwoodStatus redwood_scalar_attention_mask(
         HAS_SINKS ? inputs[3 + HAS_MASK] : NULL, scratch, p, context
     };
 #ifdef __APPLE__
-    if (p->heads && blas_shape(p) && initialize_blas()) {
+    const RedwoodBlas *blas = redwood_blas(context);
+    if (p->heads && blas_shape(p) && blas->get_threading && blas->set_threading) {
         const RedwoodThreadPool *pool = context->thread_pool;
         float *packed = scratch;
         PackTask values = {inputs[2], p->v_strides, packed, p->length, p->value_dim, p->v_dtype, context};
@@ -644,6 +602,12 @@ REDWOOD_KERNEL const RedwoodParameterSchema *redwood_scalar_attention_mask_param
 }
 
 REDWOOD_KERNEL const RedwoodCapabilities *redwood_scalar_attention_mask_capabilities(void) {
-    static const RedwoodCapabilities capabilities = {REDWOOD_KERNEL_ABI_VERSION, REDWOOD_CAP_LIBM};
+    static const RedwoodCapabilities capabilities = {
+        REDWOOD_KERNEL_ABI_VERSION,
+        REDWOOD_CAP_LIBM
+#if defined(__APPLE__)
+        | REDWOOD_CAP_ACCELERATE
+#endif
+    };
     return &capabilities;
 }

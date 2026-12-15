@@ -1,8 +1,5 @@
 #include "common.h"
 #include <limits.h>
-#ifdef __APPLE__
-#include <dlfcn.h>
-#endif
 
 #define TRANSPOSED 0
 #define BIASED 1
@@ -222,9 +219,6 @@ typedef struct {
     const Task *task;
     float *weights;
     size_t lanes;
-    void (*sgemm)(int, int, int, int, int, int, float, const float *, int, const float *, int, float, float *, int);
-    unsigned (*get_threading)(void);
-    int (*set_threading)(unsigned);
 } ImageJob;
 
 static RedwoodStatus image_weights(void *opaque, size_t lane, size_t worker) {
@@ -258,8 +252,9 @@ static RedwoodStatus image_tiles(void *opaque, size_t lane, size_t worker) {
         width = limit;
     }
     float *packed = job->weights + (p->outputs + lane * width) * k;
-    unsigned previous = job->get_threading();
-    if (previous != 1 && job->set_threading(1) != 0) {
+    const RedwoodBlas *blas = redwood_blas(task->context);
+    unsigned previous = blas->get_threading();
+    if (previous != 1 && blas->set_threading(1) != 0) {
         return REDWOOD_ERROR;
     }
     RedwoodStatus status = REDWOOD_OK;
@@ -282,8 +277,8 @@ static RedwoodStatus image_tiles(void *opaque, size_t lane, size_t worker) {
             }
             size_t m = p->outputs - output < 128 ? p->outputs - output : 128;
             float *target = (float *)task->output + output * task->output_volume + first;
-            job->sgemm(101, 111, 111, (int)m, (int)n, (int)k, 1.0f, job->weights + output * k, (int)k,
-                  packed, (int)n, 0.0f, target, (int)task->output_volume);
+            blas->sgemm(101, 111, 111, (int)m, (int)n, (int)k, 1.0f, job->weights + output * k, (int)k,
+                        packed, (int)n, 0.0f, target, (int)task->output_volume);
             for (size_t i = 0; i < m; ++i) {
                 float bias = redwood_load(task->bias, output + i, p->bias_dtype).f;
                 for (size_t j = 0; j < n; ++j) {
@@ -294,7 +289,7 @@ static RedwoodStatus image_tiles(void *opaque, size_t lane, size_t worker) {
     }
 done:
     if (previous != 1) {
-        (void)job->set_threading(previous);
+        (void)blas->set_threading(previous);
     }
     return status;
 }
@@ -321,24 +316,13 @@ static bool image_winograd(const Parameters *p, size_t pixels) {
 static RedwoodStatus transform_image(ImageJob *job);
 
 static RedwoodStatus convolve_image(const Task *task, float *scratch) {
-    void *library = dlopen("/System/Library/Frameworks/Accelerate.framework/Accelerate", RTLD_LOCAL | RTLD_LAZY);
-    if (!library) {
+    const RedwoodBlas *blas = redwood_blas(task->context);
+    if (!blas->get_threading || !blas->set_threading) {
         return REDWOOD_ERROR;
     }
     ImageJob job = {.task = task, .weights = scratch};
-    void *gemm = dlsym(library, "cblas_sgemm$NEWLAPACK");
-    void *getter = dlsym(library, "BLASGetThreading"), *setter = dlsym(library, "BLASSetThreading");
-    memcpy(&job.sgemm, &gemm, sizeof(job.sgemm));
-    memcpy(&job.get_threading, &getter, sizeof(job.get_threading));
-    memcpy(&job.set_threading, &setter, sizeof(job.set_threading));
-    if (!job.sgemm || !job.get_threading || !job.set_threading) {
-        dlclose(library);
-        return REDWOOD_ERROR;
-    }
     if (image_winograd(task->p, task->output_volume)) {
-        RedwoodStatus status = transform_image(&job);
-        dlclose(library);
-        return status;
+        return transform_image(&job);
     }
     const RedwoodThreadPool *pool = task->context->thread_pool;
     // Share expanded weights and give each task a private strip of the packing buffer.
@@ -357,7 +341,6 @@ static RedwoodStatus convolve_image(const Task *task, float *scratch) {
         status = lanes == 1 ? image_tiles(&job, 0, 0) :
             pool->run(pool->context, lanes, image_tiles, &job);
     }
-    dlclose(library);
     return status;
 }
 #endif
@@ -806,17 +789,18 @@ static RedwoodStatus image_planes(void *opaque, size_t plane, size_t worker) {
     if (task->context->is_cancelled(task->context->cancellation_context)) {
         return REDWOOD_CANCELLED;
     }
-    unsigned previous = job->get_threading();
-    if (previous != 1 && job->set_threading(1) != 0) {
+    const RedwoodBlas *blas = redwood_blas(task->context);
+    unsigned previous = blas->get_threading();
+    if (previous != 1 && blas->set_threading(1) != 0) {
         return REDWOOD_ERROR;
     }
     size_t m = task->p->outputs, n = t->tiles, k = task->p->channels;
-    job->sgemm(101, 111, 111, (int)m, (int)n, (int)k, 1.0f,
-               job->weights + plane * plane_stride(m * k), (int)k,
-               t->inputs + plane * plane_stride(k * n), (int)n, 0.0f,
-               t->products + plane * plane_stride(m * n), (int)n);
+    blas->sgemm(101, 111, 111, (int)m, (int)n, (int)k, 1.0f,
+                job->weights + plane * plane_stride(m * k), (int)k,
+                t->inputs + plane * plane_stride(k * n), (int)n, 0.0f,
+                t->products + plane * plane_stride(m * n), (int)n);
     if (previous != 1) {
-        (void)job->set_threading(previous);
+        (void)blas->set_threading(previous);
     }
     return REDWOOD_OK;
 }
@@ -1718,7 +1702,14 @@ REDWOOD_KERNEL const RedwoodParameterSchema *redwood_neon_conv_nd_bias_parameter
 }
 
 REDWOOD_KERNEL const RedwoodCapabilities *redwood_neon_conv_nd_bias_capabilities(void) {
-    /* NEON is part of the AArch64 baseline. Optional instructions are not used. */
-    static const RedwoodCapabilities caps = {REDWOOD_KERNEL_ABI_VERSION, 0};
-    return &caps;
+#ifdef __APPLE__
+    static const RedwoodCapabilities capabilities = {
+        REDWOOD_KERNEL_ABI_VERSION, REDWOOD_CAP_NEON | REDWOOD_CAP_ACCELERATE
+    };
+#else
+    static const RedwoodCapabilities capabilities = {
+        REDWOOD_KERNEL_ABI_VERSION, REDWOOD_CAP_NEON
+    };
+#endif
+    return &capabilities;
 }

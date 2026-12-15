@@ -1,11 +1,8 @@
 #include "common.h"
 #include <immintrin.h>
-#if defined(__clang__)
-#pragma clang attribute push(__attribute__((target("avx2"))), apply_to = function)
-#elif defined(__GNUC__)
-#pragma GCC target("avx2")
-#endif
 #include <math.h>
+
+#define REDWOOD_AVX2 __attribute__((target("avx2")))
 
 #if defined(__clang__)
 #pragma clang fp contract(off)
@@ -81,7 +78,7 @@ static RedwoodStatus requirements(const void *parameters, size_t *inputs, size_t
     return REDWOOD_OK;
 }
 
-static RedwoodStatus prepare(void *opaque, size_t token, size_t worker) {
+REDWOOD_AVX2 static RedwoodStatus prepare(void *opaque, size_t token, size_t worker) {
     (void)worker;
     const AxialTask *task = opaque;
     const AxialParameters *p = task->parameters;
@@ -112,7 +109,7 @@ static RedwoodStatus prepare(void *opaque, size_t token, size_t worker) {
     return REDWOOD_OK;
 }
 
-static RedwoodStatus rotate(void *opaque, size_t tile, size_t worker) {
+REDWOOD_AVX2 static RedwoodStatus rotate(void *opaque, size_t tile, size_t worker) {
     (void)worker;
     const AxialTask *task = opaque;
     const AxialParameters *p = task->parameters;
@@ -200,7 +197,7 @@ static bool can_alias(const void *parameters, size_t output, size_t input) {
         (p->tokens <= 1 || p->strides[0] == p->heads * p->dim);
 }
 
-REDWOOD_KERNEL RedwoodStatus redwood_x86_axial_rotary(
+REDWOOD_AVX2 REDWOOD_KERNEL RedwoodStatus redwood_x86_axial_rotary(
     void *const *outputs, const void *const *inputs, void *scratch,
     const void *parameters, const RedwoodKernelContext *context
 ) {
@@ -278,7 +275,3 @@ REDWOOD_KERNEL const RedwoodCapabilities *redwood_x86_axial_rotary_capabilities(
     static const RedwoodCapabilities capabilities = {REDWOOD_KERNEL_ABI_VERSION, REDWOOD_CAP_X86_AVX2 | REDWOOD_CAP_LIBM};
     return &capabilities;
 }
-
-#if defined(__clang__)
-#pragma clang attribute pop
-#endif

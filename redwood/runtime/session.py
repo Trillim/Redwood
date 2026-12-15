@@ -19,17 +19,15 @@ class Runtime:
     """Run a compiled model with persistent caches and independently owned outputs."""
 
     def __init__(self, directory: str | Path, *, threads: int | None = None) -> None:
-        from .executor import _CPU
+        from .executor import _Worker
 
         self._lock = RLock()
-        self._closed = False
-        self._failed = False
         self._running = False
         request = _RunRequest(
             directory=Path(directory).expanduser().resolve(), threads=threads
         )
         manifest = _verify(request.directory)
-        self._backend = _CPU(request.directory, manifest, request.threads)
+        self._backend = _Worker(request.directory, manifest, request.threads)
 
     @property
     def inputs(self) -> Mapping[str, TensorSpec]:
@@ -64,8 +62,7 @@ class Runtime:
         A callback exception aborts execution and closes the worker.
         """
         with self._lock:
-            if self._closed or self._failed:
-                raise RuntimeError("model session is closed or failed")
+            self._backend.check_open()
             if self._running:
                 raise RuntimeError("model session is already running")
             if on_token is not None and not callable(on_token):
@@ -73,11 +70,7 @@ class Runtime:
             self._running = True
             try:
                 self._backend.bind_inputs(inputs)
-                try:
-                    return self._backend.execute(on_token)
-                except BaseException:
-                    self._failed = True
-                    raise
+                return self._backend.execute(on_token)
             finally:
                 self._running = False
 
@@ -88,11 +81,10 @@ class Runtime:
     def close(self) -> None:
         self.cancel()
         with self._lock:
-            if not self._closed:
-                self._closed = True
-                self._backend.close()
+            self._backend.close()
 
     def __enter__(self) -> Self:
+        self._backend.check_open()
         return self
 
     def __exit__(

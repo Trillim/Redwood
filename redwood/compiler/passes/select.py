@@ -23,6 +23,7 @@ from ...rdl.core.graph import Graph
 from ...rdl.core.operator import _Operator
 from ..compiler_dataclasses import _ShapeExpression
 from ..kernels.bindings import _DTYPE_IDS
+from ..kernels.native import _SOFTWARE_CAPABILITIES
 from .passes_dataclasses import _KernelMatch, _MatchSet, _Selection
 from .walk import _ordered_operators
 
@@ -44,9 +45,10 @@ _INTRINSICS = (
 
 
 def _wide_linear_blas(candidate: _KernelMatch) -> bool:
-    name = candidate.kernel.name
-    biased = name.endswith("_blas_linear_bias")
-    if not biased and not name.endswith("_blas_linear"):
+    biased = "bias" in candidate.bindings
+    if candidate.bindings.keys() != (
+        {"x", "weight", "bias"} if biased else {"x", "weight"}
+    ):
         return False
     params = candidate.parameters
     fp32 = _DTYPE_IDS["fp32"]
@@ -91,35 +93,32 @@ def _wide_linear_blas(candidate: _KernelMatch) -> bool:
     return params.get("a_dtype") == fp32 or (bf16_input and m * k <= 8 * 1024 * 1024)
 
 
-def _specialization(candidate: _KernelMatch) -> tuple[int, int, int, int]:
+def _specialization(candidate: _KernelMatch) -> tuple[int, int, int, int, int]:
     kernel = candidate.kernel
-    native = kernel.backend != "scalar" and not kernel.name.startswith(
-        f"redwood_{kernel.backend}_scalar_"
+    hardware = kernel.capabilities & 0xFFFFFFFF
+    blas = kernel.capabilities & (
+        _SOFTWARE_CAPABILITIES["openblas"] | _SOFTWARE_CAPABILITIES["accelerate"]
     )
     varying_dtypes = sum(
         field.name.endswith("dtype") for field in kernel.parameter_schema.fields
     )
     parameters = candidate.parameters
-    # The convolution binders gate BLAS on channel counts and workspace.
-    convolution_blas = (
-        kernel.name.endswith(
-            (
-                "_conv_blas",
-                "_conv_bias_blas",
-                "_conv_transpose_blas",
-                "_conv_transpose_bias_blas",
-            )
-        )
-        and parameters.get("dimensions") == 1
-        and parameters.get("output_dtype") == _DTYPE_IDS["fp32"]
-    )
+    # BLAS convolution binders already gate on channel counts and workspace.
+    priority = 0
+    if blas and not hardware:
+        if {"channels", "length", "output_length"} <= parameters.keys():
+            priority = 2
+        elif (
+            parameters.get("dimensions") == 1
+            and parameters.get("output_dtype") == _DTYPE_IDS["fp32"]
+        ) or _wide_linear_blas(candidate):
+            priority = 1
     return (
-        2
-        if kernel.name.endswith("_conv1d_blas")
-        else int(convolution_blas or _wide_linear_blas(candidate)),
-        int(native),
-        (kernel.capabilities & 0xFFFFFFFF).bit_count(),
+        priority,
+        int(bool(hardware)),
+        hardware.bit_count(),
         -varying_dtypes,
+        (kernel.capabilities >> 32).bit_count(),
     )
 
 

@@ -15,7 +15,7 @@ A compiled model can contain several cooperating parts, such as a text encoder, 
 
 ## Start here
 
-- [Installation](installation.md): set up Redwood, its CPU worker and kernels
+- [Installation](installation.md): set up Redwood, its workers and kernels
 - [Quick start](quick-start.md): compile a model and run a request
 - [CLI](cli.md): use `compile`, `run`, `kernels` and `version`
 
@@ -46,7 +46,7 @@ The [compiler](compiler.md) chooses kernels and prepares memory. Its Python impl
 
 ## Current scope
 
-The CPU backends are `scalar`, `x86` and `neon`. Hardware instructions and software libraries are capabilities of individual kernels. Compilation requires compatible kernels for the chosen operations, shapes and dtypes.
+The CPU backends are `scalar`, `x86` and `neon`. Apple silicon Macs also support [Metal](installation.md#metal-on-apple-silicon). Hardware instructions and software libraries are capabilities of individual kernels. Compilation requires compatible kernels for the chosen operations, shapes and dtypes.
 
 Build application services and conversation handling around the Python API.
 

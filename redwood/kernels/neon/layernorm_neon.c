@@ -7,12 +7,6 @@
 #elif defined(__GNUC__)
 #pragma GCC optimize ("fp-contract=off")
 #endif
-#if defined(__APPLE__) && defined(__aarch64__)
-/* AArch64 NEON is baseline; the macOS catalog does not read CPU feature flags. */
-#define REDWOOD_NEON_REQUIRED UINT64_C(0)
-#else
-#define REDWOOD_NEON_REQUIRED REDWOOD_CAP_NEON
-#endif
 typedef struct {
     size_t rows, width;
     uint32_t input_dtype, weight_dtype, bias_dtype, output_dtype;
@@ -242,6 +236,6 @@ REDWOOD_KERNEL const RedwoodParameterSchema *redwood_neon_layernorm_parameters(v
 }
 REDWOOD_KERNEL const RedwoodCapabilities *redwood_neon_layernorm_capabilities(void) {
     static const RedwoodCapabilities capabilities = {REDWOOD_KERNEL_ABI_VERSION,
-                                                     REDWOOD_NEON_REQUIRED | REDWOOD_CAP_LIBM};
+                                                     REDWOOD_CAP_NEON | REDWOOD_CAP_LIBM};
     return &capabilities;
 }

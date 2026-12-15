@@ -28,7 +28,7 @@ The names and shapes above assume an LLM declaring `tokens` and `reset`. Another
 Runtime(directory, *, threads=None)
 ```
 
-`directory` is a compiled model directory. `threads` overrides its execution thread count. Opening the runtime verifies the bundle and prepares native resources. Use a context manager to release them.
+`directory` is a compiled model directory. `threads` overrides the CPU worker's thread count. Opening the runtime verifies the bundle and prepares native resources. Use a context manager to release them.
 
 ### `inputs` and `outputs`
 
@@ -58,7 +58,7 @@ Output arrays are independently owned. They remain valid across later calls, eve
 
 ### `cancel()` and `close()`
 
-`cancel()` requests cancellation without waiting for an active native kernel to complete. `close()` also releases the session's resources. After cancellation or execution failure, close the instance and create a new one.
+`cancel()` requests cancellation without waiting for an active native kernel to complete. `close()` also releases the session's resources. After cancellation or native execution failure, close the instance and create a new one. Entering a `with` block on a closed or failed `Runtime` raises `RuntimeError`.
 
 ## Stream tokens
 
@@ -82,18 +82,20 @@ with Runtime("/path/to/compiled-llm") as runtime:
     )
 ```
 
-Streaming applies to the supported rank-one integer output named `tokens`.
+Streaming applies to a rank-one integer output named `tokens`. On CPU and Metal, the compiler identifies loops that append tokens without revising earlier ones. For these loops, the callback receives tokens during generation. If the compiler cannot establish that earlier tokens are final, the worker sends them after execution finishes.
 
 `TokenEvent` contains `output`, `index` and `token`. The callback runs on the requesting thread and should return promptly. An exception from it aborts execution and invalidates the active session. The final output arrays are still returned when execution completes normally.
 
 ## Errors
 
-`CancelledError` reports cancellation. `ExecutionError` reports native execution failure. Invalid arguments and bundle problems can also raise ordinary Python validation or filesystem errors.
+`ExecutionError` covers native execution failures and has two subclasses. `BusyError` means another session is executing. You can retry the rejected request on the same session. `CancelledError` reports cancellation and requires a fresh session.
+
+Invalid arguments and bundle problems can also raise ordinary Python validation or filesystem errors.
 
 Create a fresh session after failed native execution. See [sessions and cancellation](sessions.md) for recovery and custom processing behavior.
 
 ## Backend boundary
 
-Runtime controls private CPU backend code that allocates memory, owns the thread pool and executes the manifest. Users select the backend during compilation and the thread count during execution.
+The compiled manifest selects the CPU or Metal worker. The CPU worker owns its thread pool. The Metal worker owns its GPU buffers, command queue and compute pipelines. Omit `threads` when opening a Metal model.
 
 A bundle requires compatible instructions, software capabilities and native ABI. See [files and versions](files-and-versions.md).

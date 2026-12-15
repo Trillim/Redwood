@@ -55,7 +55,7 @@ REDWOOD_AVX2 static inline float sum8(__m256 a) {
     return _mm_cvtss_f32(s);
 }
 
-REDWOOD_AVX2 static inline bool redwood_payload_size(size_t rows, size_t columns, uint32_t dtype, size_t *bytes) {
+static inline bool redwood_payload_size(size_t rows, size_t columns, uint32_t dtype, size_t *bytes) {
     size_t itemsize = redwood_itemsize(dtype);
     if (columns != 0 && rows > SIZE_MAX / columns) {
         return false;
@@ -121,7 +121,7 @@ typedef struct {
     const RedwoodKernelContext *context;
 } RedwoodRMSNormTask;
 
-REDWOOD_AVX2 static inline RedwoodStatus redwood_rms_requirements(const void *parameters, size_t *inputs, size_t *outputs,
+static inline RedwoodStatus redwood_rms_requirements(const void *parameters, size_t *inputs, size_t *outputs,
                                                      size_t *scratch) {
     const RedwoodRMSNormParameters *p = (const RedwoodRMSNormParameters *)parameters;
     inputs[0] = 0;
@@ -204,7 +204,7 @@ REDWOOD_AVX2 static RedwoodStatus normalize(void *opaque, size_t row, size_t wor
     return REDWOOD_OK;
 }
 
-REDWOOD_AVX2 static bool can_alias(const void *parameters, size_t output, size_t input) {
+static bool can_alias(const void *parameters, size_t output, size_t input) {
     if (parameters == NULL) {
         return output == 0 && input == 0;
     }

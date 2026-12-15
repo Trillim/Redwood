@@ -374,10 +374,6 @@ REDWOOD_KERNEL const RedwoodParameterSchema *redwood_neon_packed_linear_silu_par
 }
 
 REDWOOD_KERNEL const RedwoodCapabilities *redwood_neon_packed_linear_silu_capabilities(void) {
-#if defined(__APPLE__) && defined(__aarch64__)
-    static const RedwoodCapabilities caps = {REDWOOD_KERNEL_ABI_VERSION, REDWOOD_CAP_LIBM};
-#else
     static const RedwoodCapabilities caps = {REDWOOD_KERNEL_ABI_VERSION, REDWOOD_CAP_NEON | REDWOOD_CAP_LIBM};
-#endif
     return &caps;
 }

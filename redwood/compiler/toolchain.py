@@ -9,11 +9,13 @@ import subprocess
 import sys
 from pathlib import Path
 
+# Apple Clang otherwise emits instructions from the host CPU even with -march=armv8-a.
+_ARM_BASELINE = "-mcpu=generic" if sys.platform == "darwin" else "-march=armv8-a"
 _ARCH_FLAGS = {
     "x86_64": ("-march=x86-64",),
     "amd64": ("-march=x86-64",),
-    "aarch64": ("-march=armv8-a",),
-    "arm64": ("-march=armv8-a",),
+    "aarch64": (_ARM_BASELINE,),
+    "arm64": (_ARM_BASELINE,),
 }
 
 

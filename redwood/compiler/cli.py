@@ -29,7 +29,7 @@ def _parse_args(args: Sequence[str] | None = None) -> _CompileRequest:
         help="bind each RDL checkpoint name to its weights file or directory",
     )
     parser.add_argument("--output", type=Path)
-    parser.add_argument("--backend", choices=("scalar", "x86", "neon"))
+    parser.add_argument("--backend", choices=("scalar", "x86", "neon", "metal"))
     parser.add_argument("--depth", choices=("none", "low", "high"), default="none")
     parser.add_argument("--threads", type=int)
     parser.add_argument(
@@ -72,7 +72,7 @@ def _parse_kernel_args(args: Sequence[str] | None = None) -> _KernelRequest:
         metavar="SOURCE.c",
         help="compile or update custom kernels from these source files",
     )
-    parser.add_argument("--backend", choices=("scalar", "x86", "neon"))
+    parser.add_argument("--backend", choices=("scalar", "x86", "neon", "metal"))
     arguments = parser.parse_intermixed_args(args, namespace=_KernelArguments())
     try:
         return _KernelRequest.model_validate(

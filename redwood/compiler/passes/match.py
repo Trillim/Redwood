@@ -4,7 +4,7 @@ import inspect
 from collections.abc import Callable, Iterator
 from dataclasses import replace
 from functools import cache
-from itertools import chain
+from itertools import chain, combinations, islice, permutations
 from typing import get_args
 
 import numpy as np
@@ -38,6 +38,7 @@ from ..compiler_dataclasses import (
 )
 from ..kernels.bindings import (
     _broadcast_strides,
+    _cast,
     _contiguous_strides,
     _reshape_strides,
     _storage_shape,
@@ -184,6 +185,17 @@ def _equivalent(
     p_fields, t_fields = _fields(p), _fields(t)
 
     def equal_value(a: object, b: object) -> bool:
+        if (
+            isinstance(p.args, _ReshapeArgs)
+            and isinstance(a, Tensor)
+            and isinstance(b, int)
+        ):
+            source = a._producer
+            return (
+                source is not None
+                and isinstance(source.args, _ConstantArgs)
+                and _literal_equal(source.args.value, b)
+            )
         if isinstance(a, Tensor) and isinstance(b, Tensor):
             return _equivalent(
                 a, b, template, state, bindings, parameters, covered, pairs
@@ -404,6 +416,7 @@ def _signature(kernel: _Kernel) -> tuple[tuple[str, inspect.Parameter, object], 
 def _arguments(
     target: _Operator,
     signature: tuple[tuple[str, inspect.Parameter, object], ...],
+    attributes: dict[str, object] | None = None,
 ) -> dict[str, object] | None:
     actual = _fields(target)
     arguments: dict[str, object] = {}
@@ -422,6 +435,12 @@ def _arguments(
             arguments[name] = (
                 None if parameter.default is None else Tensor(_parameter=True)
             )
+        elif (
+            attributes is not None
+            and parameter.kind == inspect.Parameter.KEYWORD_ONLY
+            and name in attributes
+        ):
+            arguments[name] = attributes[name]
         elif parameter.default is not inspect.Parameter.empty:
             arguments[name] = parameter.default
         else:
@@ -517,8 +536,7 @@ def _pattern_pure(region: _Region, state: _MatchingState) -> bool:
             not region.reads
             and not region.writes
             and all(
-                operator.op
-                not in {"cache", "cache_assign", "cache_read", "if"}
+                operator.op not in {"cache", "cache_assign", "cache_read", "if"}
                 and all(_pattern_pure(body, state) for body in operator.regions)
                 for operator in region.operators
             )
@@ -716,6 +734,14 @@ def _captures(
                 )
                 yield from sequence(comparisons, 0, bindings, nested, pairs | {pair})
             return
+        if (
+            isinstance(pattern, Tensor)
+            and isinstance(target, int)
+            and metadata(pattern)
+        ):
+            # Typed replay folds static dimension expressions before comparison.
+            yield _PatternBindings(bindings, pairs)
+            return
         if isinstance(target, Tensor) and isinstance(pattern, (bool, int, float)):
             producer = _unwrapped(target, state)._producer
             if producer is not None and isinstance(producer.args, _ConstantArgs):
@@ -753,7 +779,8 @@ def _captures(
         parameters: dict[Tensor, Tensor],
         pairs: frozenset[tuple[Tensor, Tensor]],
     ) -> Iterator[_PatternBindings]:
-        if index == len(comparisons):
+        # Once every operand is bound, typed replay checks the remaining structure.
+        if index == len(comparisons) or len(bindings) == len(template.inputs):
             yield _PatternBindings(bindings, pairs)
             return
         left, right = comparisons[index]
@@ -976,7 +1003,8 @@ def _pattern(
         facts = _infer(graph, input_shapes=input_shapes)
         if _optimize(graph, facts):
             facts = _infer(graph, input_shapes=input_shapes)
-        return _KernelPattern(leaves, tuple(graph._outputs.values()), facts)
+        ordered = tuple(graph._outputs[f"output{i}"] for i in range(len(outputs)))
+        return _KernelPattern(leaves, ordered, facts)
     except (TypeError, ValueError, IndexError, NotImplementedError):
         return None
 
@@ -1089,6 +1117,76 @@ def _capacity(binding: _TensorBinding) -> int:
     return _byte_size(binding.dtype, tuple(_bound(value) for value in dimensions))
 
 
+def _branch(node: _Operator, regions: dict[_Operator, _Region]) -> Iterator[_Operator]:
+    """Trace a single-use unary chain back to the inputs shared by siblings."""
+    scope = regions[node]
+    yield node
+    while len(node.inputs) == 1:
+        value = node.inputs[0]
+        parent = value._producer
+        if (
+            parent is None
+            or regions.get(parent) is not scope
+            or parent.dependencies
+            or len(parent.outputs) != 1
+            or any(
+                user is not node and regions.get(user) is scope
+                for user in value._consumers
+            )
+            or value in scope.outputs
+        ):
+            break
+        yield parent
+        node = parent
+
+
+def _targets(
+    regions: dict[_Operator, _Region],
+    arities: list[int],
+    state: _MatchingState,
+) -> Iterator[tuple[_Region, _Operator, tuple[Tensor, ...]]]:
+    """Anchor siblings at the last producer, allowing terminal consumers to follow it."""
+    siblings: dict[tuple[int, Tensor], list[_Operator]] = {}
+    barriers = {dep for node in regions for dep in node.dependencies}
+    visited: set[_Operator] = set()
+    for op, scope in regions.items():
+        yield scope, op, op.outputs
+        if op.outputs or op in barriers:
+            visited.add(op)
+        if (
+            not arities
+            or len(op.outputs) != 1
+            or op.dependencies
+            or isinstance(
+                op.args,
+                (_InputArgs, _ConstantArgs, _PermuteArgs, _BroadcastArgs, _ReshapeArgs),
+            )
+            or any(not _pure(body, state) for body in op.regions)
+        ):
+            continue
+        sources = tuple(_branch(op, regions))[-1].inputs
+        seen: set[tuple[_Operator, ...]] = set()
+        for value in sources:
+            peers = siblings.setdefault((id(scope), value), [])
+            peers[:] = [
+                node for node in peers if visited.isdisjoint(node.outputs[0]._consumers)
+            ]
+            for count in arities:
+                if len(peers) < count - 1:
+                    continue
+                # Bound the search on high fan-out inputs. Prefer nearby producers.
+                orders = (
+                    order
+                    for prior in combinations(reversed(peers), count - 1)
+                    for order in permutations((*reversed(prior), op))
+                )
+                for order in islice(orders, 32):
+                    if order not in seen:
+                        seen.add(order)
+                        yield scope, op, tuple(node.outputs[0] for node in order)
+            peers.append(op)
+
+
 def _match(
     graph: Graph,
     kernels: tuple[_Kernel, ...],
@@ -1146,6 +1244,20 @@ def _match(
         symbolic = _template(kernel, default_arguments, state)
         if symbolic is None:
             continue
+        if not symbolic.region.operators:
+            # Reduction transfers also construct the stock cast parameters in the worker.
+            if (
+                kernel.library.name == "kernels.so"
+                and kernel.bind is _cast
+                and len(symbolic.outputs) == 1
+                and symbolic.inputs == {symbolic.outputs[0]: "x"}
+                and kernel.parameter_schema.input_count == 1
+                and kernel.parameter_schema.output_count == 1
+                and kernel.physical_inputs in (None, ("x",))
+                and not kernel.packings
+            ):
+                result.transfers[kernel.backend] = kernel
+            continue
         static[id(kernel)] = default_arguments, symbolic
         for index, operations in enumerate(symbolic.roots):
             for operation in operations:
@@ -1154,7 +1266,16 @@ def _match(
                 ).add(id(kernel))
     by_id = {id(kernel): kernel for kernel in eligible}
     order = {id(kernel): index for index, kernel in enumerate(eligible)}
-    for _, operator in _walk(graph._region):
+    regions = {op: scope for scope, op in _walk(graph._region)}
+    arities = sorted(
+        {
+            k.parameter_schema.output_count
+            for k in eligible
+            if k.parameter_schema.output_count > 1
+        }
+    )
+    for scope, operator, targets in _targets(regions, arities, state):
+        multiple = len(targets) != len(operator.outputs)
         if isinstance(operator.args, (_PermuteArgs, _BroadcastArgs)):
             result.views.add(operator)
         elif isinstance(operator.args, _ReshapeArgs):
@@ -1172,9 +1293,26 @@ def _match(
             operator.args, (_InputArgs, _ConstantArgs)
         ):
             continue
-        matches: list[_KernelMatch] = []
-        roots = tuple(_root_ops(value, state) for value in operator.outputs)
-        internals = {node for body in operator.regions for _, node in _walk(body)}
+        context_args: dict[str, object] = {}
+        if multiple:
+            for value in targets:
+                assert value._producer is not None
+                for ancestor in _branch(value._producer, regions):
+                    for name, field in _fields(ancestor).items():
+                        context_args.setdefault(name, field)
+            for value in operator.inputs:
+                if value._producer is not None:
+                    for name, field in _fields(value._producer).items():
+                        context_args.setdefault(name, field)
+        matches = list(result.candidates.get(operator, ()))
+        roots = tuple(_root_ops(value, state) for value in targets)
+        producers = {t._producer for t in targets if t._producer is not None}
+        internals = {
+            node
+            for parent in producers
+            for body in parent.regions
+            for _, node in _walk(body)
+        }
         indexed: set[int] | None = None
         for index, operations in enumerate(roots):
             candidates = set().union(
@@ -1184,17 +1322,24 @@ def _match(
                 )
             )
             indexed = candidates if indexed is None else indexed & candidates
-        candidate_ids = set(static) if algebraic else (indexed or set())
+        candidate_ids = (
+            set(static) if algebraic and not multiple else (indexed or set())
+        )
         candidate_ids.update(dynamic)
         for kernel_id in sorted(candidate_ids, key=order.__getitem__):
             kernel = by_id[kernel_id]
-            if kernel.parameter_schema.output_count != len(operator.outputs):
+            if kernel.parameter_schema.output_count != len(targets):
+                continue
+            if multiple and any(
+                match.kernel is kernel and set(match.outputs) == set(targets)
+                for match in matches
+            ):
                 continue
             known = static.get(id(kernel))
             arguments = (
                 known[0]
                 if known is not None
-                else _arguments(operator, signatures[id(kernel)])
+                else _arguments(operator, signatures[id(kernel)], context_args)
             )
             if arguments is None:
                 attribute_source = _attribute_source(
@@ -1217,19 +1362,17 @@ def _match(
                     else _template(kernel, arguments, state)
                 )
             symbolic = templates[key]
-            if symbolic is None or len(symbolic.outputs) != len(operator.outputs):
+            if symbolic is None or len(symbolic.outputs) != len(targets):
                 continue
             if all(output in symbolic.inputs for output in symbolic.outputs):
                 continue
             structural = all(a & b for a, b in zip(symbolic.roots, roots, strict=True))
-            if not structural and not algebraic:
+            if not structural and (not algebraic or multiple):
                 continue
-            captures = (
-                _captures(symbolic, operator.outputs, state) if structural else iter(())
-            )
-            if algebraic:
+            captures = _captures(symbolic, targets, state) if structural else iter(())
+            if algebraic and not multiple:
                 captures = chain(
-                    captures, _algebraic_captures(symbolic, operator.outputs, state)
+                    captures, _algebraic_captures(symbolic, targets, state)
                 )
             attempted: set[tuple[tuple[str, Tensor], ...]] = set()
             for captured in captures:
@@ -1259,7 +1402,7 @@ def _match(
                 state.canonical = False
                 matched = all(
                     _equivalent(p, t, pattern, state, bindings, {}, covered, pairs)
-                    for p, t in zip(pattern.outputs, operator.outputs, strict=True)
+                    for p, t in zip(pattern.outputs, targets, strict=True)
                 )
                 if not matched:
                     bindings.clear()
@@ -1270,9 +1413,9 @@ def _match(
                     state.remaining = 256
                     matched = all(
                         _equivalent(p, t, pattern, state, bindings, {}, covered, pairs)
-                        for p, t in zip(pattern.outputs, operator.outputs, strict=True)
+                        for p, t in zip(pattern.outputs, targets, strict=True)
                     )
-                mathematical = algebraic and not matched
+                mathematical = algebraic and not multiple and not matched
                 if mathematical:
                     bindings.clear()
                     bindings.update(captured)
@@ -1290,9 +1433,7 @@ def _match(
                                 bindings,
                                 covered,
                             )
-                            for p, t in zip(
-                                pattern.outputs, operator.outputs, strict=True
-                            )
+                            for p, t in zip(pattern.outputs, targets, strict=True)
                         )
                     except (
                         OverflowError,
@@ -1357,15 +1498,26 @@ def _match(
                     for name in physical
                 ):
                     continue
-                outputs = set(operator.outputs) | {
-                    _unwrapped(output, state) for output in operator.outputs
+                outputs = set(targets) | {
+                    _unwrapped(output, state) for output in targets
                 }
-                covered.add(operator)
+                covered.update(producers)
+                if multiple and any(
+                    node not in removed_nodes
+                    and (regions[node] is not scope or _observable(node))
+                    for node in covered
+                ):
+                    continue
                 if any(value._producer in covered for value in bindings.values()):
                     continue
                 if any(
                     output not in outputs
-                    and any(consumer not in covered for consumer in output._consumers)
+                    and (
+                        output in scope.outputs
+                        or any(
+                            consumer not in covered for consumer in output._consumers
+                        )
+                    )
                     for internal in covered
                     for output in internal.outputs
                 ):
@@ -1391,7 +1543,7 @@ def _match(
                             name: _binding(tensor, state)
                             for name, tensor in bindings.items()
                         },
-                        tuple(_binding(tensor, state) for tensor in operator.outputs),
+                        tuple(_binding(tensor, state) for tensor in targets),
                         attributes,
                     )
                     parameters = kernel.bind(context)
@@ -1459,7 +1611,7 @@ def _match(
                         frozenset(covered),
                         bindings,
                         tuple(bindings[name] for name in physical),
-                        operator.outputs,
+                        targets,
                         parameters,
                         attributes,
                         storage,

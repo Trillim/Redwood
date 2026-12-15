@@ -1,81 +1,10 @@
 #include "common.h"
 #include <limits.h>
-#include <stdatomic.h>
-#ifdef _WIN32
-#include <windows.h>
-#else
-#include <dlfcn.h>
-#endif
 
 typedef struct {
     size_t channels, length, outputs, stride, output_length;
     uint32_t input_dtype, weight_dtype, bias_dtype, output_dtype;
 } Parameters;
-
-typedef void (*Sgemm)(int, int, int, int, int, int, float, const float *, int,
-                      const float *, int, float, float *, int);
-static Sgemm sgemm;
-static atomic_uint blas_state;
-
-#ifdef __APPLE__
-static unsigned (*get_threading)(void);
-static int (*set_threading)(unsigned);
-#endif
-
-static bool initialize_blas(void) {
-    if (atomic_load_explicit(&blas_state, memory_order_acquire) == 2) {
-        return sgemm != NULL;
-    }
-    unsigned expected = 0;
-    if (atomic_compare_exchange_strong_explicit(&blas_state, &expected, 1,
-                                                memory_order_acq_rel, memory_order_acquire)) {
-#ifdef __APPLE__
-        static const char *const names[] = {"/System/Library/Frameworks/Accelerate.framework/Accelerate"};
-#elif defined(_WIN32)
-        static const char *const names[] = {"libopenblas.dll", "openblas.dll"};
-#else
-        static const char *const names[] = {"libopenblas.so.0", "libopenblas.so"};
-#endif
-        for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); ++i) {
-#ifdef _WIN32
-            HMODULE library = LoadLibraryA(names[i]);
-            FARPROC address = library ? GetProcAddress(library, "cblas_sgemm") : NULL;
-#else
-            void *library = dlopen(names[i], RTLD_LOCAL | RTLD_LAZY);
-            void *address = library ? dlsym(library, "cblas_sgemm") : NULL;
-#endif
-            if (!library) {
-                continue;
-            }
-#ifdef __APPLE__
-            void *modern = dlsym(library, "cblas_sgemm$NEWLAPACK");
-            if (modern != NULL) {
-                address = modern;
-            }
-            void *getter = dlsym(library, "BLASGetThreading");
-            void *setter = dlsym(library, "BLASSetThreading");
-            memcpy(&get_threading, &getter, sizeof(get_threading));
-            memcpy(&set_threading, &setter, sizeof(set_threading));
-#endif
-            if (address != NULL) {
-                _Static_assert(sizeof(sgemm) == sizeof(address), "function pointer size");
-                memcpy(&sgemm, &address, sizeof(sgemm));
-                break;
-            }
-#ifdef _WIN32
-            FreeLibrary(library);
-#else
-            dlclose(library);
-#endif
-        }
-        atomic_store_explicit(&blas_state, 2, memory_order_release);
-    } else {
-        while (atomic_load_explicit(&blas_state, memory_order_acquire) != 2) {
-            atomic_signal_fence(memory_order_acquire);
-        }
-    }
-    return sgemm != NULL;
-}
 
 typedef struct {
     void *output;
@@ -103,7 +32,7 @@ static RedwoodStatus requirements(const void *parameters, size_t *inputs, size_t
         return REDWOOD_ERROR;
     }
     size_t row_count = p->channels * 3 + (p->output_dtype == REDWOOD_BF16 ? p->outputs : 0);
-    if (row_count > (32 * 1024 * 1024 / sizeof(float)) / p->output_length || !initialize_blas()) {
+    if (row_count > (32 * 1024 * 1024 / sizeof(float)) / p->output_length) {
         return REDWOOD_ERROR;
     }
     inputs[0] = p->channels * p->length * redwood_itemsize(p->input_dtype);
@@ -141,21 +70,22 @@ static void pack_row(const Task *task, size_t channel, size_t first, size_t coun
 }
 
 static void multiply(const Task *task, const float *columns, size_t count, float *output, size_t leading) {
+    const RedwoodBlas *blas = redwood_blas(task->context);
     const Parameters *p = task->p;
 #ifdef __APPLE__
     unsigned previous = 1;
     bool restore = false;
-    if (get_threading != NULL && set_threading != NULL) {
-        previous = get_threading();
-        restore = previous != 1 && set_threading(1) == 0;
+    if (blas->get_threading != NULL && blas->set_threading != NULL) {
+        previous = blas->get_threading();
+        restore = previous != 1 && blas->set_threading(1) == 0;
     }
 #endif
     int width = (int)(p->channels * 3);
-    sgemm(101, 111, 111, (int)p->outputs, (int)count, width, 1.0f,
-          task->weight, width, columns, (int)count, 0.0f, output, (int)leading);
+    blas->sgemm(101, 111, 111, (int)p->outputs, (int)count, width, 1.0f,
+                task->weight, width, columns, (int)count, 0.0f, output, (int)leading);
 #ifdef __APPLE__
     if (restore) {
-        (void)set_threading(previous);
+        (void)blas->set_threading(previous);
     }
 #endif
 }
@@ -255,9 +185,6 @@ REDWOOD_KERNEL RedwoodStatus redwood_scalar_conv1d_blas(void *const *outputs, co
     const Parameters *p = parameters;
     if (context->is_cancelled(context->cancellation_context)) {
         return REDWOOD_CANCELLED;
-    }
-    if (!initialize_blas()) {
-        return REDWOOD_ERROR;
     }
     const RedwoodThreadPool *pool = context->thread_pool;
     size_t interior = p->output_length - 1 - ((p->length - 1) % p->stride == 0);

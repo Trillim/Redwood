@@ -183,6 +183,6 @@ REDWOOD_KERNEL const RedwoodParameterSchema *redwood_neon_interleaved_clipped_sw
 }
 
 REDWOOD_KERNEL const RedwoodCapabilities *redwood_neon_interleaved_clipped_swiglu_capabilities(void) {
-    static const RedwoodCapabilities capabilities = {REDWOOD_KERNEL_ABI_VERSION, REDWOOD_CAP_LIBM};
+    static const RedwoodCapabilities capabilities = {REDWOOD_KERNEL_ABI_VERSION, REDWOOD_CAP_NEON | REDWOOD_CAP_LIBM};
     return &capabilities;
 }

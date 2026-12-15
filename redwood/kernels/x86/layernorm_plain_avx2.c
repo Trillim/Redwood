@@ -75,7 +75,7 @@ typedef struct {
     const RedwoodKernelContext *context;
 } Task;
 
-REDWOOD_AVX2 static RedwoodStatus requirements(const void *parameters, size_t *inputs, size_t *outputs, size_t *scratch) {
+static RedwoodStatus requirements(const void *parameters, size_t *inputs, size_t *outputs, size_t *scratch) {
     const Parameters *p = parameters;
     inputs[0] = outputs[0] = *scratch = 0;
     if (!redwood_float(p->input_dtype) || !redwood_float(p->output_dtype) ||
@@ -164,7 +164,7 @@ REDWOOD_AVX2 static RedwoodStatus normalize(void *opaque, size_t row, size_t wor
     return REDWOOD_OK;
 }
 
-REDWOOD_AVX2 static bool can_alias(const void *parameters, size_t output, size_t input) {
+static bool can_alias(const void *parameters, size_t output, size_t input) {
     if (parameters == NULL) {
         return output == 0 && input == 0;
     }

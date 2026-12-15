@@ -1,11 +1,11 @@
 ---
 name: redwood-kernel
-description: Implement or optimize a C kernel for Redwood
+description: Implement or optimize Redwood CPU kernels in C and Metal kernels in C and Metal Shading Language.
 ---
 
 # Redwood Kernel
 
-Implement or optimize a standalone C kernel for one backend.
+Implement one standalone kernel for a single backend.
 
 ## File structure
 
@@ -20,7 +20,15 @@ Implement or optimize a standalone C kernel for one backend.
 - `<kernel_name>_parameters`: Returns the parameter struct layout, pointer counts, alignments and memory callbacks
 - `<kernel_name>_capabilities`: Returns `REDWOOD_KERNEL_ABI_VERSION` and the required hardware/software bitmask
 
-Use capability constants from `common.h`, including any required SIMD instructions and libraries.
+Use ABI v1 and OR together all the instructions and libraries this implementation may use in `required`. The backend detects hardware. The compiler admits a kernel only when all of its requirements are available, and the worker verifies them again at load time.
+
+- Give each hardware or library variant a separate self-contained `.c` file and a unique set of four symbols. Duplicating code is fine.
+- Keep device, OS, CPU vendor and instruction probes out of kernels. Never use the context or a cached flag to choose between capability sets.
+- Keep scalar kernels free of explicit SIMD.
+- Limit instruction-specific target attributes to compute functions so metadata and memory callbacks work on the baseline architecture.
+- Shape, layout and dtype decisions can stay in a kernel when every path works with its declared requirements.
+- For example, a NEON baseline declares `REDWOOD_CAP_NEON`. Its dot-product variant declares `REDWOOD_CAP_NEON | REDWOOD_CAP_NEON_DOTPROD`. Declare the same requirements on every platform that uses these instructions.
+- Use only capability bits defined by the installed Redwood version. Adding a bit requires coordinated changes to Redwood's header, backend and compiler.
 
 ## RDL and parameters
 
@@ -40,12 +48,30 @@ Use capability constants from `common.h`, including any required SIMD instructio
 - Cache storage comes through input/output bindings; respect its position, capacity and layout
 - Do **NOT** retain invocation pointers after returning
 
-## Execution
+## CPU execution
 
 - Use the thread pool supplied in the context; do **NOT** spawn threads and avoid writing races
 - Check cancellation at entry and between chunks, outside hot arithmetic loops
 - Wait for all workers to stop accessing invocation memory before returning
 - Return `REDWOOD_OK`, `REDWOOD_CANCELLED` or `REDWOOD_ERROR` as appropriate
+
+## CPU library functions
+
+- Stock and custom kernels must use the backend's read-only `redwood_blas(context)` table. Never load libraries or resolve symbols in a kernel.
+- Declare `REDWOOD_CAP_PLATFORM_BLAS` for portable BLAS or `REDWOOD_CAP_ACCELERATE` for an Apple-only implementation. Both guarantee `sgemm`.
+- Accelerate's `get_threading`, `set_threading`, `vector_exp`, `matmul_workspace` and `matmul` are optional. Check every pointer the path needs and fall back when one is missing. Cast BNNS pointers to their SDK signatures before calling them.
+- If a function is absent from the installed `RedwoodBlas` table, use an available alternative or explain which backend support is missing. A custom kernel cannot extend the table.
+- Exposing a new function requires Redwood to append a pointer to `RedwoodBlas`, resolve the symbol in the CPU backend and rebuild the worker and benchmark library. Recompile affected kernels against the matching header.
+
+## Metal execution
+
+- Put Metal Shading Language under `#if defined(__METAL_VERSION__)` and C under `#else` in the same `.c` file. Define shared layout structs above the conditional using fields with matching sizes and alignment.
+- Declare `REDWOOD_METAL_LIBRARY(name)` at file scope on the C side. Use the exported kernel name for `name` and require `REDWOOD_CAP_METAL`.
+- Embed one shader library per kernel. Give a native BF16 implementation its own file, library and symbols and declare `REDWOOD_CAP_METAL | REDWOOD_CAP_METAL_BF16`.
+- Only shaders may read or write tensor, cache and scratch contents. C can inspect parameters, calculate offsets, choose shaders and prepare dispatches.
+- Use a local `RedwoodMetalBinding` array in shader `[[buffer(i)]]` order. Bind a tensor or scratch pointer with zero constant bytes. For inline parameters use the address and byte size, up to 4096 bytes per binding.
+- Set `RedwoodMetalGrid` to the total thread counts and threadgroup dimensions. Use `{0, 1, 1}` for automatic group width in a one-dimensional dispatch.
+- Call `REDWOOD_METAL_DISPATCH(context, name, "shader_entry", bindings, grid)`. Propagate any non-OK status immediately. The backend owns synchronization and copies inline parameters during dispatch.
 
 ## Compilation
 

@@ -9,22 +9,19 @@
 #endif
 #if defined(__x86_64__) || defined(__i386__)
 #include <cpuid.h>
+#if defined(__linux__) && defined(__x86_64__)
+#include <asm/prctl.h>
+#include <sys/syscall.h>
+#include <unistd.h>
 #endif
-#include <signal.h>
-#include <string.h>
+#endif
 #ifdef _WIN32
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
 #include <windows.h>
-#else
-#include <time.h>
 #endif
 
-static_assert(ATOMIC_BOOL_LOCK_FREE == 2, "cancellation requires lock-free atomics");
-static std::atomic_bool signal_cancelled;
-static std::atomic_flag executing = ATOMIC_FLAG_INIT;
-
-uint64_t redwood_cpu_features(void) {
+static uint64_t hardware_features() {
     uint64_t features = 0;
 #if defined(__x86_64__) || defined(__i386__)
     unsigned int a, b, c, d;
@@ -35,9 +32,22 @@ uint64_t redwood_cpu_features(void) {
     __asm__ __volatile__("xgetbv" : "=a"(xcr0), "=d"(high) : "c"(0));
     (void)high;
     if ((xcr0 & 6) != 6) return 0;
+    if (__builtin_cpu_is("intel")) features |= REDWOOD_CAP_X86_INTEL;
+    if (__builtin_cpu_is("amd")) features |= REDWOOD_CAP_X86_AMD;
     if (c & (1U << 12)) features |= REDWOOD_CAP_X86_FMA;
+    if (c & (1U << 29)) features |= REDWOOD_CAP_X86_F16C;
     if (!__get_cpuid_count(7, 0, &a, &b, &c, &d)) return features;
     if (b & (1U << 5)) features |= REDWOOD_CAP_X86_AVX2;
+#if defined(ARCH_GET_XCOMP_PERM) && defined(ARCH_REQ_XCOMP_PERM)
+    constexpr unsigned amx_bf16 = (1U << 24) | (1U << 22);
+    constexpr unsigned tile_data = 18;
+    unsigned long state;
+    if ((d & amx_bf16) == amx_bf16 &&
+        syscall(SYS_arch_prctl, ARCH_GET_XCOMP_PERM, &state) == 0 &&
+        ((state & (1UL << tile_data)) || syscall(SYS_arch_prctl, ARCH_REQ_XCOMP_PERM, tile_data) == 0)) {
+        features |= REDWOOD_CAP_X86_AMX_BF16;
+    }
+#endif
     if ((xcr0 & 0xe6) == 0xe6) {
         if (b & (1U << 16)) features |= REDWOOD_CAP_X86_AVX512F;
         if (b & (1U << 30)) features |= REDWOOD_CAP_X86_AVX512BW;
@@ -50,22 +60,36 @@ uint64_t redwood_cpu_features(void) {
     }
 #elif defined(__aarch64__)
 #if defined(__APPLE__)
-    int value = 0;
-    size_t size = sizeof(value);
-    if (sysctlbyname("hw.optional.neon", &value, &size, nullptr, 0) == 0 &&
-        size == sizeof(value) && value != 0) {
-        features |= REDWOOD_CAP_NEON;
-    }
-    value = 0;
-    size = sizeof(value);
-    if (sysctlbyname("hw.optional.arm.FEAT_DotProd", &value, &size, nullptr, 0) == 0 &&
-        size == sizeof(value) && value != 0) {
-        features |= REDWOOD_CAP_NEON_DOTPROD;
-    }
+    auto has = [](const char *name) {
+        int value = 0;
+        size_t size = sizeof(value);
+        return sysctlbyname(name, &value, &size, nullptr, 0) == 0 && size == sizeof(value) && value != 0;
+    };
+    if (has("hw.optional.neon")) features |= REDWOOD_CAP_NEON;
+    if (has("hw.optional.arm.FEAT_DotProd")) features |= REDWOOD_CAP_NEON_DOTPROD;
+    if (has("hw.optional.arm.FEAT_FP16")) features |= REDWOOD_CAP_NEON_FP16;
+    if (has("hw.optional.arm.FEAT_FHM")) features |= REDWOOD_CAP_NEON_FHM;
+    if (has("hw.optional.arm.FEAT_BF16")) features |= REDWOOD_CAP_NEON_BF16;
+    if (has("hw.optional.arm.FEAT_I8MM")) features |= REDWOOD_CAP_NEON_I8MM;
 #elif defined(__linux__)
     const unsigned long hwcap = getauxval(AT_HWCAP);
     if (hwcap & HWCAP_ASIMD) features |= REDWOOD_CAP_NEON;
     if (hwcap & HWCAP_ASIMDDP) features |= REDWOOD_CAP_NEON_DOTPROD;
+#ifdef HWCAP_ASIMDHP
+    if (hwcap & HWCAP_ASIMDHP) features |= REDWOOD_CAP_NEON_FP16;
+#endif
+#ifdef HWCAP_ASIMDFHM
+    if (hwcap & HWCAP_ASIMDFHM) features |= REDWOOD_CAP_NEON_FHM;
+#endif
+#if defined(HWCAP2_BF16) || defined(HWCAP2_I8MM)
+    const unsigned long hwcap2 = getauxval(AT_HWCAP2);
+#ifdef HWCAP2_BF16
+    if (hwcap2 & HWCAP2_BF16) features |= REDWOOD_CAP_NEON_BF16;
+#endif
+#ifdef HWCAP2_I8MM
+    if (hwcap2 & HWCAP2_I8MM) features |= REDWOOD_CAP_NEON_I8MM;
+#endif
+#endif
 #elif defined(_WIN32)
     if (IsProcessorFeaturePresent(19)) features |= REDWOOD_CAP_NEON;
     if (IsProcessorFeaturePresent(43)) features |= REDWOOD_CAP_NEON_DOTPROD;
@@ -74,15 +98,8 @@ uint64_t redwood_cpu_features(void) {
     return features;
 }
 
-static void cancel_signal(int signal_number) {
-    (void)signal_number;
-    std::atomic_store_explicit(&signal_cancelled, true, std::memory_order_relaxed);
-}
-
-static bool is_cancelled(void *context) {
-    auto *backend = static_cast<RedwoodCpuContext *>(context);
-    return std::atomic_load_explicit(&signal_cancelled, std::memory_order_relaxed) ||
-        std::atomic_load_explicit(&backend->cancelled, std::memory_order_relaxed);
+uint64_t redwood_features(void) {
+    return hardware_features() | REDWOOD_CAP_LIBM | blas_provider().capabilities;
 }
 
 static void spin_pause(void) {
@@ -92,26 +109,6 @@ static void spin_pause(void) {
     __asm__ __volatile__("yield");
 #else
     std::atomic_signal_fence(std::memory_order_seq_cst);
-#endif
-}
-
-static uint64_t monotonic_nanoseconds(void) {
-#ifdef _WIN32
-    LARGE_INTEGER now, frequency;
-    if (!QueryPerformanceFrequency(&frequency) || frequency.QuadPart <= 0 ||
-        !QueryPerformanceCounter(&now)) {
-        return 0;
-    }
-    uint64_t ticks = (uint64_t)now.QuadPart;
-    uint64_t rate = (uint64_t)frequency.QuadPart;
-    return (ticks / rate) * UINT64_C(1000000000) +
-        (uint64_t)((long double)(ticks % rate) * 1000000000.0L / rate);
-#else
-    struct timespec now;
-    if (clock_gettime(CLOCK_MONOTONIC, &now) != 0) {
-        return 0;
-    }
-    return (uint64_t)now.tv_sec * 1000000000 + (uint64_t)now.tv_nsec;
 #endif
 }
 
@@ -193,7 +190,7 @@ static RedwoodStatus run(
     /* Every worker can claim one index past the end. */
     if (backend->task != nullptr || task == nullptr ||
         std::atomic_load_explicit(&backend->shutdown, std::memory_order_relaxed) ||
-        task_count > SIZE_MAX - backend->pool.worker_count) {
+        task_count > SIZE_MAX - backend->services.pool.worker_count) {
         backend->mutex.unlock();
         return REDWOOD_ERROR;
     }
@@ -205,7 +202,7 @@ static RedwoodStatus run(
     backend->task_count = task_count;
     backend->task = task;
     backend->task_context = task_context;
-    bool parallel = task_count > 1 && backend->pool.worker_count > 1;
+    bool parallel = task_count > 1 && backend->services.pool.worker_count > 1;
     size_t generation = 0;
     if (parallel) {
         generation = std::atomic_load_explicit(&backend->generation, std::memory_order_relaxed) + 1;
@@ -219,7 +216,7 @@ static RedwoodStatus run(
         &backend->workers[0], task, task_context, task_count, parallel);
     if (parallel) {
         /* Cancellation still drains every worker before releasing borrowed task data. */
-        for (size_t index = 1; index < backend->pool.worker_count; ++index) {
+        for (size_t index = 1; index < backend->services.pool.worker_count; ++index) {
             RedwoodCpuWorker *worker = &backend->workers[index];
             while (std::atomic_load_explicit(&worker->generation, std::memory_order_acquire) != generation) {
                 spin_pause();
@@ -241,15 +238,15 @@ static RedwoodStatus run(
     return status;
 }
 
-RedwoodCpuContext *redwood_cpu_create(size_t worker_count) {
+RedwoodBackend *redwood_create(size_t worker_count) {
     if (worker_count == 0 || worker_count > SIZE_MAX / sizeof(RedwoodCpuWorker)) {
         return nullptr;
     }
     RedwoodCpuContext *backend = nullptr;
     try {
         backend = new RedwoodCpuContext{};
-        backend->pool = {backend, 0, run};
-        backend->context = {&backend->pool, is_cancelled, backend};
+        backend->services = {{backend, 0, run}, &blas_provider().functions};
+        backend->context = {&backend->services.pool, is_cancelled, backend, nullptr};
         backend->workers = new RedwoodCpuWorker[worker_count]{};
         for (size_t index = 0; index < worker_count; ++index) {
             auto &worker = backend->workers[index];
@@ -258,128 +255,27 @@ RedwoodCpuContext *redwood_cpu_create(size_t worker_count) {
             if (index != 0) {
                 worker.thread = std::thread(worker_main, &worker);
             }
-            ++backend->pool.worker_count;
+            ++backend->services.pool.worker_count;
         }
     } catch (...) {
         if (backend) {
-            redwood_cpu_destroy(backend);
+            redwood_destroy(backend);
         }
         return nullptr;
     }
     return backend;
 }
 
-void redwood_cpu_destroy(RedwoodCpuContext *backend) {
+void redwood_destroy(RedwoodBackend *context) {
+    auto *backend = static_cast<RedwoodCpuContext *>(context);
     backend->mutex.lock();
     backend->shutdown.store(true, std::memory_order_relaxed);
     backend->cancelled.store(true, std::memory_order_relaxed);
     backend->work_ready.notify_all();
     backend->mutex.unlock();
-    for (size_t index = 1; index < backend->pool.worker_count; ++index) {
+    for (size_t index = 1; index < backend->services.pool.worker_count; ++index) {
         backend->workers[index].thread.join();
     }
     delete[] backend->workers;
     delete backend;
-}
-
-void redwood_cpu_cancel(RedwoodCpuContext *context) {
-    std::atomic_store_explicit(&context->cancelled, true, std::memory_order_relaxed);
-}
-
-bool redwood_cpu_cancelled(RedwoodCpuContext *context) {
-    return is_cancelled(context);
-}
-
-RedwoodStatus redwood_cpu_enter(RedwoodCpuContext *context) {
-    if (std::atomic_flag_test_and_set(&executing)) {
-        return REDWOOD_ERROR;
-    }
-    std::atomic_store_explicit(&signal_cancelled, false, std::memory_order_relaxed);
-#ifdef _WIN32
-    context->previous_interrupt = signal(SIGINT, cancel_signal);
-    if (context->previous_interrupt == SIG_ERR) {
-        std::atomic_flag_clear(&executing);
-        return REDWOOD_ERROR;
-    }
-    context->previous_terminate = signal(SIGTERM, cancel_signal);
-    if (context->previous_terminate == SIG_ERR) {
-        signal(SIGINT, context->previous_interrupt);
-        std::atomic_flag_clear(&executing);
-        return REDWOOD_ERROR;
-    }
-#else
-    struct sigaction action;
-    memset(&action, 0, sizeof(action));
-    action.sa_handler = cancel_signal;
-    sigemptyset(&action.sa_mask);
-    if (sigaction(SIGINT, &action, &context->previous_interrupt) != 0) {
-        std::atomic_flag_clear(&executing);
-        return REDWOOD_ERROR;
-    }
-    if (sigaction(SIGTERM, &action, &context->previous_terminate) != 0) {
-        sigaction(SIGINT, &context->previous_interrupt, nullptr);
-        std::atomic_flag_clear(&executing);
-        return REDWOOD_ERROR;
-    }
-#endif
-    return REDWOOD_OK;
-}
-
-void redwood_cpu_leave(RedwoodCpuContext *context) {
-#ifdef _WIN32
-    signal(SIGINT, context->previous_interrupt);
-    signal(SIGTERM, context->previous_terminate);
-#else
-    sigaction(SIGINT, &context->previous_interrupt, nullptr);
-    sigaction(SIGTERM, &context->previous_terminate, nullptr);
-#endif
-    std::atomic_flag_clear(&executing);
-}
-
-RedwoodStatus redwood_cpu_invoke(
-    RedwoodCpuContext *backend, RedwoodKernel kernel,
-    void *const *outputs, const void *const *inputs, void *scratch,
-    const void *parameters
-) {
-    if (is_cancelled(backend)) {
-        return REDWOOD_CANCELLED;
-    }
-    return kernel(outputs, inputs, scratch, parameters, &backend->context);
-}
-
-RedwoodStatus redwood_cpu_run(
-    RedwoodCpuContext *backend, RedwoodKernel kernel,
-    void *const *outputs, const void *const *inputs, void *scratch,
-    const void *parameters, size_t samples, double *seconds
-) {
-#ifdef _WIN32
-    if (signal(SIGTERM, cancel_signal) == SIG_ERR) {
-        return REDWOOD_ERROR;
-    }
-#else
-    struct sigaction action;
-    memset(&action, 0, sizeof(action));
-    action.sa_handler = cancel_signal;
-    sigemptyset(&action.sa_mask);
-    if (sigaction(SIGTERM, &action, nullptr) != 0) {
-        return REDWOOD_ERROR;
-    }
-#endif
-    std::atomic_store_explicit(&signal_cancelled, false, std::memory_order_relaxed);
-    for (size_t index = 0; index < samples; ++index) {
-        uint64_t start = monotonic_nanoseconds();
-        if (start == 0) {
-            return REDWOOD_ERROR;
-        }
-        RedwoodStatus status = kernel(outputs, inputs, scratch, parameters, &backend->context);
-        if (status != REDWOOD_OK) {
-            return status;
-        }
-        uint64_t end = monotonic_nanoseconds();
-        if (end == 0 || end < start) {
-            return REDWOOD_ERROR;
-        }
-        seconds[index] = (double)(end - start) * 1e-9;
-    }
-    return REDWOOD_OK;
 }

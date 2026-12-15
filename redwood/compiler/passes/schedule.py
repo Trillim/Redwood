@@ -93,7 +93,7 @@ def _schedule(graph: Graph, inference: _Inference, selection: _Selection) -> Non
                     reads.update(_parameter_references(parameter))
             for node in nodes:
                 reads.update(metadata.get(node, ()))
-            reads.difference_update(operator.outputs)
+            reads.difference_update(call.outputs if call else operator.outputs)
             required = {
                 owners.get(predecessor, predecessor)
                 for node in nodes

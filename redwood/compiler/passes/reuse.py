@@ -7,7 +7,7 @@ from ..artifacts.artifact_dataclasses import _Buffer, _Layout
 from ..artifacts.parameters import _can_alias
 from ..dtype import _QUANTIZED_DTYPES
 from ..kernels.bindings import _contiguous_strides
-from .passes_dataclasses import _Selection
+from .passes_dataclasses import _KernelMatch, _Selection
 from .walk import _walk
 
 
@@ -85,7 +85,12 @@ def _bind_loops(region: _Region, layout: _Layout, selection: _Selection) -> None
                 layout.shared_transfers.add((output, value))
 
 
-def _reuse_loops(region: _Region, layout: _Layout, selection: _Selection) -> None:
+def _reuse_loops(
+    region: _Region,
+    layout: _Layout,
+    selection: _Selection,
+    writers: dict[Tensor, _KernelMatch],
+) -> None:
     by_name = {buffer.name: buffer for buffer in layout.buffers.values()}
     by_tensor = {buffer.name: tensor for tensor, buffer in layout.buffers.items()}
     for _, operator in reversed(tuple(_walk(region))):
@@ -120,8 +125,7 @@ def _reuse_loops(region: _Region, layout: _Layout, selection: _Selection) -> Non
                 layout.shared_transfers.add((result, output))
                 continue
             tensor = by_tensor[root.name]
-            producer = tensor._producer
-            call = selection.calls.get(producer) if producer is not None else None
+            call = writers.get(tensor)
             if (
                 call is None
                 or root.storage != "arena"

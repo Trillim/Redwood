@@ -96,10 +96,9 @@ def _matrix_uses(
         elif isinstance(args, _MatmulArgs):
             other = args.b if args.a is tensor else args.a
             other_dtype = _effective_dtype(other, state)
-            if (
-                consumer.outputs[0].dtype != "fp32"
-                or other_dtype not in _QUANTIZED_DTYPES | {"fp32"}
-            ):
+            if consumer.outputs[
+                0
+            ].dtype != "fp32" or other_dtype not in _QUANTIZED_DTYPES | {"fp32"}:
                 return False
         elif consumer.op != "shape":
             return False
@@ -432,20 +431,35 @@ def _simplify(region: _Region, state: _OptimizationState) -> None:
         for body in operator.regions:
             _simplify(body, state)
         args = operator.args
+        selected = None
         if isinstance(args, _IfArgs) and args.condition in state.constants:
             condition = state.constants[args.condition]
             if condition.shape == ():
                 selected = operator.regions[0 if bool(condition.item()) else 1]
-                for child in selected.operators:
-                    child.dependencies = tuple(
-                        dict.fromkeys((*operator.dependencies, *child.dependencies))
-                    )
-                operators.extend(selected.operators)
-                state.replacements.update(
-                    zip(operator.outputs, selected.outputs, strict=True)
+        elif isinstance(args, _ConstructArgs) and operator.regions[0].writes:
+            # A construct runs once. Expose its pure computations without moving
+            # reads or writes across the surrounding control-flow boundary.
+            selected = operator.regions[0]
+        if selected is not None:
+            effects = tuple(
+                child
+                for child in selected.operators
+                if isinstance(child.args, (_CacheReadArgs, _CacheAssignArgs))
+                or any(body.reads or body.writes for body in child.regions)
+            )
+            for child in effects:
+                child.dependencies = tuple(
+                    dict.fromkeys((*operator.dependencies, *child.dependencies))
                 )
-                state.changed = True
-                continue
+            # Later accesses can still reference the removed construct until rebuild.
+            if effects:
+                operator.dependencies = effects
+            operators.extend(selected.operators)
+            state.replacements.update(
+                zip(operator.outputs, selected.outputs, strict=True)
+            )
+            state.changed = True
+            continue
         if isinstance(args, _CastArgs) and args.x.dtype == args.dtype:
             state.replacements[operator.outputs[0]] = args.x
             state.changed = True
@@ -542,6 +556,8 @@ def _total(operator: _Operator, state: _OptimizationState) -> bool:
         return False
     if isinstance(operator.args, _ConstantArgs) or operator.op == "shape":
         return True
+    if operator.op == "exp":
+        return operator.inputs[0].dtype in {"fp16", "bf16", "fp32"}
     return operator.op in {
         "add",
         "sub",

@@ -390,13 +390,9 @@ static inline RedwoodStatus redwood_convert(RedwoodValue input, uint32_t from, u
         if (!isfinite(input.f)) {
             return REDWOOD_ERROR;
         }
-        size_t bits = redwood_itemsize(to) * 8;
-        long double modulus = ldexpl(1.0L, (int)bits);
-        long double value = fmodl(truncl((long double)input.f), modulus);
-        if (value < 0.0L) {
-            value += modulus;
-        }
-        output->u = (uint64_t)value;
+        // Negate after conversion so adding 2^64 cannot round away the low bits.
+        uint64_t magnitude = (uint64_t)fmodf(fabsf(input.f), 0x1p64f);
+        output->u = input.f < 0.0f ? -magnitude : magnitude;
     } else {
         output->u = input.u;
     }
@@ -417,7 +413,7 @@ static inline RedwoodStatus redwood_cast_requirements(const void *parameters, si
         p->output_rows > SIZE_MAX / p->output_columns ||
         p->count != p->output_rows * p->output_columns ||
         !redwood_span(p->rank, p->shape, p->strides, &span) ||
-        span > p->source_rows * p->source_columns ||
+        !span || span > p->source_rows * p->source_columns ||
         p->source_offset > p->source_rows * p->source_columns - span ||
         !redwood_payload_size(p->source_rows, p->source_columns, p->input_dtype, &inputs[0]) ||
         !redwood_payload_size(p->output_rows, p->output_columns, p->output_dtype, &outputs[0])) {
@@ -499,6 +495,19 @@ static RedwoodStatus copy_native(void *output, const void *input, size_t bytes,
     return REDWOOD_OK;
 }
 
+static bool same_layout(const RedwoodCastParameters *p) {
+    size_t span;
+    return !p->source_offset && p->input_dtype == p->output_dtype &&
+           (redwood_itemsize(p->input_dtype) ||
+            (p->source_rows == p->output_rows && p->source_columns == p->output_columns)) &&
+           redwood_span(p->rank, p->shape, p->strides, &span) && span == p->count &&
+           redwood_contiguous(p->rank, p->shape, p->strides);
+}
+
+static bool can_alias(const void *parameters, size_t output, size_t input) {
+    return parameters && !output && !input && same_layout(parameters);
+}
+
 REDWOOD_KERNEL RedwoodStatus redwood_scalar_copy(
     void *const *outputs, const void *const *inputs, void *scratch,
     const void *parameters, const RedwoodKernelContext *context
@@ -511,6 +520,13 @@ REDWOOD_KERNEL RedwoodStatus redwood_scalar_copy(
         return REDWOOD_OK;
     }
     size_t bytes = redwood_itemsize(p->output_dtype), span;
+    if (!bytes && same_layout(p)) {
+        size_t payload;
+        if (!redwood_payload_size(p->output_rows, p->output_columns, p->output_dtype, &payload)) {
+            return REDWOOD_ERROR;
+        }
+        return copy_native(outputs[0], inputs[0], payload, false, false, context);
+    }
     if (bytes && p->input_dtype == p->output_dtype &&
         redwood_span(p->rank, p->shape, p->strides, &span)) {
         bool normalize_bool = p->output_dtype == REDWOOD_BOOL;
@@ -556,7 +572,7 @@ REDWOOD_KERNEL const RedwoodParameterSchema *redwood_scalar_copy_parameters(void
     static const size_t outputs[] = {1};
     static const RedwoodParameterSchema schema = {
         sizeof(RedwoodCastParameters), REDWOOD_ALIGNOF(RedwoodCastParameters),
-        sizeof(fields) / sizeof(fields[0]), fields, 1, 1, redwood_cast_requirements, NULL, inputs, outputs, 4
+        sizeof(fields) / sizeof(fields[0]), fields, 1, 1, redwood_cast_requirements, can_alias, inputs, outputs, 4
     };
     return &schema;
 }

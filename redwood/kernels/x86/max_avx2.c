@@ -76,7 +76,7 @@ REDWOOD_AVX2 static inline uint32_t all8(__m256i a) {
     return _mm256_testc_si256(a,_mm256_set1_epi32(-1)) ? UINT32_MAX : 0;
 }
 
-REDWOOD_AVX2 static inline bool redwood_payload_size(size_t rows, size_t columns, uint32_t dtype, size_t *bytes) {
+static inline bool redwood_payload_size(size_t rows, size_t columns, uint32_t dtype, size_t *bytes) {
     size_t itemsize = redwood_itemsize(dtype);
     if (columns != 0 && rows > SIZE_MAX / columns) {
         return false;
@@ -215,13 +215,9 @@ REDWOOD_AVX2 static inline RedwoodStatus redwood_convert(RedwoodValue input, uin
         if (!isfinite(input.f)) {
             return REDWOOD_ERROR;
         }
-        size_t bits = redwood_itemsize(to) * 8;
-        long double modulus = ldexpl(1.0L, (int)bits);
-        long double value = fmodl(truncl((long double)input.f), modulus);
-        if (value < 0.0L) {
-            value += modulus;
-        }
-        output->u = (uint64_t)value;
+        // Negate after conversion so adding 2^64 cannot round away the low bits.
+        uint64_t magnitude = (uint64_t)fmodf(fabsf(input.f), 0x1p64f);
+        output->u = input.f < 0.0f ? -magnitude : magnitude;
     } else {
         output->u = input.u;
     }
@@ -253,7 +249,7 @@ typedef struct {
     size_t block;
 } RedwoodReductionTask;
 
-REDWOOD_AVX2 static bool shape_product(size_t rank, const size_t *shape, size_t *product) {
+static bool shape_product(size_t rank, const size_t *shape, size_t *product) {
     if (rank && !shape) {
         return false;
     }
@@ -274,7 +270,7 @@ REDWOOD_AVX2 static bool shape_product(size_t rank, const size_t *shape, size_t 
     return true;
 }
 
-REDWOOD_AVX2 static inline RedwoodStatus redwood_reduction_requirements(const void *parameters, size_t *inputs, size_t *outputs, size_t *scratch) {
+static inline RedwoodStatus redwood_reduction_requirements(const void *parameters, size_t *inputs, size_t *outputs, size_t *scratch) {
     const RedwoodReductionParameters *p = parameters;
     inputs[0] = outputs[0] = *scratch = 0;
     size_t bytes = redwood_itemsize(p->output_dtype);

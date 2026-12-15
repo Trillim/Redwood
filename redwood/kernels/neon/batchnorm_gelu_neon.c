@@ -1,12 +1,6 @@
 #include "common.h"
 #include <arm_neon.h>
 
-#if defined(__APPLE__) && defined(__aarch64__)
-#define REDWOOD_NEON_REQUIRED UINT64_C(0)
-#else
-#define REDWOOD_NEON_REQUIRED REDWOOD_CAP_NEON
-#endif
-
 typedef struct {
     size_t channels, spatial;
     float eps;
@@ -154,6 +148,6 @@ REDWOOD_KERNEL const RedwoodParameterSchema *redwood_neon_batchnorm_gelu_paramet
 
 REDWOOD_KERNEL const RedwoodCapabilities *redwood_neon_batchnorm_gelu_capabilities(void) {
     static const RedwoodCapabilities caps = {REDWOOD_KERNEL_ABI_VERSION,
-        REDWOOD_NEON_REQUIRED | REDWOOD_CAP_LIBM};
+        REDWOOD_CAP_NEON | REDWOOD_CAP_LIBM};
     return &caps;
 }

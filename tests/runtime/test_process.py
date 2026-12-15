@@ -15,7 +15,6 @@ import numpy as np
 import pytest
 
 from redwood.compiler.artifacts.artifact_pydantic_models import _ExecutableManifest
-from redwood.compiler.kernels.native import _CAPABILITY_FLAGS
 from redwood.runtime import CancelledError, ExecutionError, Runtime, executor
 
 from .harness import read_frame, write_request
@@ -24,8 +23,6 @@ from .harness import read_frame, write_request
 def test_worker_launch_uses_prebuilt_executable(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    flags = _CAPABILITY_FLAGS["x86"]
-    software = flags["m"]
     manifest = _ExecutableManifest(
         backend="x86",
         threads=1,
@@ -43,16 +40,21 @@ def test_worker_launch_uses_prebuilt_executable(
         pass
 
     def observe_launch(command: list[str], **_options: object) -> Never:
-        assert command[command.index("--capabilities") + 1] == str(software)
+        assert command == [
+            str(tmp_path / "worker"),
+            "--bundle",
+            str(tmp_path),
+            "--threads",
+            "1",
+        ]
         raise LaunchObserved
 
     monkeypatch.delenv("REDWOOD_CPU_WORKER", raising=False)
     monkeypatch.setattr(platform, "machine", lambda: "x86_64")
-    monkeypatch.setattr(executor, "_available_capabilities", lambda backend: software)
-    monkeypatch.setattr(executor, "_worker_path", lambda: tmp_path / "worker")
+    monkeypatch.setattr(executor, "_worker_path", lambda worker: tmp_path / "worker")
     monkeypatch.setattr(subprocess, "Popen", observe_launch)
     with pytest.raises(LaunchObserved):
-        executor._CPU(tmp_path, manifest, threads=None)
+        executor._Worker(tmp_path, manifest, threads=None)
 
 
 @pytest.mark.skipif(os.name != "posix", reason="requires POSIX pipes")
@@ -178,7 +180,7 @@ def test_runtime_rejects_worker_protocol_errors_and_reaps_child(
     )
     path.chmod(0o755)
     monkeypatch.delenv("REDWOOD_CPU_WORKER", raising=False)
-    monkeypatch.setattr(backend, "_worker_path", lambda: path)
+    monkeypatch.setattr(backend, "_worker_path", lambda worker: path)
 
     if startup:
         with pytest.raises(ExecutionError, match=message):

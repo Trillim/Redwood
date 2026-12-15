@@ -1,0 +1,217 @@
+typedef struct {
+    unsigned int m, n, k, rank;
+    unsigned int a_row, a_col, b_row, b_col;
+    unsigned int shape[8], a_batch[8], b_batch[8];
+    unsigned int a_bytes, b_bytes, out_bytes;
+    unsigned int a_bf16, b_bf16, out_bf16;
+} Matrix;
+
+#if defined(__METAL_VERSION__)
+
+#include <metal_stdlib>
+#include <metal_simdgroup_matrix>
+using namespace metal;
+
+static inline float read_value(device const uchar *data, size_t index, uint bytes, uint bf16) {
+    if (bytes == 4) return reinterpret_cast<device const float *>(data)[index];
+    if (bf16) return as_type<float>(uint(reinterpret_cast<device const ushort *>(data)[index]) << 16);
+    return float(reinterpret_cast<device const half *>(data)[index]);
+}
+
+static inline ushort round_bf16(float value) {
+    uint bits = as_type<uint>(value);
+    if ((bits & 0x7fffffffu) > 0x7f800000u) return ushort((bits >> 16) | 64u);
+    return ushort((bits + 0x7fffu + ((bits >> 16) & 1u)) >> 16);
+}
+
+static inline void store_value(device uchar *data, size_t index, float value, uint bytes, uint bf16) {
+    if (bytes == 4) reinterpret_cast<device float *>(data)[index] = value;
+    else if (bf16) reinterpret_cast<device ushort *>(data)[index] = round_bf16(value);
+    else reinterpret_cast<device half *>(data)[index] = half(value);
+}
+
+kernel void matmul(
+    device const uchar *a [[buffer(0)]], device const uchar *b [[buffer(1)]],
+    device uchar *out [[buffer(2)]], constant Matrix &p [[buffer(3)]],
+    uint3 group [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
+    uint simd [[simdgroup_index_in_threadgroup]]
+) {
+    size_t base_a = 0, base_b = 0;
+    uint batch = group.z;
+    for (uint i = p.rank; i > 0; --i) {
+        uint axis = i - 1, coordinate = batch % p.shape[axis];
+        batch /= p.shape[axis];
+        base_a += size_t(coordinate) * p.a_batch[axis];
+        base_b += size_t(coordinate) * p.b_batch[axis];
+    }
+    constexpr uint tile = 32, stride = 36;
+    threadgroup float x[tile * stride], y[tile * stride];
+    uint m = group.y * tile, n = group.x * tile;
+    uint row = (simd / 2) * 16, col = (simd % 2) * 16;
+    simdgroup_float8x8 sum[2][2];
+    for (uint i = 0; i < 2; ++i) {
+        for (uint j = 0; j < 2; ++j) sum[i][j] = simdgroup_float8x8(0);
+    }
+    for (uint k = 0; k < p.k; k += tile) {
+        for (uint i = tid; i < tile * tile; i += 128) {
+            uint r = i / tile, c = i % tile;
+            size_t ai = base_a + size_t(m + r) * p.a_row + size_t(k + c) * p.a_col;
+            size_t bi = base_b + size_t(k + r) * p.b_row + size_t(n + c) * p.b_col;
+            x[r * stride + c] = m + r < p.m && k + c < p.k ? read_value(a, ai, p.a_bytes, p.a_bf16) : 0;
+            y[r * stride + c] = n + c < p.n && k + r < p.k ? read_value(b, bi, p.b_bytes, p.b_bf16) : 0;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint d = 0; d < tile; d += 8) {
+            simdgroup_float8x8 right[2];
+            for (uint j = 0; j < 2; ++j) simdgroup_load(right[j], y + d * stride + col + j * 8, stride);
+            for (uint i = 0; i < 2; ++i) {
+                simdgroup_float8x8 left;
+                simdgroup_load(left, x + (row + i * 8) * stride + d, stride);
+                for (uint j = 0; j < 2; ++j) {
+                    simdgroup_multiply_accumulate(sum[i][j], left, right[j], sum[i][j]);
+                }
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    for (uint i = 0; i < 2; ++i) {
+        for (uint j = 0; j < 2; ++j) {
+            simdgroup_store(sum[i][j], x + (row + i * 8) * stride + col + j * 8, stride);
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint i = tid; i < tile * tile; i += 128) {
+        uint r = i / tile, c = i % tile;
+        if (m + r < p.m && n + c < p.n) {
+            size_t index = (size_t(group.z) * p.m + m + r) * p.n + n + c;
+            store_value(out, index, x[r * stride + c], p.out_bytes, p.out_bf16);
+        }
+    }
+}
+
+#else
+
+#include "common.h"
+
+REDWOOD_METAL_LIBRARY(redwood_metal_matmul);
+
+typedef struct {
+    size_t batches, m, n, k, rank;
+    const size_t *batch_shape, *a_batch_strides, *b_batch_strides;
+    size_t a_row_stride, a_col_stride, b_row_stride, b_col_stride;
+    uint32_t a_dtype, b_dtype, out_dtype;
+} Parameters;
+
+static RedwoodStatus requirements(
+    const void *parameters, size_t *inputs, size_t *outputs, size_t *scratch
+) {
+    const Parameters *p = parameters;
+    size_t a, b, batch_a, batch_b, batches = 1;
+    const size_t a_shape[] = {p->m, p->k}, b_shape[] = {p->k, p->n};
+    const size_t a_strides[] = {p->a_row_stride, p->a_col_stride};
+    const size_t b_strides[] = {p->b_row_stride, p->b_col_stride};
+    if (p->rank > 8 || p->m > UINT32_MAX || p->n > UINT32_MAX / 4 - 31 || p->k > UINT32_MAX - 31 ||
+        !redwood_float(p->a_dtype) || !redwood_float(p->b_dtype) || !redwood_float(p->out_dtype) ||
+        p->a_row_stride > UINT32_MAX || p->a_col_stride > UINT32_MAX ||
+        p->b_row_stride > UINT32_MAX || p->b_col_stride > UINT32_MAX ||
+        !redwood_span(2, a_shape, a_strides, &a) || !redwood_span(2, b_shape, b_strides, &b) ||
+        !redwood_span(p->rank, p->batch_shape, p->a_batch_strides, &batch_a) ||
+        !redwood_span(p->rank, p->batch_shape, p->b_batch_strides, &batch_b)) {
+        return REDWOOD_ERROR;
+    }
+    for (size_t i = 0; i < p->rank; ++i) {
+        if (p->batch_shape[i] > UINT32_MAX || p->a_batch_strides[i] > UINT32_MAX ||
+            p->b_batch_strides[i] > UINT32_MAX || batches * p->batch_shape[i] > UINT32_MAX) {
+            return REDWOOD_ERROR;
+        }
+        batches *= p->batch_shape[i];
+    }
+    if (batches != p->batches || (batches && p->m * p->n > SIZE_MAX / 4 / batches) ||
+        a > SIZE_MAX / 4 || b > SIZE_MAX / 4 ||
+        batch_a > SIZE_MAX / 4 - a || batch_b > SIZE_MAX / 4 - b) {
+        return REDWOOD_ERROR;
+    }
+    size_t count = batches * p->m * p->n;
+    inputs[0] = count && a ? (a + batch_a - 1) * redwood_itemsize(p->a_dtype) : 0;
+    inputs[1] = count && b ? (b + batch_b - 1) * redwood_itemsize(p->b_dtype) : 0;
+    outputs[0] = count * redwood_itemsize(p->out_dtype);
+    *scratch = 0;
+    return REDWOOD_OK;
+}
+
+REDWOOD_KERNEL RedwoodStatus redwood_metal_matmul(
+    void *const *outputs, const void *const *inputs, void *scratch,
+    const void *parameters, const RedwoodKernelContext *context
+) {
+    (void)scratch;
+    const Parameters *p = parameters;
+    Matrix matrix = {
+        .m = p->m, .n = p->n, .k = p->k, .rank = p->rank,
+        .a_row = p->a_row_stride, .a_col = p->a_col_stride,
+        .b_row = p->b_row_stride, .b_col = p->b_col_stride,
+        .a_bytes = redwood_itemsize(p->a_dtype), .b_bytes = redwood_itemsize(p->b_dtype),
+        .out_bytes = redwood_itemsize(p->out_dtype), .a_bf16 = p->a_dtype == REDWOOD_BF16,
+        .b_bf16 = p->b_dtype == REDWOOD_BF16, .out_bf16 = p->out_dtype == REDWOOD_BF16
+    };
+    for (size_t i = 0; i < p->rank; ++i) {
+        matrix.shape[i] = p->batch_shape[i];
+        matrix.a_batch[i] = p->a_batch_strides[i];
+        matrix.b_batch[i] = p->b_batch_strides[i];
+    }
+    const RedwoodMetalBinding bindings[] = {
+        {p->k ? inputs[0] : outputs[0], 0}, {p->k ? inputs[1] : outputs[0], 0},
+        {outputs[0], 0}, {&matrix, sizeof(matrix)}
+    };
+    const RedwoodMetalGrid grid = {
+        {((p->n + 31) / 32) * 128, (p->m + 31) / 32, p->batches}, {128, 1, 1}
+    };
+    return REDWOOD_METAL_DISPATCH(context, redwood_metal_matmul, "matmul", bindings, grid);
+}
+
+REDWOOD_KERNEL const char *redwood_metal_matmul_rdl(void) {
+    return "from redwood.rdl import Matmul, Tensor\n"
+           "from redwood.compiler.kernels.bindings import _matmul\n"
+           "def pattern(a: Tensor, b: Tensor) -> tuple[Tensor, ...]:\n"
+           "    return (Matmul(a, b),)\n"
+           "def bind(context):\n"
+           "    if any(x.dtype not in ('bf16', 'fp16', 'fp32') for x in (*context.inputs.values(), *context.outputs)):\n"
+           "        raise ValueError('Metal Matmul requires floating matrices')\n"
+           "    params = _matmul(context)\n"
+           "    if params['rank'] > 8:\n"
+           "        raise ValueError('Metal Matmul supports at most eight batch axes')\n"
+           "    return {k: v for k, v in params.items() if '_storage_' not in k}\n";
+}
+
+REDWOOD_KERNEL const RedwoodParameterSchema *redwood_metal_matmul_parameters(void) {
+    static const RedwoodParameter fields[] = {
+        {"batches", "size_t", offsetof(Parameters, batches), NULL},
+        {"m", "size_t", offsetof(Parameters, m), NULL},
+        {"n", "size_t", offsetof(Parameters, n), NULL},
+        {"k", "size_t", offsetof(Parameters, k), NULL},
+        {"rank", "size_t", offsetof(Parameters, rank), NULL},
+        {"batch_shape", "size_t", offsetof(Parameters, batch_shape), "rank"},
+        {"a_batch_strides", "size_t", offsetof(Parameters, a_batch_strides), "rank"},
+        {"b_batch_strides", "size_t", offsetof(Parameters, b_batch_strides), "rank"},
+        {"a_row_stride", "size_t", offsetof(Parameters, a_row_stride), NULL},
+        {"a_col_stride", "size_t", offsetof(Parameters, a_col_stride), NULL},
+        {"b_row_stride", "size_t", offsetof(Parameters, b_row_stride), NULL},
+        {"b_col_stride", "size_t", offsetof(Parameters, b_col_stride), NULL},
+        {"a_dtype", "uint32_t", offsetof(Parameters, a_dtype), NULL},
+        {"b_dtype", "uint32_t", offsetof(Parameters, b_dtype), NULL},
+        {"out_dtype", "uint32_t", offsetof(Parameters, out_dtype), NULL},
+    };
+    static const size_t inputs[] = {2, 2};
+    static const size_t outputs[] = {2};
+    static const RedwoodParameterSchema schema = {
+        sizeof(Parameters), REDWOOD_ALIGNOF(Parameters),
+        sizeof(fields) / sizeof(fields[0]), fields, 2, 1, requirements, NULL, inputs, outputs, 1
+    };
+    return &schema;
+}
+
+REDWOOD_KERNEL const RedwoodCapabilities *redwood_metal_matmul_capabilities(void) {
+    static const RedwoodCapabilities capabilities = {REDWOOD_KERNEL_ABI_VERSION, REDWOOD_CAP_METAL};
+    return &capabilities;
+}
+
+#endif

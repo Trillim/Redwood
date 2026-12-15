@@ -7,7 +7,12 @@ from ...rdl.core.core_dataclasses import _Region
 from ...rdl.core.operator import _Operator
 from ...rdl.core.tensor import Tensor
 from ..compiler_dataclasses import _Inference, _ShapeExpression
-from ..kernels.kernel_dataclasses import _Kernel, _ParameterValue, _TensorBinding
+from ..kernels.kernel_dataclasses import (
+    _Backend,
+    _Kernel,
+    _ParameterValue,
+    _TensorBinding,
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -53,6 +58,7 @@ class _MatchSet:
     candidates: dict[_Operator, tuple[_KernelMatch, ...]] = field(default_factory=dict)
     views: set[_Operator] = field(default_factory=set)
     rejections: dict[_Operator, dict[str, str]] = field(default_factory=dict)
+    transfers: dict[_Backend, _Kernel] = field(default_factory=dict)
 
 
 @dataclass(slots=True)

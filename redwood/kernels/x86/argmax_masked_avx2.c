@@ -67,7 +67,7 @@ typedef struct {
     const RedwoodKernelContext *context;
 } Task;
 
-REDWOOD_AVX2 static RedwoodStatus requirements(const void *parameters, size_t *inputs, size_t *outputs, size_t *scratch) {
+static RedwoodStatus requirements(const void *parameters, size_t *inputs, size_t *outputs, size_t *scratch) {
     const Parameters *p = parameters;
     inputs[0] = inputs[1] = outputs[0] = *scratch = 0;
     if (!p->rank || !p->shape || !p->mask_strides || (!redwood_float(p->input_dtype) && p->input_dtype != REDWOOD_INT64) ||

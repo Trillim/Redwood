@@ -12,7 +12,8 @@ import numpy as np
 from ..artifacts.parameters import _pack, _requirements
 from ..dtype import _decode
 from ..kernels.bindings import _DTYPE_IDS
-from ..kernels.native import _read_schema
+from ..kernels.kernel_dataclasses import _Backend
+from ..kernels.native import _read_capabilities, _read_features, _read_schema
 from .bench_dataclasses import (
     _BenchmarkFailure,
     _BenchmarkInput,
@@ -34,15 +35,24 @@ def _representative_tokens(level: _BenchmarkLevel) -> tuple[int, ...]:
 
 
 def _allocation(size: int, alignment: int = 64) -> _NativeAllocation:
-    owner = c.create_string_buffer(size + alignment)
+    owner = c.create_string_buffer(size + 2 * alignment)
     address = (c.addressof(owner) + alignment - 1) // alignment * alignment
     return _NativeAllocation(owner, address, size)
+
+
+class _Range(c.Structure):
+    _fields_ = [("data", c.c_void_p), ("size", c.c_size_t)]
 
 
 def _invoke(
     invocation: _Invocation, harness: Path, max_bytes: int, repeats: int = 3
 ) -> tuple[tuple[float, ...], tuple[bytes, ...], int]:
     library = c.CDLL(str(invocation.library))
+    harness_library = c.CDLL(str(harness))
+    required = _read_capabilities(library, invocation.kernel)
+    available = _read_features(harness_library, invocation.backend)
+    if required & available != required:
+        raise ValueError(f"{invocation.kernel}: unavailable kernel capabilities")
     schema = _read_schema(library, invocation.kernel)
     packed = _pack(schema, invocation.parameters)
     footprint = _requirements(schema, invocation.parameters, packed=packed)
@@ -64,6 +74,9 @@ def _invoke(
         or len(invocation.outputs) != schema.output_count
     ):
         raise ValueError("benchmark binding count mismatch")
+    metal = invocation.backend == "metal"
+    alignment = mmap.PAGESIZE if metal else 64
+    regions: dict[int, int] = {}
     inputs: list[_NativeAllocation] = []
     mappings: dict[Path, mmap.mmap] = {}
     for payload, size in zip(invocation.inputs, input_sizes, strict=True):
@@ -76,7 +89,9 @@ def _invoke(
             if path not in mappings:
                 with path.open("rb") as stream:
                     mappings[path] = mmap.mmap(
-                        stream.fileno(), 0, access=mmap.ACCESS_READ
+                        stream.fileno(),
+                        0,
+                        access=mmap.ACCESS_COPY if metal else mmap.ACCESS_READ,
                     )
             mapping = mappings[path]
             if payload.offset + payload.size > len(mapping):
@@ -84,28 +99,31 @@ def _invoke(
             view = np.frombuffer(
                 mapping, dtype=np.uint8, count=payload.size, offset=payload.offset
             )
+            if metal:
+                regions[view.ctypes.data - payload.offset] = len(mapping)
             inputs.append(
                 _NativeAllocation((mapping, view), view.ctypes.data, payload.size)
             )
         else:
             if len(payload) < size:
                 raise ValueError("benchmark input is smaller than its required span")
-            allocation = _allocation(size)
+            allocation = _allocation(size, alignment)
             c.memmove(allocation.address, payload, size)
             inputs.append(allocation)
-    outputs = [_allocation(size) for size in output_sizes]
-    scratch = _allocation(scratch_size)
-    harness_library = c.CDLL(str(harness))
-    create = harness_library.redwood_cpu_create
+            if metal:
+                regions[allocation.address] = allocation.size
+    outputs = [_allocation(size, alignment) for size in output_sizes]
+    scratch = _allocation(scratch_size, alignment)
+    create = harness_library.redwood_create
     create.argtypes, create.restype = [c.c_size_t], c.c_void_p
-    destroy = harness_library.redwood_cpu_destroy
+    destroy = harness_library.redwood_destroy
     destroy.argtypes, destroy.restype = [c.c_void_p], None
     if invocation.threads < 1:
         raise ValueError("benchmark threads must be positive")
     context = create(invocation.threads)
     if not context:
-        raise MemoryError("cannot create benchmark thread pool")
-    native = harness_library.redwood_cpu_run
+        raise MemoryError("cannot initialize benchmark backend")
+    native = harness_library.redwood_run
     native.argtypes = [
         c.c_void_p,
         c.c_void_p,
@@ -121,6 +139,17 @@ def _invoke(
     output_pointers = (c.c_void_p * len(outputs))(*(item.address for item in outputs))
     input_pointers = (c.c_void_p * len(inputs))(*(item.address for item in inputs))
     try:
+        if metal:
+            for allocation in [*outputs, scratch]:
+                regions[allocation.address] = allocation.size
+            ranges = (_Range * len(regions))(
+                *(_Range(*item) for item in regions.items())
+            )
+            bind = harness_library.redwood_bind
+            bind.argtypes = [c.c_void_p, c.POINTER(_Range), c.c_size_t, c.c_bool]
+            bind.restype = c.c_bool
+            if not bind(context, ranges, len(regions), False):
+                raise RuntimeError("cannot register Metal benchmark buffers")
         status = native(
             context,
             c.cast(getattr(library, invocation.kernel), c.c_void_p),
@@ -146,16 +175,20 @@ def _worker(
     connection: Connection,
     invocation: _Invocation,
     golden: _Invocation | None,
-    harness: Path,
+    harness: dict[_Backend, Path],
     max_bytes: int,
 ) -> None:
     try:
-        samples, outputs, allocated = _invoke(invocation, harness, max_bytes)
+        samples, outputs, allocated = _invoke(
+            invocation, harness[invocation.backend], max_bytes
+        )
         correct = True
         maximum_error = 0.0
         normalized_error = 0.0
         if golden is not None:
-            _, expected, _ = _invoke(golden, harness, max_bytes, repeats=1)
+            _, expected, _ = _invoke(
+                golden, harness[golden.backend], max_bytes, repeats=1
+            )
             for actual_bytes, expected_bytes, metadata in zip(
                 outputs, expected, invocation.outputs, strict=True
             ):
@@ -247,7 +280,7 @@ def _worker(
 def _benchmark(
     invocation: _Invocation,
     *,
-    harness: Path,
+    harness: dict[_Backend, Path],
     golden: _Invocation | None = None,
     timeout: float = 10.0,
     max_bytes: int = _MAX_BYTES,

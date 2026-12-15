@@ -265,12 +265,7 @@ REDWOOD_KERNEL const RedwoodParameterSchema *redwood_neon_reduce_sum_parameters(
 
 REDWOOD_KERNEL const RedwoodCapabilities *redwood_neon_reduce_sum_capabilities(void) {
     static const RedwoodCapabilities capabilities = {REDWOOD_KERNEL_ABI_VERSION,
-#if defined(__APPLE__) && defined(__aarch64__)
-        /* AArch64 NEON is baseline; macOS catalog hardware flags are unavailable. */
-        0
-#else
         REDWOOD_CAP_NEON
-#endif
     };
     return &capabilities;
 }
