@@ -58,7 +58,7 @@ Output arrays are independently owned. They remain valid across later calls, eve
 
 ### `cancel()` and `close()`
 
-`cancel()` requests cancellation without waiting for an active native kernel to complete. `close()` also releases the session's resources. After cancellation or execution failure, close the instance and create a new one.
+`cancel()` requests cancellation without waiting for an active native kernel to complete. `close()` also releases the session's resources. After cancellation or native execution failure, close the instance and create a new one. Entering a `with` block on a closed or failed `Runtime` raises `RuntimeError`.
 
 ## Stream tokens
 
@@ -88,7 +88,9 @@ Streaming applies to the supported rank-one integer output named `tokens`.
 
 ## Errors
 
-`CancelledError` reports cancellation. `ExecutionError` reports native execution failure. Invalid arguments and bundle problems can also raise ordinary Python validation or filesystem errors.
+`ExecutionError` covers native execution failures and has two subclasses. `BusyError` means another session is executing. You can retry the rejected request on the same session. `CancelledError` reports cancellation and requires a fresh session.
+
+Invalid arguments and bundle problems can also raise ordinary Python validation or filesystem errors.
 
 Create a fresh session after failed native execution. See [sessions and cancellation](sessions.md) for recovery and custom processing behavior.
 

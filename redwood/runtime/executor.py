@@ -23,7 +23,7 @@ from pydantic import JsonValue, ValidationError
 from .. import _VERSION_ROOT
 from ..compiler.artifacts.artifact_pydantic_models import _ExecutableManifest
 from ..compiler.dtype import _NATIVE_DTYPES, _QUANTIZED_DTYPES, _encode
-from .errors import CancelledError, ExecutionError
+from .errors import BusyError, CancelledError, ExecutionError
 from .runtime_dataclasses import TokenEvent
 from .runtime_pydantic_models import _Response
 
@@ -180,6 +180,10 @@ class _Worker:
         self._finish = finalize(self, _close_worker, self._process)
         self._await_ready()
         _register_signals(self)
+
+    def check_open(self) -> None:
+        if not self._finish.alive:
+            raise RuntimeError("model session is closed or failed")
 
     def _check_cancelled(self) -> None:
         if self._cancelled:
@@ -355,7 +359,7 @@ class _Worker:
                 global _active
                 with _execution:
                     if _active is not None and _active() is not None:
-                        raise ExecutionError("another model is already executing")
+                        raise BusyError("another model is already executing")
                     _active = ref(self)
                 self._executing = True
                 self._sending = True
@@ -389,7 +393,9 @@ class _Worker:
             self.last_stats = response.stats
             return outputs
         except BaseException:
-            self.close()
+            # An overlapping request is rejected before this worker receives it.
+            if self._executing or self._cancelled:
+                self.close()
             raise
         finally:
             self._inputs.clear()

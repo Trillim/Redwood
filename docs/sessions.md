@@ -71,8 +71,12 @@ A custom processor runs synchronously in Python. Redwood checks cancellation bet
 
 ## Failures and concurrency
 
-A native execution failure or streaming callback exception invalidates the session. Close it and open a new instance. Input validation happens before native execution begins.
+A native execution failure or an exception that escapes a streaming callback invalidates the active session. Close it and open a new instance. If input validation fails, correct the inputs and retry on the same session.
 
-Calls on the same instance are serialized. Across instances, only one session can execute native inference at a time per Python process. An overlapping run from another session raises `ExecutionError`.
+Calls on the same instance are serialized. Across instances, only one session can execute native inference at a time per Python process. An overlapping run from another session raises `BusyError`, a subclass of `ExecutionError`.
+
+The rejected session keeps its worker and caches. Catch `BusyError` inside that session's `with` block and retry with backoff. Leaving the block closes the session as usual.
+
+If you call another session from a streaming callback, return from the callback before retrying. The active run needs the callback to finish.
 
 Applications decide how to queue requests, retain messages and expose a service. Those choices are outside the backend interface.

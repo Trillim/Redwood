@@ -96,6 +96,6 @@ See [custom processing](custom-processing.md) for tokenizer reuse, assets and va
 
 ## State and ownership
 
-Keep an instance open to retain its caches. Independent instances have independent state. Only one session can execute native inference at a time per Python process. An overlapping run from another session raises `ExecutionError`.
+Keep an instance open to retain its caches. Independent instances have independent state. Only one session can execute native inference at a time per Python process. An overlapping run from another session raises `BusyError`. The rejected session keeps its caches and can retry once the active run finishes.
 
 Use `Model` inside your application, with your own message storage and request handling.
