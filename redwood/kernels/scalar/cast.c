@@ -370,13 +370,9 @@ static inline RedwoodStatus redwood_convert(RedwoodValue input, uint32_t from, u
         if (!isfinite(input.f)) {
             return REDWOOD_ERROR;
         }
-        size_t bits = redwood_itemsize(to) * 8;
-        long double modulus = ldexpl(1.0L, (int)bits);
-        long double value = fmodl(truncl((long double)input.f), modulus);
-        if (value < 0.0L) {
-            value += modulus;
-        }
-        output->u = (uint64_t)value;
+        // Negate after conversion so adding 2^64 cannot round away the low bits.
+        uint64_t magnitude = (uint64_t)fmodf(fabsf(input.f), 0x1p64f);
+        output->u = input.f < 0.0f ? -magnitude : magnitude;
     } else {
         output->u = input.u;
     }
@@ -397,7 +393,7 @@ static inline RedwoodStatus redwood_cast_requirements(const void *parameters, si
         p->output_rows > SIZE_MAX / p->output_columns ||
         p->count != p->output_rows * p->output_columns ||
         !redwood_span(p->rank, p->shape, p->strides, &span) ||
-        span > p->source_rows * p->source_columns ||
+        !span || span > p->source_rows * p->source_columns ||
         p->source_offset > p->source_rows * p->source_columns - span ||
         !redwood_packed_payload_size(p->source_rows, p->source_columns, p->input_dtype, &inputs[0]) ||
         !redwood_packed_payload_size(p->output_rows, p->output_columns, p->output_dtype, &outputs[0])) {

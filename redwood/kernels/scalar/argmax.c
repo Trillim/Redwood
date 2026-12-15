@@ -141,13 +141,9 @@ static inline RedwoodStatus redwood_convert(RedwoodValue input, uint32_t from, u
         if (!isfinite(input.f)) {
             return REDWOOD_ERROR;
         }
-        size_t bits = redwood_itemsize(to) * 8;
-        long double modulus = ldexpl(1.0L, (int)bits);
-        long double value = fmodl(truncl((long double)input.f), modulus);
-        if (value < 0.0L) {
-            value += modulus;
-        }
-        output->u = (uint64_t)value;
+        // Negate after conversion so adding 2^64 cannot round away the low bits.
+        uint64_t magnitude = (uint64_t)fmodf(fabsf(input.f), 0x1p64f);
+        output->u = input.f < 0.0f ? -magnitude : magnitude;
     } else {
         output->u = input.u;
     }
@@ -179,21 +175,52 @@ typedef struct {
 
 enum { REDWOOD_SUM, REDWOOD_MAX, REDWOOD_ARGMAX };
 
+static bool shape_product(size_t rank, const size_t *shape, size_t *product) {
+    if (rank && !shape) {
+        return false;
+    }
+    for (size_t axis = 0; axis < rank; ++axis) {
+        if (!shape[axis]) {
+            *product = 0;
+            return true;
+        }
+    }
+    size_t result = 1;
+    for (size_t axis = 0; axis < rank; ++axis) {
+        if (result > SIZE_MAX / shape[axis]) {
+            return false;
+        }
+        result *= shape[axis];
+    }
+    *product = result;
+    return true;
+}
+
 static inline RedwoodStatus redwood_reduction_requirements(const void *parameters, size_t *inputs, size_t *outputs, size_t *scratch) {
-    const RedwoodReductionParameters *p = (const RedwoodReductionParameters *)parameters;
-    inputs[0] = 0;
-    outputs[0] = 0;
-    *scratch = 0;
+    const RedwoodReductionParameters *p = parameters;
+    inputs[0] = outputs[0] = *scratch = 0;
     size_t bytes = redwood_itemsize(p->output_dtype);
-    size_t outer_span, inner_span;
-    if (bytes == 0 || !redwood_span(p->output_rank, p->output_shape, p->output_strides, &outer_span) ||
-        !redwood_span(p->reduce_rank, p->reduce_shape, p->reduce_strides, &inner_span) ||
-        p->outputs > SIZE_MAX / bytes) {
+    size_t output_count, reduce_count;
+    if (!bytes || p->input_dtype > REDWOOD_MXFP4 ||
+        (p->output_rank && !p->output_strides) || (p->reduce_rank && !p->reduce_strides) ||
+        !shape_product(p->output_rank, p->output_shape, &output_count) ||
+        !shape_product(p->reduce_rank, p->reduce_shape, &reduce_count) ||
+        output_count != p->outputs || reduce_count != p->reduce_count ||
+        p->reduce_count > INT64_MAX || p->outputs > SIZE_MAX / bytes) {
         return REDWOOD_ERROR;
     }
-    if (p->outputs != 0) {
-        outputs[0] = p->outputs * bytes;
-        if (p->reduce_count != 0 && !redwood_payload_size(p->storage_rows, p->storage_columns, p->input_dtype, &inputs[0])) {
+    outputs[0] = p->outputs * bytes;
+    if (p->outputs && p->reduce_count) {
+        size_t outer_span, inner_span;
+        if ((p->storage_columns && p->storage_rows > SIZE_MAX / p->storage_columns) ||
+            !redwood_span(p->output_rank, p->output_shape, p->output_strides, &outer_span) ||
+            !redwood_span(p->reduce_rank, p->reduce_shape, p->reduce_strides, &inner_span)) {
+            return REDWOOD_ERROR;
+        }
+        size_t capacity = p->storage_rows * p->storage_columns;
+        if (!outer_span || !inner_span || outer_span - 1 > SIZE_MAX - inner_span ||
+            outer_span - 1 + inner_span > capacity ||
+            !redwood_payload_size(p->storage_rows, p->storage_columns, p->input_dtype, &inputs[0])) {
             return REDWOOD_ERROR;
         }
     }
@@ -314,6 +341,6 @@ REDWOOD_KERNEL const RedwoodParameterSchema *redwood_scalar_argmax_parameters(vo
 }
 
 REDWOOD_KERNEL const RedwoodCapabilities *redwood_scalar_argmax_capabilities(void) {
-    static const RedwoodCapabilities capabilities = {REDWOOD_KERNEL_ABI_VERSION, 0};
+    static const RedwoodCapabilities capabilities = {REDWOOD_KERNEL_ABI_VERSION, REDWOOD_CAP_LIBM};
     return &capabilities;
 }

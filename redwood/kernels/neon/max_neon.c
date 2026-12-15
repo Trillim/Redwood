@@ -143,13 +143,9 @@ static inline RedwoodStatus redwood_convert(RedwoodValue input, uint32_t from, u
         if (!isfinite(input.f)) {
             return REDWOOD_ERROR;
         }
-        size_t bits = redwood_itemsize(to) * 8;
-        long double modulus = ldexpl(1.0L, (int)bits);
-        long double value = fmodl(truncl((long double)input.f), modulus);
-        if (value < 0.0L) {
-            value += modulus;
-        }
-        output->u = (uint64_t)value;
+        // Negate after conversion so adding 2^64 cannot round away the low bits.
+        uint64_t magnitude = (uint64_t)fmodf(fabsf(input.f), 0x1p64f);
+        output->u = input.f < 0.0f ? -magnitude : magnitude;
     } else {
         output->u = input.u;
     }
