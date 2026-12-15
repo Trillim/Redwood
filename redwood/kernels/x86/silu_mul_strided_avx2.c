@@ -93,7 +93,7 @@ REDWOOD_AVX2 static float activate(float a, float b) {
     return (a * probability) * b;
 }
 
-REDWOOD_AVX2 static bool input_span(
+static bool input_span(
     size_t rows, size_t width, size_t row_stride, size_t column_stride, size_t *bytes
 ) {
     bool row_major = column_stride == 1 && row_stride >= width;
@@ -117,7 +117,7 @@ REDWOOD_AVX2 static bool input_span(
     return true;
 }
 
-REDWOOD_AVX2 static RedwoodStatus requirements(
+static RedwoodStatus requirements(
     const void *parameters, size_t *inputs, size_t *outputs, size_t *scratch
 ) {
     const Parameters *p = parameters;
@@ -276,7 +276,7 @@ REDWOOD_AVX2 static RedwoodStatus apply_transposed(void *opaque, size_t tile, si
     return REDWOOD_OK;
 }
 
-REDWOOD_AVX2 static bool can_alias(const void *parameters, size_t output, size_t input) {
+static bool can_alias(const void *parameters, size_t output, size_t input) {
     if (parameters == NULL || output != 0 || input >= 2) {
         return false;
     }

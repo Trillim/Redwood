@@ -42,7 +42,7 @@ typedef struct {
     const RedwoodKernelContext *context;
 } Task;
 
-REDWOOD_AVX2 static RedwoodStatus requirements(const void *parameters, size_t *inputs,
+static RedwoodStatus requirements(const void *parameters, size_t *inputs,
                                   size_t *outputs, size_t *scratch) {
     const Parameters *p = parameters;
     for (size_t i = 0; i < 7; ++i) {
@@ -179,7 +179,7 @@ REDWOOD_KERNEL const char *redwood_x86_lstm_cell_avx2_rdl(void) {
            "    return LSTMCell(x, hidden, cell, input_weight=input_weight, recurrent_weight=recurrent_weight, input_bias=input_bias, recurrent_bias=recurrent_bias)\n";
 }
 
-REDWOOD_AVX2 static bool can_alias(const void *parameters, size_t output, size_t input) {
+static bool can_alias(const void *parameters, size_t output, size_t input) {
     (void)parameters;
     return output == 1 && input == 2;
 }

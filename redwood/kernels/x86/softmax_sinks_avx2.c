@@ -119,7 +119,7 @@ typedef struct {
     size_t rows_per_task;
 } Task;
 
-REDWOOD_AVX2 static RedwoodStatus requirements(const void *parameters, size_t *inputs,
+static RedwoodStatus requirements(const void *parameters, size_t *inputs,
                                   size_t *outputs, size_t *scratch) {
     const Parameters *p = parameters;
     inputs[0] = inputs[1] = outputs[0] = *scratch = 0;
@@ -389,7 +389,7 @@ REDWOOD_KERNEL const char *redwood_x86_normalize_softmax_sinks_avx2_rdl(void) {
            "    return (Softmax(x, axis=axis, sinks=sinks),)\n";
 }
 
-REDWOOD_AVX2 static bool can_alias(const void *parameters, size_t output, size_t input) {
+static bool can_alias(const void *parameters, size_t output, size_t input) {
     (void)parameters;
     return output == 0 && input == 0;
 }

@@ -74,7 +74,7 @@ typedef struct {
     const RedwoodKernelContext *context;
 } RedwoodReductionTask;
 
-REDWOOD_AVX2 static bool shape_product(size_t rank, const size_t *shape, size_t *product) {
+static bool shape_product(size_t rank, const size_t *shape, size_t *product) {
     if (rank && !shape) {
         return false;
     }
@@ -95,7 +95,7 @@ REDWOOD_AVX2 static bool shape_product(size_t rank, const size_t *shape, size_t 
     return true;
 }
 
-REDWOOD_AVX2 static inline RedwoodStatus redwood_reduction_requirements(const void *parameters, size_t *inputs, size_t *outputs, size_t *scratch) {
+static inline RedwoodStatus redwood_reduction_requirements(const void *parameters, size_t *inputs, size_t *outputs, size_t *scratch) {
     const RedwoodReductionParameters *p = parameters;
     inputs[0] = outputs[0] = *scratch = 0;
     size_t bytes = redwood_itemsize(p->output_dtype);

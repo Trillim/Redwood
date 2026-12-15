@@ -138,7 +138,7 @@ REDWOOD_AVX2 static float gelu_tanh(float x, uint32_t dtype) {
     return half * (cdf + 1.0f);
 }
 
-REDWOOD_AVX2 static RedwoodStatus requirements(
+static RedwoodStatus requirements(
     const void *parameters, size_t *inputs, size_t *outputs, size_t *scratch
 ) {
     const Parameters *p = parameters;
@@ -231,7 +231,7 @@ REDWOOD_AVX2 static RedwoodStatus activate(void *opaque, size_t tile, size_t wor
     return REDWOOD_OK;
 }
 
-REDWOOD_AVX2 static bool can_alias(const void *parameters, size_t output, size_t input) {
+static bool can_alias(const void *parameters, size_t output, size_t input) {
     if (parameters == NULL) {
         return output == 0 && input == 0;
     }

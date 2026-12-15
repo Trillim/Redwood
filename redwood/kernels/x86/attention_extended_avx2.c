@@ -1,19 +1,16 @@
 #include "common.h"
 #include <immintrin.h>
-#if defined(__clang__)
-#pragma clang attribute push(__attribute__((target("avx2"))), apply_to = function)
-#elif defined(__GNUC__)
-#pragma GCC target("avx2")
-#endif
 #include <math.h>
 #include <string.h>
 
-static inline float sum8(__m256 value) {
+#define REDWOOD_AVX2 __attribute__((target("avx2")))
+
+REDWOOD_AVX2 static inline float sum8(__m256 value) {
     __m128 sum = _mm_add_ps(_mm256_castps256_ps128(value), _mm256_extractf128_ps(value, 1));
     sum = _mm_hadd_ps(sum,sum);
     return _mm_cvtss_f32(_mm_hadd_ps(sum,sum));
 }
-static inline __m256 exp_negative(__m256 original) {
+REDWOOD_AVX2 static inline __m256 exp_negative(__m256 original) {
     __m256 x = _mm256_max_ps(_mm256_set1_ps(-104.0f), _mm256_min_ps(original, _mm256_set1_ps(0.0f)));
     __m256 exponent = _mm256_floor_ps(_mm256_add_ps(_mm256_set1_ps(0.5f), _mm256_mul_ps(x, _mm256_set1_ps(1.4426950408889634f))));
     __m256 r = _mm256_sub_ps(x, _mm256_mul_ps(exponent, _mm256_set1_ps(0.693359375f)));
@@ -35,7 +32,7 @@ static inline __m256 exp_negative(__m256 original) {
     value = _mm256_mul_ps(_mm256_mul_ps(value, main_scale), tail_scale);
     return _mm256_blendv_ps(original, value, _mm256_cmp_ps(original, original, _CMP_EQ_OQ));
 }
-static inline __m256 load8(const void *data, size_t index, uint32_t dtype) {
+REDWOOD_AVX2 static inline __m256 load8(const void *data, size_t index, uint32_t dtype) {
     if (dtype == REDWOOD_FP32) return _mm256_loadu_ps((const float *)data + index);
     if (dtype == REDWOOD_BF16) {
         __m128i bits = _mm_loadu_si128((const __m128i *)((const uint16_t *)data + index));
@@ -67,7 +64,7 @@ static inline bool redwood_payload_size(size_t rows, size_t columns, uint32_t dt
     return true;
 }
 
-static inline float redwood_read_float(
+REDWOOD_AVX2 static inline float redwood_read_float(
     const void *data, size_t index, uint32_t dtype, size_t rows, size_t columns
 ) {
     (void)rows;
@@ -187,7 +184,7 @@ static inline RedwoodStatus redwood_attention_requirements(const void *parameter
     return REDWOOD_OK;
 }
 
-static inline RedwoodStatus redwood_attention_score(
+REDWOOD_AVX2 static inline RedwoodStatus redwood_attention_score(
     const RedwoodAttentionTask *task, size_t query, size_t key, float *score
 ) {
     const RedwoodAttentionParameters *p = task->parameters;
@@ -218,7 +215,7 @@ static inline RedwoodStatus redwood_attention_score(
     return REDWOOD_OK;
 }
 
-static inline RedwoodStatus redwood_attention_task(void *opaque, size_t index, size_t worker) {
+REDWOOD_AVX2 static inline RedwoodStatus redwood_attention_task(void *opaque, size_t index, size_t worker) {
     (void)worker;
     const RedwoodAttentionTask *task = (const RedwoodAttentionTask *)opaque;
     const RedwoodAttentionParameters *p = task->parameters;
@@ -354,7 +351,7 @@ static inline RedwoodStatus redwood_attention_task(void *opaque, size_t index, s
     return REDWOOD_OK;
 }
 
-REDWOOD_KERNEL RedwoodStatus redwood_x86_attention_extended(
+REDWOOD_AVX2 REDWOOD_KERNEL RedwoodStatus redwood_x86_attention_extended(
     void *const *outputs, const void *const *inputs, void *scratch,
     const void *parameters, const RedwoodKernelContext *context
 ) {
@@ -444,7 +441,3 @@ REDWOOD_KERNEL const RedwoodCapabilities *redwood_x86_attention_extended_capabil
     static const RedwoodCapabilities capabilities = {REDWOOD_KERNEL_ABI_VERSION, REDWOOD_CAP_X86_AVX2 | REDWOOD_CAP_LIBM};
     return &capabilities;
 }
-
-#if defined(__clang__)
-#pragma clang attribute pop
-#endif

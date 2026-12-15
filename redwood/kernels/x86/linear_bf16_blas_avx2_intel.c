@@ -1,11 +1,5 @@
 #include "common.h"
 #include <immintrin.h>
-#include <stdatomic.h>
-#ifdef _WIN32
-#include <windows.h>
-#else
-#include <dlfcn.h>
-#endif
 
 enum { BLOCK_M = 512, BLOCK_N = 128, DIRECT_N = 64, BLOCK_K = 256, MAX_LANES = 16 };
 enum { WORKSPACE = BLOCK_M * BLOCK_K + BLOCK_N * BLOCK_K + BLOCK_M * BLOCK_N };
@@ -26,68 +20,6 @@ typedef struct {
     const Parameters *p;
     const RedwoodKernelContext *context;
 } Task;
-
-typedef void (*Sgemm)(int, int, int, int, int, int, float, const float *, int,
-                      const float *, int, float, float *, int);
-
-static Sgemm sgemm;
-static atomic_uint provider_state;
-
-static bool initialize_blas(void) {
-    if (atomic_load_explicit(&provider_state, memory_order_acquire) == 2) {
-        return sgemm != NULL;
-    }
-    unsigned expected = 0;
-    if (atomic_compare_exchange_strong_explicit(&provider_state, &expected, 1,
-                                                memory_order_acq_rel, memory_order_acquire)) {
-#ifdef _WIN32
-        static const char *const names[] = {"libopenblas.dll", "openblas.dll"};
-        for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); ++i) {
-            HMODULE library = LoadLibraryA(names[i]);
-            if (library != NULL) {
-                FARPROC address = GetProcAddress(library, "cblas_sgemm");
-                if (address != NULL) {
-                    _Static_assert(sizeof(sgemm) == sizeof(address), "function pointer size");
-                    memcpy(&sgemm, &address, sizeof(sgemm));
-                    break;
-                }
-                FreeLibrary(library);
-            }
-        }
-#else
-#ifdef __APPLE__
-        static const char *const names[] = {"/System/Library/Frameworks/Accelerate.framework/Accelerate"};
-#else
-        static const char *const names[] = {"libopenblas.so.0", "libopenblas.so"};
-#endif
-        for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); ++i) {
-            void *library = dlopen(names[i], RTLD_LOCAL | RTLD_LAZY);
-            if (library != NULL) {
-#ifdef __APPLE__
-                void *address = dlsym(library, "cblas_sgemm$NEWLAPACK");
-                if (address == NULL) {
-                    address = dlsym(library, "cblas_sgemm");
-                }
-#else
-                void *address = dlsym(library, "cblas_sgemm");
-#endif
-                if (address != NULL) {
-                    _Static_assert(sizeof(sgemm) == sizeof(address), "function pointer size");
-                    memcpy(&sgemm, &address, sizeof(sgemm));
-                    break;
-                }
-                dlclose(library);
-            }
-        }
-#endif
-        atomic_store_explicit(&provider_state, 2, memory_order_release);
-    } else {
-        while (atomic_load_explicit(&provider_state, memory_order_acquire) != 2) {
-            atomic_signal_fence(memory_order_acquire);
-        }
-    }
-    return sgemm != NULL;
-}
 
 static size_t ceil_div(size_t n, size_t d) {
     return n / d + (n % d != 0);
@@ -375,6 +307,7 @@ VECTOR static RedwoodStatus narrow_prefill(void *opaque, size_t tile, size_t wor
 static RedwoodStatus prefill(void *opaque, size_t lane, size_t worker) {
     (void)worker;
     const Task *task = opaque;
+    const RedwoodBlas *blas = redwood_blas(task->context);
     const Parameters *p = task->p;
     size_t blocks = ceil_div(p->columns, 16);
     size_t begin = blocks * lane / task->lanes * 16;
@@ -400,8 +333,8 @@ static RedwoodStatus prefill(void *opaque, size_t lane, size_t worker) {
             size_t k = p->width - start < BLOCK_K ? p->width - start : BLOCK_K;
             pack(task->input, row, start, p->width, m, k, a);
             pack(task->weight, column, start, p->width, n, k, b);
-            sgemm(101, 111, 112, (int)m, (int)n, (int)k, 1.0f,
-                  a, (int)k, b, (int)k, start ? 1.0f : 0.0f, c, (int)n);
+            blas->sgemm(101, 111, 112, (int)m, (int)n, (int)k, 1.0f,
+                        a, (int)k, b, (int)k, start ? 1.0f : 0.0f, c, (int)n);
             start += k;
         }
         if (task->context->is_cancelled(task->context->cancellation_context)) {
@@ -442,7 +375,6 @@ REDWOOD_KERNEL RedwoodStatus redwood_x86_linear_bf16_blas_avx2_intel(
     if (prefill_shape(p)) {
         size_t reserved = scratch_lanes(p);
         task.lanes = workers && workers < reserved ? workers : reserved;
-        if (!initialize_blas()) return REDWOOD_ERROR;
         return pool->run(pool->context, task.lanes, prefill, &task);
     }
     if (p->rows == 1 && p->width >= 8 && pool->worker_count > 1) {

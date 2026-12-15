@@ -109,6 +109,7 @@ static bool can_alias(const void *parameters, size_t output, size_t input) {
 REDWOOD_KERNEL RedwoodStatus redwood_x86_layernorm_avx2(void *const *outputs, const void *const *inputs, void *scratch,
                                                         const void *parameters, const RedwoodKernelContext *context) {
     (void)scratch;
+    if (context->is_cancelled(context->cancellation_context)) return REDWOOD_CANCELLED;
     const Parameters *p = parameters;
     Task task = {outputs[0], inputs[0], inputs[1], inputs[2], p, context};
     return p->rows == 1 ? normalize(&task, 0, 0)

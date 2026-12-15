@@ -92,7 +92,7 @@ typedef struct {
     const RedwoodKernelContext *context;
 } Task;
 
-REDWOOD_AVX2 static RedwoodStatus requirements(const void *parameters, size_t *inputs,
+static RedwoodStatus requirements(const void *parameters, size_t *inputs,
                                   size_t *outputs, size_t *scratch) {
     const Parameters *p = parameters;
     inputs[0] = outputs[0] = *scratch = 0;
@@ -265,7 +265,7 @@ REDWOOD_KERNEL const char *redwood_x86_activation_sigmoid_avx2_rdl(void) {
            "    return (Sigmoid(x),)\n";
 }
 
-REDWOOD_AVX2 static bool can_alias(const void *parameters, size_t output, size_t input) {
+static bool can_alias(const void *parameters, size_t output, size_t input) {
     (void)parameters;
     return output == 0 && input == 0;
 }

@@ -88,7 +88,7 @@ typedef struct {
     const RedwoodKernelContext *context;
 } Task;
 
-REDWOOD_AVX2 static RedwoodStatus requirements(const void *parameters, size_t *inputs,
+static RedwoodStatus requirements(const void *parameters, size_t *inputs,
                                   size_t *outputs, size_t *scratch) {
     const Parameters *p = parameters;
     inputs[0] = inputs[1] = outputs[0] = *scratch = 0;
@@ -224,7 +224,7 @@ REDWOOD_AVX2 static RedwoodStatus apply(void *opaque, size_t tile, size_t worker
     return REDWOOD_OK;
 }
 
-REDWOOD_AVX2 static bool can_alias(const void *parameters, size_t output, size_t input) {
+static bool can_alias(const void *parameters, size_t output, size_t input) {
     if (output != 0 || input >= 2) {
         return false;
     }

@@ -76,7 +76,7 @@ REDWOOD_AVX2 static inline uint32_t all8(__m256i a) {
     return _mm256_testc_si256(a,_mm256_set1_epi32(-1)) ? UINT32_MAX : 0;
 }
 
-REDWOOD_AVX2 static inline bool redwood_payload_size(size_t rows, size_t columns, uint32_t dtype, size_t *bytes) {
+static inline bool redwood_payload_size(size_t rows, size_t columns, uint32_t dtype, size_t *bytes) {
     size_t itemsize = redwood_itemsize(dtype);
     if (columns != 0 && rows > SIZE_MAX / columns) {
         return false;
@@ -249,7 +249,7 @@ typedef struct {
     size_t block;
 } RedwoodReductionTask;
 
-REDWOOD_AVX2 static bool shape_product(size_t rank, const size_t *shape, size_t *product) {
+static bool shape_product(size_t rank, const size_t *shape, size_t *product) {
     if (rank && !shape) {
         return false;
     }
@@ -270,7 +270,7 @@ REDWOOD_AVX2 static bool shape_product(size_t rank, const size_t *shape, size_t 
     return true;
 }
 
-REDWOOD_AVX2 static inline RedwoodStatus redwood_reduction_requirements(const void *parameters, size_t *inputs, size_t *outputs, size_t *scratch) {
+static inline RedwoodStatus redwood_reduction_requirements(const void *parameters, size_t *inputs, size_t *outputs, size_t *scratch) {
     const RedwoodReductionParameters *p = parameters;
     inputs[0] = outputs[0] = *scratch = 0;
     size_t bytes = redwood_itemsize(p->output_dtype);

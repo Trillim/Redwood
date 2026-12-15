@@ -1,10 +1,7 @@
 #include "common.h"
 #include <immintrin.h>
-#if defined(__clang__)
-#pragma clang attribute push(__attribute__((target("avx2"))), apply_to = function)
-#elif defined(__GNUC__)
-#pragma GCC target("avx2")
-#endif
+
+#define REDWOOD_AVX2 __attribute__((target("avx2")))
 
 /* Every butterfly stage is a separate rounded primitive operation. */
 #if defined(__clang__)
@@ -52,12 +49,12 @@ static RedwoodStatus requirements(const void *parameters, size_t *inputs,
     return REDWOOD_OK;
 }
 
-static bool cancelled(const Task *task) {
+REDWOOD_AVX2 static bool cancelled(const Task *task) {
     return task->context->is_cancelled(task->context->cancellation_context);
 }
 
 
-static RedwoodStatus transform(void *opaque, size_t index, size_t worker) {
+REDWOOD_AVX2 static RedwoodStatus transform(void *opaque, size_t index, size_t worker) {
     (void)worker;
     const Task *task = opaque;
     const Parameters *p = task->p;
@@ -119,7 +116,7 @@ static RedwoodStatus transform(void *opaque, size_t index, size_t worker) {
     return REDWOOD_OK;
 }
 
-REDWOOD_KERNEL RedwoodStatus redwood_x86_hadamard(
+REDWOOD_AVX2 REDWOOD_KERNEL RedwoodStatus redwood_x86_hadamard(
     void *const *outputs, const void *const *inputs, void *scratch,
     const void *parameters, const RedwoodKernelContext *context
 ) {
@@ -211,7 +208,3 @@ REDWOOD_KERNEL const RedwoodCapabilities *redwood_x86_hadamard_capabilities(void
     static const RedwoodCapabilities capabilities = {REDWOOD_KERNEL_ABI_VERSION, REDWOOD_CAP_X86_AVX2};
     return &capabilities;
 }
-
-#if defined(__clang__)
-#pragma clang attribute pop
-#endif

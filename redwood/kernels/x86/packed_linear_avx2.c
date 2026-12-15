@@ -1,12 +1,9 @@
 #include "common.h"
 #include <fenv.h>
 #include <immintrin.h>
-#if defined(__clang__)
-#pragma clang attribute push(__attribute__((target("avx2"))), apply_to = function)
-#elif defined(__GNUC__)
-#pragma GCC target("avx2")
-#endif
 #include <math.h>
+
+#define REDWOOD_AVX2 __attribute__((target("avx2")))
 
 #if defined(__clang__)
 #pragma clang fp contract(off)
@@ -44,7 +41,7 @@ static inline size_t packed_activation_group(uint32_t dtype) {
     }
 }
 
-static inline bool packed_activation_quantize(
+REDWOOD_AVX2 static inline bool packed_activation_quantize(
     const void *input, uint32_t dtype, size_t start, size_t group, float *scale, int8_t *codes
 ) {
     float values[256];
@@ -129,7 +126,7 @@ static inline bool packed_activation_quantize(
     return true;
 }
 
-static inline RedwoodStatus packed_activation_row(void *opaque, size_t row, size_t worker) {
+REDWOOD_AVX2 static inline RedwoodStatus packed_activation_row(void *opaque, size_t row, size_t worker) {
     (void)worker;
     const PackedActivation *a = opaque;
     size_t group = a->width / a->groups;
@@ -166,7 +163,7 @@ static inline size_t packed_activation_space(uint32_t dtype, size_t rows, size_t
     return rows > PACKED_ACTIVATION_MAX_BYTES / row_bytes ? PACKED_ACTIVATION_MAX_BYTES : rows * row_bytes;
 }
 
-static inline RedwoodStatus packed_activation_prepare(
+REDWOOD_AVX2 static inline RedwoodStatus packed_activation_prepare(
     PackedActivation *a, const void *input, uint32_t input_dtype, uint32_t weight_dtype,
     size_t rows, size_t width, size_t stride, size_t columns, const RedwoodKernelContext *context, void *scratch
 ) {
@@ -184,12 +181,12 @@ static inline RedwoodStatus packed_activation_prepare(
                      : pool->run(pool->context, rows, packed_activation_row, a);
 }
 
-static inline __m256i packed_pair_products(__m256i weight, __m256i input) {
+REDWOOD_AVX2 static inline __m256i packed_pair_products(__m256i weight, __m256i input) {
     // The activation codes fit in [-127, 127], so neither negation nor pair sums saturate.
     return _mm256_maddubs_epi16(_mm256_abs_epi8(weight), _mm256_sign_epi8(input, weight));
 }
 
-static inline __m256i packed_q8_weights(const uint8_t *low, const uint8_t *high, uint32_t dtype) {
+REDWOOD_AVX2 static inline __m256i packed_q8_weights(const uint8_t *low, const uint8_t *high, uint32_t dtype) {
     if (dtype == REDWOOD_GRP_INT8) {
         return _mm256_loadu_si256((const __m256i *)low);
     }
@@ -209,13 +206,13 @@ static inline __m256i packed_q8_weights(const uint8_t *low, const uint8_t *high,
     return _mm256_sub_epi8(codes, _mm256_set1_epi8((char)center));
 }
 
-static inline float packed_sum_f32(__m256 sums) {
+REDWOOD_AVX2 static inline float packed_sum_f32(__m256 sums) {
     __m128 sum = _mm_add_ps(_mm256_castps256_ps128(sums), _mm256_extractf128_ps(sums, 1));
     sum = _mm_hadd_ps(sum, sum);
     return _mm_cvtss_f32(_mm_hadd_ps(sum, sum));
 }
 
-static inline __m256i packed_q6_weights(const uint8_t *low, const uint8_t *high, size_t lane) {
+REDWOOD_AVX2 static inline __m256i packed_q6_weights(const uint8_t *low, const uint8_t *high, size_t lane) {
     __m256i lower = _mm256_loadu_si256((const __m256i *)low);
     __m256i upper = _mm256_loadu_si256((const __m256i *)high);
     lower = _mm256_srl_epi16(lower, _mm_cvtsi32_si128((int)(lane % 2 * 4)));
@@ -225,11 +222,11 @@ static inline __m256i packed_q6_weights(const uint8_t *low, const uint8_t *high,
     return _mm256_sub_epi8(_mm256_or_si256(lower, _mm256_slli_epi16(upper, 4)), _mm256_set1_epi8(32));
 }
 
-static inline bool packed_activation_ready(const PackedActivation *a, size_t row) {
+REDWOOD_AVX2 static inline bool packed_activation_ready(const PackedActivation *a, size_t row) {
     return a->scales != NULL && !isnan(a->scales[row * a->groups]);
 }
 
-static inline RedwoodStatus packed_activation_dot(
+REDWOOD_AVX2 static inline RedwoodStatus packed_activation_dot(
     const PackedActivation *a, size_t first_row, size_t rows, const uint8_t *weight,
     uint32_t dtype, size_t outputs, size_t column,
     float sums[PACKED_Q5_PREFILL_TILE], bool *used
@@ -321,12 +318,12 @@ typedef struct {
     PackedActivation activation;
 } Task;
 
-static inline float sum8(__m256 value) {
+REDWOOD_AVX2 static inline float sum8(__m256 value) {
     __m128 sum = _mm_add_ps(_mm256_castps256_ps128(value), _mm256_extractf128_ps(value, 1));
     sum = _mm_hadd_ps(sum,sum);
     return _mm_cvtss_f32(_mm_hadd_ps(sum,sum));
 }
-static inline __m256 load8(const void *data, size_t index, uint32_t dtype) {
+REDWOOD_AVX2 static inline __m256 load8(const void *data, size_t index, uint32_t dtype) {
     if (dtype == REDWOOD_FP32) return _mm256_loadu_ps((const float *)data + index);
     if (dtype == REDWOOD_BF16) {
         __m128i bits = _mm_loadu_si128((const __m128i *)((const uint16_t *)data + index));
@@ -401,7 +398,7 @@ static RedwoodStatus requirements(const void *parameters, size_t *inputs, size_t
     return REDWOOD_OK;
 }
 
-static float multiply_add(float a, float b, float sum) {
+REDWOOD_AVX2 static float multiply_add(float a, float b, float sum) {
 #if defined(__aarch64__) || defined(__ARM_FEATURE_FMA) || defined(FP_FAST_FMAF) || defined(__FP_FAST_FMAF)
     return fmaf(a, b, sum);
 #else
@@ -409,29 +406,29 @@ static float multiply_add(float a, float b, float sum) {
 #endif
 }
 
-static float read_bf16(const uint8_t *data) {
+REDWOOD_AVX2 static float read_bf16(const uint8_t *data) {
     uint16_t bits;
     memcpy(&bits, data, sizeof(bits));
     return redwood_bf16(bits);
 }
 
-static float load_fp32(const void *data, size_t index) {
+REDWOOD_AVX2 static float load_fp32(const void *data, size_t index) {
     float value;
     memcpy(&value, (const uint8_t *)data + index * sizeof(value), sizeof(value));
     return value;
 }
 
-static float load_fp16(const void *data, size_t index) {
+REDWOOD_AVX2 static float load_fp16(const void *data, size_t index) {
     uint16_t value;
     memcpy(&value, (const uint8_t *)data + index * sizeof(value), sizeof(value));
     return redwood_fp16(value);
 }
 
-static float load_bf16(const void *data, size_t index) {
+REDWOOD_AVX2 static float load_bf16(const void *data, size_t index) {
     return read_bf16((const uint8_t *)data + index * sizeof(uint16_t));
 }
 
-static inline __m256 decode8(const uint8_t *values, size_t rows, size_t columns, uint32_t dtype, size_t row, size_t k) {
+REDWOOD_AVX2 static inline __m256 decode8(const uint8_t *values, size_t rows, size_t columns, uint32_t dtype, size_t row, size_t k) {
     __m256i ones = _mm256_set1_epi32(1), mask = _mm256_set1_epi32(15);
     __m256i codes;
     float scale;
@@ -497,7 +494,7 @@ static inline __m256 decode8(const uint8_t *values, size_t rows, size_t columns,
     }
     return _mm256_mul_ps(_mm256_cvtepi32_ps(codes),_mm256_set1_ps(scale));
 }
-static void decode_scalar(const Task *task, size_t column, size_t k, size_t count, float *decoded) {
+REDWOOD_AVX2 static void decode_scalar(const Task *task, size_t column, size_t k, size_t count, float *decoded) {
     const Parameters *p = task->p;
     const uint8_t *values = task->weight;
     uint32_t dtype = p->weight_dtype;
@@ -583,14 +580,14 @@ static void decode_scalar(const Task *task, size_t column, size_t k, size_t coun
         decoded[i] = (float)((code - 32) * subscale) * scale;
     }
 }
-static void decode_block(const Task *task, size_t column, size_t k, size_t count, float *decoded) {
+REDWOOD_AVX2 static void decode_block(const Task *task, size_t column, size_t k, size_t count, float *decoded) {
     const Parameters *p = task->p;
     if (count % 8 || k % 8) { decode_scalar(task,column,k,count,decoded); return; }
     for (size_t i = 0; i < count; i += 8) _mm256_storeu_ps(decoded + i,decode8(task->weight,p->outputs,p->width,p->weight_dtype,column,k+i));
 }
 
 #define REDWOOD_PACKED_PROJECT(NAME, LOAD) \
-static RedwoodStatus project_##NAME(void *opaque, size_t tile, size_t worker) { \
+REDWOOD_AVX2 static RedwoodStatus project_##NAME(void *opaque, size_t tile, size_t worker) { \
     (void)worker; \
     const Task *task = opaque; \
     const Parameters *p = task->p; \
@@ -651,7 +648,7 @@ REDWOOD_PACKED_PROJECT(fp16, load_fp16)
 
 #undef REDWOOD_PACKED_PROJECT
 
-REDWOOD_KERNEL RedwoodStatus redwood_x86_block_linear(
+REDWOOD_AVX2 REDWOOD_KERNEL RedwoodStatus redwood_x86_block_linear(
     void *const *outputs, const void *const *inputs, void *scratch,
     const void *parameters, const RedwoodKernelContext *context
 ) {
@@ -759,7 +756,3 @@ REDWOOD_KERNEL const RedwoodCapabilities *redwood_x86_block_linear_capabilities(
     static const RedwoodCapabilities capabilities = {REDWOOD_KERNEL_ABI_VERSION, REDWOOD_CAP_X86_AVX2 | REDWOOD_CAP_LIBM};
     return &capabilities;
 }
-
-#if defined(__clang__)
-#pragma clang attribute pop
-#endif

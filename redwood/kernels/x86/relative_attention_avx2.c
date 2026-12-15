@@ -1,18 +1,15 @@
 #include "common.h"
 #include <immintrin.h>
-#if defined(__clang__)
-#pragma clang attribute push(__attribute__((target("avx2"))), apply_to = function)
-#elif defined(__GNUC__)
-#pragma GCC target("avx2")
-#endif
 #include <math.h>
+
+#define REDWOOD_AVX2 __attribute__((target("avx2")))
 
 #define USE_AVX2 1
 #if USE_AVX2
 
 #endif
 
-static inline float sum8(__m256 value) {
+REDWOOD_AVX2 static inline float sum8(__m256 value) {
     __m128 sum = _mm_add_ps(_mm256_castps256_ps128(value), _mm256_extractf128_ps(value, 1));
     sum = _mm_hadd_ps(sum,sum);
     return _mm_cvtss_f32(_mm_hadd_ps(sum,sum));
@@ -22,7 +19,7 @@ static inline float sum8(__m256 value) {
 #define KEY_BLOCK 32
 
 #if USE_AVX2
-static inline __m256 exp_negative(__m256 original) {
+REDWOOD_AVX2 static inline __m256 exp_negative(__m256 original) {
     __m256 x = _mm256_max_ps(_mm256_set1_ps(-104.0f), _mm256_min_ps(original, _mm256_set1_ps(0.0f)));
     __m256 exponent = _mm256_floor_ps(_mm256_add_ps(_mm256_set1_ps(0.5f), _mm256_mul_ps(x, _mm256_set1_ps(1.4426950408889634f))));
     __m256 r = _mm256_sub_ps(x, _mm256_mul_ps(exponent, _mm256_set1_ps(0.693359375f)));
@@ -122,7 +119,7 @@ static RedwoodStatus requirements(const void *parameters, size_t *inputs, size_t
     return REDWOOD_OK;
 }
 
-static RedwoodStatus dot_pair(
+REDWOOD_AVX2 static RedwoodStatus dot_pair(
     const RelativeTask *task, const float *content_query, const float *position_query,
     size_t key, size_t relative, float *score
 ) {
@@ -167,7 +164,7 @@ static RedwoodStatus dot_pair(
     return REDWOOD_OK;
 }
 
-static RedwoodStatus run_tile(const RelativeTask *task, size_t index, size_t slot) {
+REDWOOD_AVX2 static RedwoodStatus run_tile(const RelativeTask *task, size_t index, size_t slot) {
     const RelativeParameters *p = task->parameters;
     const RedwoodKernelContext *context = task->context;
     size_t groups = p->length / QUERY_BLOCK + (p->length % QUERY_BLOCK != 0);
@@ -298,7 +295,7 @@ static RedwoodStatus run_tile(const RelativeTask *task, size_t index, size_t slo
     return REDWOOD_OK;
 }
 
-static RedwoodStatus run_task(void *opaque, size_t slot, size_t worker) {
+REDWOOD_AVX2 static RedwoodStatus run_task(void *opaque, size_t slot, size_t worker) {
     (void)worker;
     const RelativeTask *task = opaque;
     const RelativeParameters *p = task->parameters;
@@ -315,7 +312,7 @@ static RedwoodStatus run_task(void *opaque, size_t slot, size_t worker) {
     return REDWOOD_OK;
 }
 
-REDWOOD_KERNEL RedwoodStatus redwood_x86_relative_attention(
+REDWOOD_AVX2 REDWOOD_KERNEL RedwoodStatus redwood_x86_relative_attention(
     void *const *outputs, const void *const *inputs, void *scratch,
     const void *parameters, const RedwoodKernelContext *context
 ) {
@@ -382,7 +379,3 @@ REDWOOD_KERNEL const RedwoodCapabilities *redwood_x86_relative_attention_capabil
     static const RedwoodCapabilities capabilities = {REDWOOD_KERNEL_ABI_VERSION, REDWOOD_CAP_X86_AVX2 | REDWOOD_CAP_LIBM};
     return &capabilities;
 }
-
-#if defined(__clang__)
-#pragma clang attribute pop
-#endif
