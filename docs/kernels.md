@@ -40,7 +40,7 @@ Inputs and outputs are pointer arrays in the declared order. Parameters tell thi
 
 The context supplies cancellation and either a CPU thread pool or a Metal dispatch function. Use supplied memory and avoid heap allocations. Follow the [buffer lifetime rules](kernel-memory.md) for your backend.
 
-Return `REDWOOD_OK`, `REDWOOD_CANCELLED` or `REDWOOD_ERROR`. Poll cancellation at entry and between bounded chunks of work, outside the innermost arithmetic loop where possible.
+Return `REDWOOD_OK`, `REDWOOD_CANCELLED` or `REDWOOD_ERROR`. CPU tasks poll cancellation at entry and between bounded chunks of work. The Metal worker checks at dispatch. Follow the [cancellation rules](kernel-memory.md#cancellation-and-failure) for each backend.
 
 ## Metal kernels
 
@@ -60,7 +60,7 @@ return REDWOOD_METAL_DISPATCH(context, my_add, "add", bindings, grid);
 
 Each position in the bindings array corresponds to the shader's `[[buffer(i)]]`. Use zero bytes for a tensor or scratch pointer. A positive size copies up to 4096 bytes of constants during dispatch. The grid gives the number of threads along each axis and the threadgroup dimensions. The worker chooses the group width when it is zero.
 
-For multiple dispatches, check each return value and propagate errors or cancellation immediately. The worker handles [ordering and synchronization](kernel-memory.md#metal-dispatch).
+For multiple dispatches, check each return value and propagate errors or cancellation immediately. The worker handles [ordering and synchronization](kernel-memory.md#metal-dispatch). Use the [shader error flag](kernel-memory.md#shader-errors) for failures detected on the GPU.
 
 Build a custom kernel with `redwood kernels --backend metal my_add.c`. See [Metal setup](installation.md#metal-on-apple-silicon) for the required tools.
 
@@ -70,7 +70,7 @@ The pattern must describe the kernel's math, including outputs, casts and cache 
 
 `bind` rejects unsupported dtypes, shapes or layouts with `ValueError`. A contiguous FP32 kernel should check that dtype and layout in its binder.
 
-Kernel metadata can use version-specific compiler binding helpers. These helpers follow the installed Redwood version.
+If several computations share a native implementation, declare [pattern variants](kernel-metadata.md#pattern-variants) with their input order. Kernel metadata can use version-specific compiler binding helpers. These helpers follow the installed Redwood version.
 
 ## Capabilities
 
@@ -84,7 +84,13 @@ Stock and custom CPU kernels use `redwood_blas(context)` for BLAS and Accelerate
 
 ## Compile and use
 
-From a source checkout, `uv run task kernels` builds the built-in libraries. Use the CLI below to add your own kernel; source files are required.
+From a checkout, `uv run task kernels` builds the scalar and host CPU libraries. Select one backend with `uv run task kernels --backend BACKEND`. On Apple silicon, build the Metal library explicitly.
+
+```sh
+uv run task kernels --backend metal
+```
+
+For a custom kernel, pass the source file to the CLI as in the [scalar add example](kernel-example.md).
 
 ```sh
 redwood kernels --backend scalar example_add.c
@@ -95,3 +101,17 @@ Objects go under `$REDWOOD_HOME/<version>/kernels/<backend>/custom/` and link in
 Recompiling a custom symbol replaces it while retaining other custom kernels. Shipped symbols cannot be replaced; use a distinct symbol for another implementation. The compiler then considers compatible candidates for the same computation.
 
 Compile the model again after changing kernels. Existing compiled models retain their selected libraries.
+
+## Verify the result
+
+Compile the same graph for the scalar reference and your target using separate output directories. These commands use the [add graph](kernel-example.md#compile-and-select) on Apple silicon.
+
+```sh
+redwood compile add.rdl --backend scalar --output reference
+redwood compile add.rdl --backend metal --output candidate
+```
+
+1. Inspect `program` in the candidate's `executable.json`. Find the relevant `call` and check its `kernel` symbol, including inside loops and branches. A library can contain many unused symbols.
+2. Run both bundles with the same inputs and weights using [Runtime](runtime.md). Compare integer and boolean results exactly. For floating point, use tolerances appropriate to the operation and dtype. Include odd sizes, supported layouts and repeated calls for stateful graphs.
+3. Exercise cancellation and invalid inputs where applicable. Open a fresh session after cancellation or a native failure.
+4. For performance claims, compare the target backend before and after the change. Check the selected kernels in both bundles, warm up and measure repeated end-to-end calls without competing workloads. Report the workload, dtypes, hardware, CPU thread count where applicable and baseline. Omit `--threads` for Metal.

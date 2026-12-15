@@ -106,6 +106,17 @@ The Python binder uses helpers supplied with the installed Redwood version. Its 
 redwood kernels --backend scalar example_add.c
 ```
 
-Then compile a model containing compatible adds with `--backend scalar`. The compiler considers the new implementation alongside other compatible add kernels.
+Save this graph as `add.rdl`. Its 4,097 elements exercise one full chunk and a final single element in the example kernel.
 
-This example establishes the contract. Optimize arithmetic, threading or supported layouts separately when measurements justify those changes.
+```python
+from redwood.rdl import *
+
+with Graph() as graph:
+    a = Input(name="a", shape=(4097,), dtype="fp32")
+    b = Input(name="b", shape=(4097,), dtype="fp32")
+    Output(Add(a, b), name="y")
+```
+
+Run `redwood compile add.rdl --backend scalar --output compiled-add`. Check the add call's `kernel` field in `compiled-add/executable.json`. The compiler considers all compatible implementations. Only a call to `redwood_scalar_example_add` exercises this example. A call to `redwood_scalar_add` exercises the built-in kernel.
+
+Use [Runtime](runtime.md) to run the bundle with two FP32 vectors and compare `y` with their elementwise sum. See [verification](kernels.md#verify-the-result) for comparing backends.

@@ -53,7 +53,7 @@ Follow the cache update policy declared in RDL and stay within its fixed capacit
 The CPU context supplies a backend-owned `RedwoodThreadPool`. Submit work through its `run` function:
 
 ```c
-context->thread_pool->run(
+return context->thread_pool->run(
     context->thread_pool->context,
     task_count,
     task,
@@ -63,7 +63,7 @@ context->thread_pool->run(
 
 A task callback receives its data, task index and worker index. Tasks are dynamically assigned; faster workers can receive more tasks.
 
-The call waits until its tasks stop. Stack-owned task data can therefore remain local until `run` returns. Partition output writes and scratch between tasks to avoid races. Use the supplied thread pool.
+The call waits until its tasks stop. Stack-owned task data can therefore remain local until `run` returns. Partition output writes and scratch between tasks to avoid races. If more work follows the call, check its status and return immediately on cancellation or failure.
 
 For a BLAS path, coordinate library threading with Redwood's pool to avoid oversubscribing the CPU.
 
@@ -75,9 +75,24 @@ A successful dispatch can return while GPU work is pending. Treat tensor, cache 
 
 The worker preserves dispatch order, waits before host access and finishes pending work before delivering tokens or results. On cancellation it discards unsubmitted work and waits for submitted work to finish before releasing storage.
 
+### Shader errors
+
+If a shader can detect an error such as an invalid gather index, add `{NULL, 0}` to the host bindings. This binds the worker's shared error flag. For a fifth binding, declare `device atomic_uint *error [[buffer(4)]]` in the shader. Check the index before accessing memory.
+
+```metal
+if (index >= count) {
+    atomic_store_explicit(error, 1u, memory_order_relaxed);
+    return;
+}
+```
+
+Leave the flag set. The worker checks and clears it at synchronization and reports `REDWOOD_ERROR`. A successful dispatch only means that the worker accepted the work. Other threads can still be running, so each must guard its own accesses.
+
 ## Cancellation and failure
 
-Check `context->is_cancelled(context->cancellation_context)` at entry and between bounded work chunks. Keep checks outside tight arithmetic loops when practical. External calls need bounded work too; cancellation is observed at the next check.
+On CPU, check `context->is_cancelled(context->cancellation_context)` at entry and between bounded chunks, including inside long-running pool tasks. Keep checks outside tight arithmetic loops when practical. Bound external calls too, since cancellation is observed at the next check.
+
+On Metal, the worker checks cancellation at dispatch. Propagate each dispatch's status before encoding more work. Poll the same cancellation callback during lengthy host-side preparation. A shader already submitted to the GPU can run to completion.
 
 Return `REDWOOD_CANCELLED` when stopped, `REDWOOD_ERROR` on failure and `REDWOOD_OK` on success. Propagate failures and cancellation from worker tasks.
 

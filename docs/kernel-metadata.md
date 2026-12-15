@@ -34,6 +34,30 @@ The [add example](kernel-example.md) supplies the matching C schema and executio
 
 `bind` returns a dictionary whose keys match C parameter field names. In this example, `count` supplies the element count. It also rejects unsupported inputs through the helper. The helper returns additional fields used by other kernels; return only those in this kernel's schema.
 
+## Pattern variants
+
+By default the compiler passes the matched tensor inputs to C in pattern order. Set `physical_inputs` to a tuple of binding names in native pointer order to reorder inputs or omit tensors used only for metadata.
+
+One implementation can accept several computations. For example, the Metal linear kernel can add a bias vector or a residual matrix. Its RDL metadata can declare both forms.
+
+```python
+from redwood.rdl import Add, Cast, Linear, Tensor
+
+
+def pattern(x: Tensor, weight: Tensor, bias: Tensor) -> tuple[Tensor, ...]:
+    return (Linear(x, weight, bias=bias),)
+
+
+def with_residual(x: Tensor, weight: Tensor, residual: Tensor) -> tuple[Tensor, ...]:
+    return (Add(residual, Cast(Linear(x, weight), "bf16")),)
+
+
+physical_inputs = ("x", "weight", "bias")
+pattern_variants = {with_residual: ("x", "weight", "residual")}
+```
+
+Each key is a pattern function. Its value orders that pattern's native inputs. Both forms use the same `bind`, parameter schema, capability requirements and C entry point. Each tuple must supply exactly the schema's input count. Here `inputs[2]` holds either the bias or the residual. The binder can check `"residual" in context.inputs` to select the strides and preserve the cast before addition.
+
 ## Binding context
 
 | Field | Contents |
@@ -71,7 +95,7 @@ See [memory requirements](kernel-memory.md) before adding views, aliasing, cache
 
 Logical dtype says what numbers the tensor represents. Packing says how a particular implementation stores/accesses them.
 
-The optional `packings` metadata maps pattern input names to required physical format names. `physical_inputs` can explicitly identify physical input bindings when the default pattern argument list is insufficient.
+The optional `packings` metadata maps pattern input names to required physical format names.
 
 The compiler selects physical packing to satisfy kernel requirements. Model authors choose logical dtypes in RDL.
 
