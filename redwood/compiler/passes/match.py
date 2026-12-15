@@ -45,7 +45,14 @@ from ..kernels.bindings import (
 )
 from ..kernels.catalog import _available_capabilities
 from ..kernels.kernel_dataclasses import _Kernel, _KernelBindingContext, _TensorBinding
-from .canonicalize import _canonical, _normal, _pure, _terms, _unwrapped
+from .canonicalize import (
+    _canonical,
+    _normal,
+    _pure,
+    _terms,
+    _unwrap_constructs,
+    _unwrapped,
+)
 from .infer import _expression, _infer
 from .optimize import _observable, _optimize
 from .passes_dataclasses import (
@@ -1352,6 +1359,18 @@ def _match(
                     for name in arguments:
                         if name in outer and not isinstance(outer[name], Tensor):
                             arguments[name] = outer[name]
+            if arguments is None and multiple:
+                # Pure wrappers can compute attributes for their returned constructs.
+                missing = required_attributes[kernel_id].difference(context_args)
+                attributes = context_args.copy()
+                for value in targets:
+                    _, wrappers = _unwrap_constructs(value, state)
+                    for wrapper in wrappers[1:]:
+                        for name, field in _fields(wrapper).items():
+                            if name in missing and not isinstance(field, Tensor):
+                                attributes.setdefault(name, field)
+                if missing <= attributes.keys():
+                    arguments = _arguments(operator, signatures[kernel_id], attributes)
             if arguments is None:
                 continue
             key = id(kernel), _key(arguments)

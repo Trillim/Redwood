@@ -65,9 +65,9 @@ def _pure(region: _Region, state: _MatchingState) -> bool:
     return state.purity[identity]
 
 
-def _unwrapped(
-    tensor: Tensor, state: _MatchingState, covered: set[_Operator] | None = None
-) -> Tensor:
+def _unwrap_constructs(
+    tensor: Tensor, state: _MatchingState
+) -> tuple[Tensor, tuple[_Operator, ...]]:
     original = tensor
     if original not in state.unwrapped:
         wrappers: list[_Operator] = []
@@ -79,9 +79,15 @@ def _unwrapped(
             wrappers.append(producer)
             tensor = producer.regions[0].outputs[producer.outputs.index(tensor)]
         state.unwrapped[original] = tensor, tuple(wrappers)
-    result, wrappers_tuple = state.unwrapped[original]
+    return state.unwrapped[original]
+
+
+def _unwrapped(
+    tensor: Tensor, state: _MatchingState, covered: set[_Operator] | None = None
+) -> Tensor:
+    result, wrappers = _unwrap_constructs(tensor, state)
     if covered is not None:
-        covered.update(wrappers_tuple)
+        covered.update(wrappers)
     return result
 
 
