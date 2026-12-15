@@ -122,10 +122,6 @@ REDWOOD_KERNEL const RedwoodParameterSchema *redwood_scalar_elu_parameters(void)
 }
 
 REDWOOD_KERNEL const RedwoodCapabilities *redwood_scalar_elu_capabilities(void) {
-#if defined(__APPLE__) && defined(__aarch64__)
     static const RedwoodCapabilities caps = {REDWOOD_KERNEL_ABI_VERSION, REDWOOD_CAP_LIBM};
-#else
-    static const RedwoodCapabilities caps = {REDWOOD_KERNEL_ABI_VERSION, REDWOOD_CAP_LIBM};
-#endif
     return &caps;
 }

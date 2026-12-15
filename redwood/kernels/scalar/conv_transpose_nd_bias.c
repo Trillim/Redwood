@@ -3,11 +3,6 @@
 
 #define TRANSPOSED 1
 #define BIASED 1
-#define USE_NEON 0
-
-#if USE_NEON
-#include <arm_neon.h>
-#endif
 
 typedef struct {
     size_t dimensions, channels, outputs, groups;
@@ -208,141 +203,6 @@ static void store(const Task *task, size_t output, size_t position, float sum) {
     redwood_store(task->output, output * task->output_volume + position, p->output_dtype, value);
 }
 
-#if USE_NEON
-static float32x4_t load4(const void *data, size_t position, uint32_t dtype, size_t step) {
-    if (dtype == REDWOOD_FP32) {
-        const float *values = (const float *)data + position;
-        return step == 1 ? vld1q_f32(values) : vld2q_f32(values).val[0];
-    }
-    const uint16_t *source = (const uint16_t *)data + position;
-    uint16x4_t values = step == 1 ? vld1_u16(source) : vld2_u16(source).val[0];
-    if (dtype == REDWOOD_FP16) {
-        return vcvt_f32_f16(vreinterpret_f16_u16(values));
-    }
-    return vreinterpretq_f32_u32(vshll_n_u16(values, 16));
-}
-
-#if TRANSPOSED
-static float32x4_t round4(float32x4_t values, uint32_t dtype) {
-    if (dtype == REDWOOD_FP32) {
-        return values;
-    }
-    float lanes[4];
-    vst1q_f32(lanes, values);
-    for (size_t lane = 0; lane < 4; ++lane) {
-        lanes[lane] = rounded(lanes[lane], dtype);
-    }
-    return vld1q_f32(lanes);
-}
-
-#endif
-
-static RedwoodStatus convolve4(const Task *task, size_t output, size_t position, const size_t *out, size_t step) {
-    const Parameters *p = task->p;
-    size_t input_group = p->channels / p->groups, offset[3], indices[4];
-    size_t group_base = output / (p->outputs / p->groups) * input_group;
-    float32x4_t sum = vdupq_n_f32(0);
-#if TRANSPOSED
-    uint32_t compute = p->input_dtype == p->weight_dtype ? p->input_dtype : REDWOOD_FP32;
-    for (size_t kernel = 0; kernel < task->kernel_volume; ++kernel) {
-        if ((kernel & 255) == 0 && task->context->is_cancelled(task->context->cancellation_context)) {
-            return REDWOOD_CANCELLED;
-        }
-        coordinates(kernel, p->dimensions, p->kernel, offset);
-        uint32_t valid[4];
-        for (size_t lane = 0; lane < 4; ++lane) {
-            valid[lane] = source_position(p, out, offset, lane * step, &indices[lane]) ? UINT32_MAX : 0;
-        }
-        if (!(valid[0] | valid[1] | valid[2] | valid[3])) {
-            continue;
-        }
-        float32x4_t partial = vdupq_n_f32(0);
-        for (size_t channel = 0; channel < input_group; ++channel) {
-            if ((channel & 63) == 0 && task->context->is_cancelled(task->context->cancellation_context)) {
-                return REDWOOD_CANCELLED;
-            }
-            size_t base = (group_base + channel) * p->channel_stride;
-            float32x4_t input;
-            if (valid[0] && valid[1] && valid[2] && valid[3]) {
-                input = load4(task->input, base + indices[0], p->input_dtype, 1);
-            } else {
-                float values[4];
-                for (size_t lane = 0; lane < 4; ++lane) {
-                    values[lane] = valid[lane] ? redwood_load(task->input, base + indices[lane], p->input_dtype).f : 0;
-                }
-                input = vld1q_f32(values);
-            }
-            float weight = weight_value(task, weight_position(task, output, channel, kernel));
-            partial = vfmaq_n_f32(partial, input, weight);
-        }
-        partial = vbslq_f32(vld1q_u32(valid), round4(partial, compute), vdupq_n_f32(0));
-        sum = round4(vaddq_f32(sum, partial), compute);
-    }
-#else
-    size_t cached_indices[64][4];
-    unsigned cached_valid[64];
-    bool cached = task->kernel_volume <= 64;
-    if (cached) {
-        for (size_t kernel = 0; kernel < task->kernel_volume; ++kernel) {
-            coordinates(kernel, p->dimensions, p->kernel, offset);
-            cached_valid[kernel] = 0;
-            for (size_t lane = 0; lane < 4; ++lane) {
-                if (source_position(p, out, offset, lane * step, &cached_indices[kernel][lane])) {
-                    cached_valid[kernel] |= 1u << lane;
-                }
-            }
-        }
-    }
-    for (size_t channel = 0; channel < input_group; ++channel) {
-        if ((channel & 31) == 0 && task->context->is_cancelled(task->context->cancellation_context)) {
-            return REDWOOD_CANCELLED;
-        }
-        for (size_t kernel = 0; kernel < task->kernel_volume; ++kernel) {
-            unsigned valid;
-            const size_t *source;
-            if (cached) {
-                valid = cached_valid[kernel];
-                source = cached_indices[kernel];
-            } else {
-                if ((kernel & 255) == 0 && task->context->is_cancelled(task->context->cancellation_context)) {
-                    return REDWOOD_CANCELLED;
-                }
-                coordinates(kernel, p->dimensions, p->kernel, offset);
-                valid = 0;
-                for (size_t lane = 0; lane < 4; ++lane) {
-                    if (source_position(p, out, offset, lane * step, &indices[lane])) {
-                        valid |= 1u << lane;
-                    }
-                }
-                source = indices;
-            }
-            size_t base = (group_base + channel) * p->channel_stride;
-            float32x4_t values;
-            size_t stride = p->stride[p->dimensions - 1];
-            if (valid == 15 && (stride == 1 || (stride == 2 && source[3] + 1 < task->input_volume))) {
-                values = load4(task->input, base + source[0], p->input_dtype, stride);
-            } else {
-                float lanes[4];
-                for (size_t lane = 0; lane < 4; ++lane) {
-                    lanes[lane] = (valid & (1u << lane)) ?
-                        redwood_load(task->input, base + source[lane], p->input_dtype).f : 0;
-                }
-                values = vld1q_f32(lanes);
-            }
-            float weight = weight_value(task, weight_position(task, output, channel, kernel));
-            sum = vfmaq_n_f32(sum, values, weight);
-        }
-    }
-#endif
-    float values[4];
-    vst1q_f32(values, sum);
-    for (size_t lane = 0; lane < 4; ++lane) {
-        store(task, output, position + lane * step, values[lane]);
-    }
-    return REDWOOD_OK;
-}
-#endif
-
 static RedwoodStatus convolve1(const Task *task, size_t output, size_t position, const size_t *out) {
     const Parameters *p = task->p;
     size_t input_group = p->channels / p->groups;
@@ -413,60 +273,18 @@ static RedwoodStatus convolve(void *opaque, size_t tile, size_t worker) {
     size_t tiles = task->output_volume / 64 + (task->output_volume % 64 != 0);
     size_t output = tile / tiles, begin = tile % tiles * 64;
     size_t end = task->output_volume - begin < 64 ? task->output_volume : begin + 64;
-#if USE_NEON && TRANSPOSED
-    size_t step = p->stride[p->dimensions - 1];
-    for (size_t row = begin; row < end;) {
-        size_t row_end = row + p->output_shape[p->dimensions - 1] - row % p->output_shape[p->dimensions - 1];
-        if (row_end > end) {
-            row_end = end;
-        }
-        size_t residues = row_end - row < step ? row_end - row : step;
-        for (size_t residue = 0; residue < residues; ++residue) {
-            for (size_t position = row + residue; position < row_end;) {
-                if (task->context->is_cancelled(task->context->cancellation_context)) {
-                    return REDWOOD_CANCELLED;
-                }
-                size_t out[3];
-                coordinates(position, p->dimensions, p->output_shape, out);
-                RedwoodStatus status;
-                if ((row_end - position - 1) / step >= 3) {
-                    status = convolve4(task, output, position, out, step);
-                    position += 4 * step;
-                } else {
-                    status = convolve1(task, output, position, out);
-                    position += step;
-                }
-                if (status != REDWOOD_OK) {
-                    return status;
-                }
-            }
-        }
-        row = row_end;
-    }
-#else
     for (size_t position = begin; position < end;) {
         if (task->context->is_cancelled(task->context->cancellation_context)) {
             return REDWOOD_CANCELLED;
         }
         size_t out[3];
         coordinates(position, p->dimensions, p->output_shape, out);
-#if USE_NEON
-        if (end - position >= 4 && p->output_shape[p->dimensions - 1] - out[p->dimensions - 1] >= 4) {
-            RedwoodStatus status = convolve4(task, output, position, out, 1);
-            if (status != REDWOOD_OK) {
-                return status;
-            }
-            position += 4;
-            continue;
-        }
-#endif
         RedwoodStatus status = convolve1(task, output, position, out);
         if (status != REDWOOD_OK) {
             return status;
         }
         ++position;
     }
-#endif
     return REDWOOD_OK;
 }
 
@@ -489,11 +307,7 @@ static RedwoodStatus convolve_phased(void *opaque, size_t job, size_t worker) {
     size_t channel_begin = output / output_group * input_group;
     size_t weight_stride = output_group * task->kernel_volume;
     size_t weight_offset = output % output_group * task->kernel_volume + phase;
-#if USE_NEON
-    float32x4_t current[TRANSPOSE_POSITIONS / 4] = {0}, previous[TRANSPOSE_POSITIONS / 4] = {0};
-#else
     float current[TRANSPOSE_POSITIONS] = {0}, previous[TRANSPOSE_POSITIONS] = {0};
-#endif
     for (size_t channel = channel_begin; channel < channel_begin + input_group; ++channel) {
         if ((channel & 63) == 0 && task->context->is_cancelled(task->context->cancellation_context)) {
             return REDWOOD_CANCELLED;
@@ -514,28 +328,13 @@ static RedwoodStatus convolve_phased(void *opaque, size_t job, size_t worker) {
         } else {
             y = input + first - 1;
         }
-#if USE_NEON
-        for (size_t i = 0; i < TRANSPOSE_POSITIONS / 4; ++i) {
-            current[i] = vfmaq_n_f32(current[i], vld1q_f32(x + 4 * i), a);
-            previous[i] = vfmaq_n_f32(previous[i], vld1q_f32(y + 4 * i), b);
-        }
-#else
         for (size_t i = 0; i < TRANSPOSE_POSITIONS; ++i) {
             current[i] += x[i] * a;
             previous[i] += y[i] * b;
         }
-#endif
     }
     float bias = redwood_load(task->bias, output, p->bias_dtype).f;
-#if USE_NEON
-    float current_values[TRANSPOSE_POSITIONS], previous_values[TRANSPOSE_POSITIONS];
-    for (size_t i = 0; i < TRANSPOSE_POSITIONS / 4; ++i) {
-        vst1q_f32(current_values + 4 * i, current[i]);
-        vst1q_f32(previous_values + 4 * i, previous[i]);
-    }
-#else
     const float *current_values = current, *previous_values = previous;
-#endif
     float *dst = (float *)task->output + output * task->output_volume + first * stride + phase;
     for (size_t i = 0; i < count; ++i) {
         float sum = 0;
@@ -657,7 +456,6 @@ REDWOOD_KERNEL const RedwoodParameterSchema *redwood_scalar_conv_transpose_nd_bi
 }
 
 REDWOOD_KERNEL const RedwoodCapabilities *redwood_scalar_conv_transpose_nd_bias_capabilities(void) {
-    /* NEON is part of the AArch64 baseline. Optional instructions are not used. */
     static const RedwoodCapabilities caps = {REDWOOD_KERNEL_ABI_VERSION, 0};
     return &caps;
 }

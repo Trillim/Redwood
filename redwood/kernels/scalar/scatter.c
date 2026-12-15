@@ -1,9 +1,6 @@
 #include "common.h"
 #include <math.h>
 #include <string.h>
-#ifdef __ARM_NEON
-#include <arm_neon.h>
-#endif
 
 static inline bool redwood_payload_size(size_t rows, size_t columns, uint32_t dtype, size_t *bytes) {
     size_t itemsize = redwood_itemsize(dtype);
@@ -516,24 +513,7 @@ static RedwoodStatus copy_run(void *output, size_t destination, const void *inpu
             }
         } else if (dtype == REDWOOD_FP32 || dtype == REDWOOD_UINT32 || dtype == REDWOOD_INT32) {
             const uint8_t *from = (const uint8_t *)input + (source + begin * step) * 4;
-            size_t i = 0;
-#ifdef __ARM_NEON
-            if (step == 3) {
-                uintptr_t from_address = (uintptr_t)from;
-                uintptr_t to_address = (uintptr_t)target;
-                const size_t span = (length - 1) * 12 + sizeof(uint32_t);
-                const bool nonoverlap = from_address <= to_address ?
-                    to_address - from_address >= span : from_address - to_address >= length * 4;
-                if (nonoverlap) {
-                    /* A deinterleaved load also reads the two neighboring streams. */
-                    for (; length - i >= 5; i += 4) {
-                        uint32x4x3_t values = vld3q_u32((const uint32_t *)(from + i * 12));
-                        vst1q_u32((uint32_t *)(target + i * 4), values.val[0]);
-                    }
-                }
-            }
-#endif
-            for (; i < length; ++i) {
+            for (size_t i = 0; i < length; ++i) {
                 uint32_t bits;
                 memcpy(&bits, from + i * step * 4, sizeof(bits));
                 memcpy(target + i * 4, &bits, sizeof(bits));
@@ -691,12 +671,9 @@ static bool consecutive_replace(const RedwoodIndexTask *task, void *output,
         return false;
     }
     size_t length = p->items * p->slice_size;
-    *interleaved = false;
-#ifdef __ARM_NEON
     *interleaved = p->items == 3 && p->values_rank == 2 && p->values_shape[0] == p->items &&
         p->values_shape[1] == p->slice_size && p->values_strides[0] == 1 &&
         p->values_strides[1] == p->items;
-#endif
     if (!*interleaved && (!redwood_contiguous(p->values_rank, p->values_shape, p->values_strides) ||
         p->items > 4096)) {
         return false;
@@ -725,7 +702,6 @@ static bool consecutive_replace(const RedwoodIndexTask *task, void *output,
     return true;
 }
 
-#ifdef __ARM_NEON
 static RedwoodStatus replace_interleaved_three(void *output, const void *input,
                                                 size_t width, const RedwoodKernelContext *context) {
     const uint8_t *source = input;
@@ -735,12 +711,6 @@ static RedwoodStatus replace_interleaved_three(void *output, const void *input,
             return REDWOOD_CANCELLED;
         }
         const size_t end = width - first > 1024 ? first + 1024 : width;
-        for (; end - first >= 4; first += 4) {
-            const uint32x4x3_t values = vld3q_u32((const uint32_t *)(source + first * 12));
-            vst1q_u32((uint32_t *)(target + first * 4), values.val[0]);
-            vst1q_u32((uint32_t *)(target + (width + first) * 4), values.val[1]);
-            vst1q_u32((uint32_t *)(target + (2 * width + first) * 4), values.val[2]);
-        }
         for (; first < end; ++first) {
             memcpy(target + first * 4, source + first * 12, 4);
             memcpy(target + (width + first) * 4, source + first * 12 + 4, 4);
@@ -749,7 +719,6 @@ static RedwoodStatus replace_interleaved_three(void *output, const void *input,
     }
     return REDWOOD_OK;
 }
-#endif
 
 REDWOOD_KERNEL RedwoodStatus redwood_scalar_scatter(
     void *const *outputs, const void *const *inputs, void *scratch,
@@ -800,12 +769,10 @@ REDWOOD_KERNEL RedwoodStatus redwood_scalar_scatter(
         }
     }
     if (consecutive) {
-#ifdef __ARM_NEON
         if (interleaved) {
             return replace_interleaved_three((uint8_t *)outputs[0] + destination * sizeof(float),
                                               inputs[2], p->slice_size, context);
         }
-#endif
         return copy_run(outputs[0], destination, inputs[2], 0, 1,
                         p->items * p->slice_size, p->dtype, context);
     }
