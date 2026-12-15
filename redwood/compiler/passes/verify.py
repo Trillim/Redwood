@@ -246,6 +246,18 @@ def _program(
             limit = instruction.get("maximum_iterations")
             if not isinstance(limit, int) or limit < 0 or len(initial) != len(outputs):
                 raise ValueError("invalid loop bound or carried values")
+            if "token_stream" in instruction:
+                slots = instruction["token_stream"]
+                if (
+                    not isinstance(slots, list)
+                    or len(slots) != 2
+                    or slots[0] == slots[1]
+                    or any(
+                        type(slot) is not int or not 0 <= slot < len(outputs)
+                        for slot in slots
+                    )
+                ):
+                    raise ValueError("invalid token stream slots")
             state = _program(
                 _block(instruction.get("initial_copies")),
                 manifest,

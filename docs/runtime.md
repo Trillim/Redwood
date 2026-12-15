@@ -82,7 +82,7 @@ with Runtime("/path/to/compiled-llm") as runtime:
     )
 ```
 
-Streaming applies to the supported rank-one integer output named `tokens`.
+Streaming applies to a rank-one integer output named `tokens`. On CPU and Metal, the compiler identifies loops that append tokens without revising earlier ones. For these loops, the callback receives tokens during generation. If the compiler cannot establish that earlier tokens are final, the worker sends them after execution finishes.
 
 `TokenEvent` contains `output`, `index` and `token`. The callback runs on the requesting thread and should return promptly. An exception from it aborts execution and invalidates the active session. The final output arrays are still returned when execution completes normally.
 

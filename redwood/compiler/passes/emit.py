@@ -6,15 +6,22 @@ from pathlib import Path
 
 from ...rdl.core.core_dataclasses import _Region
 from ...rdl.core.core_pydantic_models import (
+    _BinaryArgs,
     _CacheArgs,
     _CacheAssignArgs,
     _CacheReadArgs,
     _ConstantArgs,
     _ConstructArgs,
+    _GatherArgs,
     _IfArgs,
     _InputArgs,
+    _IotaArgs,
     _OutputArgs,
+    _PermuteArgs,
     _ReduceArgs,
+    _ReshapeArgs,
+    _ScatterArgs,
+    _SelectArgs,
     _WhileArgs,
 )
 from ...rdl.core.graph import Graph
@@ -29,6 +36,7 @@ from ..compiler_pydantic_models import _CompileRequest
 from ..kernels.kernel_dataclasses import _ParameterValue
 from ..kernels.native import _CAPABILITY_FLAGS
 from .cleanup import _cleanup
+from .infer import _constant_expression
 from .optimize import _observable
 from .passes_dataclasses import _Selection
 
@@ -41,6 +49,127 @@ def _parameter(
     if isinstance(value, tuple):
         return [_parameter(item, names, expressions) for item in value]
     return _number(value)
+
+
+def _source(tensor: Tensor) -> Tensor:
+    """Follow value-preserving views in their original element order."""
+    while (node := tensor._producer) is not None:
+        args = node.args
+        if isinstance(args, _ConstructArgs):
+            tensor = node.regions[0].outputs[node.outputs.index(tensor)]
+        elif isinstance(args, _ReshapeArgs) or (
+            isinstance(args, _PermuteArgs) and args.axes == tuple(range(len(args.axes)))
+        ):
+            tensor = args.x
+        else:
+            break
+    return tensor
+
+
+def _token_stream(graph: Graph, layout: _Layout, program: list[_JSON]) -> None:
+    """Prove append-only generation from the graph, independent of kernel fusion."""
+    output = graph._outputs.get("tokens")
+    if output is None or len(layout.buffers[output].shape) != 1:
+        return
+    facts = layout.inference.tensors
+    coordinate = _constant_expression(1)
+
+    def literal(value: object, allowed: tuple[int, ...]) -> bool:
+        if not isinstance(value, Tensor):
+            return isinstance(value, int) and value in allowed
+        values = facts[value].values
+        return (
+            facts[value].shape == ()
+            and values is not None
+            and len(values) == 1
+            and values[0].op == "const"
+            and values[0].value in allowed
+        )
+
+    tokens = _source(output)
+    prefix = tokens._producer
+    if prefix and isinstance(prefix.args, _GatherArgs):
+        gather = prefix.args
+        indices = _source(gather.indices)._producer
+        shape = facts[gather.x].shape
+        if (
+            gather.mask is not None
+            or shape is None
+            or len(shape) != 1
+            or indices is None
+            or not isinstance(indices.args, _IotaArgs)
+            or indices.args.step != 1
+            or not literal(indices.args.start, (0,))
+            or facts[indices.outputs[0]].shape != facts[output].shape
+            or facts[gather.indices].shape
+            != (*layout.buffers[output].shape, coordinate)
+        ):
+            return
+        tokens = _source(gather.x)
+    loop = tokens._producer
+    if loop is None or not isinstance(loop.args, _WhileArgs):
+        return
+    vector = layout.buffers.get(tokens)
+    if (
+        vector is None
+        or len(vector.shape) != 1
+        or not vector.dtype.startswith(("int", "uint"))
+    ):
+        return
+    length = layout.buffers[output].shape[0]
+    clamped = length.op == "min" and vector.shape[0] in length.args
+    if clamped:
+        length = length.args[1 if length.args[0] == vector.shape[0] else 0]
+    if length.op != "scalar" or length.tensor is None or length.axis != 0:
+        return
+    count = _source(length.tensor)
+    if count._producer is not loop or facts[count].shape != ():
+        return
+    body = loop.regions[1]
+    data_slot, count_slot = loop.outputs.index(tokens), loop.outputs.index(count)
+    previous = body.parameters[count_slot]
+    update = _source(body.outputs[data_slot])._producer
+    advance = _source(body.outputs[count_slot])._producer
+    if (
+        update is None
+        or not isinstance(update.args, _ScatterArgs)
+        or update.args.mode != "replace"
+        or facts[update.args.x].shape != vector.shape
+        or facts[update.args.indices].shape != (coordinate,)
+        or _source(update.args.x) is not body.parameters[data_slot]
+        or _source(update.args.indices) is not previous
+        or advance is None
+        or advance.op != "add"
+        or not isinstance(advance.args, _BinaryArgs)
+    ):
+        return
+    # A zero-based, unmasked scatter must stay within the Slice bound.
+    if clamped and (
+        update.args.mask is not None or not literal(loop.args.initial[count_slot], (0,))
+    ):
+        return
+    step = advance.args.b
+    if _source(advance.args.a) is not previous:
+        if not isinstance(step, Tensor) or _source(step) is not previous:
+            return
+        step = advance.args.a
+    if not literal(step, (0, 1)):
+        choice = _source(step)._producer if isinstance(step, Tensor) else None
+        if (
+            choice is None
+            or not isinstance(choice.args, _SelectArgs)
+            or not literal(choice.args.when_true, (0, 1))
+            or not literal(choice.args.when_false, (0, 1))
+        ):
+            return
+    for instruction in program:
+        if (
+            isinstance(instruction, dict)
+            and instruction["op"] == "while"
+            and instruction["outputs"] == [layout.buffers[t].name for t in loop.outputs]
+        ):
+            instruction["token_stream"] = [data_slot, count_slot]
+            return
 
 
 def _program(
@@ -398,6 +527,8 @@ def _emit(
     for constraint in layout.inference.constraints:
         if constraint.operator is not None:
             guards.setdefault(constraint.operator, []).append(constraint)
+    program = _program(graph._region, layout, selection, names, guards, expressions)
+    _token_stream(graph, layout, program)
     manifest = _ExecutableManifest.model_validate(
         {
             "backend": request.backend,
@@ -409,9 +540,7 @@ def _emit(
             "buffers": buffers,
             "caches": caches,
             "kernels": kernels,
-            "program": _program(
-                graph._region, layout, selection, names, guards, expressions
-            ),
+            "program": program,
             "expressions": expressions.nodes,
             "transfer_kernel": layout.transfer_kernel.name
             if layout.transfer_kernel is not None
