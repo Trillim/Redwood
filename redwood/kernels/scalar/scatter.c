@@ -331,63 +331,77 @@ static inline bool redwood_index_table_size(size_t items, size_t *capacity) {
     return result <= SIZE_MAX / sizeof(size_t);
 }
 
-static inline RedwoodStatus redwood_index_requirements(
-    const void *parameters, size_t *inputs, size_t *outputs, size_t *scratch,
-    bool scatter, bool masked
-) {
-    const RedwoodIndexParameters *p = (const RedwoodIndexParameters *)parameters;
-    size_t count = scatter ? (masked ? 4 : 3) : (masked ? 3 : 2);
-    for (size_t i = 0; i < count; ++i) {
-        inputs[i] = 0;
+static bool shape_matches(size_t rank, const size_t *shape, size_t count) {
+    if (rank && !shape) {
+        return false;
     }
-    outputs[0] = 0;
-    *scratch = 0;
-    if (p->masked != (uint32_t)masked || p->mode > 1 ||
+    for (size_t axis = 0; axis < rank; ++axis) {
+        if (!shape[axis]) {
+            return !count;
+        }
+        if (count % shape[axis]) {
+            return false;
+        }
+        count /= shape[axis];
+    }
+    return count == 1;
+}
+
+static RedwoodStatus requirements(const void *parameters, size_t *inputs, size_t *outputs, size_t *scratch) {
+    const RedwoodIndexParameters *p = parameters;
+    inputs[1] = outputs[0] = *scratch = 0;
+    size_t indices, indexed_span, slice_span;
+    if (p->masked != 0 || p->mode > 1 ||
         !redwood_payload_size(p->storage_rows, p->storage_columns, p->dtype, &inputs[0]) ||
-        !redwood_payload_size(p->output_rows, p->output_columns, p->dtype, &outputs[0])) {
+        !redwood_payload_size(p->output_rows, p->output_columns, p->dtype, &outputs[0]) ||
+        p->output_rows * p->output_columns != p->count ||
+        !shape_matches(p->index_rank, p->index_shape, p->items) ||
+        !shape_matches(p->slice_rank, p->slice_shape, p->slice_size) ||
+        (p->slice_size && p->items > SIZE_MAX / p->slice_size) ||
+        (p->coordinates && !p->output_indexed_strides) ||
+        !redwood_span(p->index_rank, p->index_shape, p->index_strides, &indices) ||
+        !redwood_span(p->coordinates, p->indexed_shape, p->indexed_strides, &indexed_span) ||
+        !redwood_span(p->slice_rank, p->slice_shape, p->slice_strides, &slice_span)) {
         return REDWOOD_ERROR;
     }
-    if (p->items != 0) {
-        size_t span;
-        if (!redwood_span(p->index_rank, p->index_shape, p->index_strides, &span)) {
-            return REDWOOD_ERROR;
-        }
-        if (p->coordinates != 0) {
-            if (p->coordinate_stride != 0 && p->coordinates - 1 > (SIZE_MAX - span) / p->coordinate_stride) {
-                return REDWOOD_ERROR;
-            }
-            span += (p->coordinates - 1) * p->coordinate_stride;
-            if (span > SIZE_MAX / sizeof(int64_t)) {
-                return REDWOOD_ERROR;
-            }
-            inputs[1] = span * sizeof(int64_t);
-        }
-        if (masked) {
-            if (!redwood_span(p->index_rank, p->index_shape, p->mask_strides, &span)) {
-                return REDWOOD_ERROR;
-            }
-            inputs[scatter ? 3 : 2] = span;
-        }
-        if (scatter && p->slice_size != 0) {
-            size_t bytes = redwood_itemsize(p->dtype);
-            if (bytes == 0 || !redwood_span(p->values_rank, p->values_shape, p->values_strides, &span) || span > SIZE_MAX / bytes) {
-                return REDWOOD_ERROR;
-            }
-            inputs[2] = span * bytes;
-        }
+    size_t capacity = p->storage_rows * p->storage_columns;
+    if (indexed_span && slice_span &&
+        (indexed_span > capacity || slice_span - 1 > capacity - indexed_span)) {
+        return REDWOOD_ERROR;
     }
-    if (scatter && p->mode == 0 && p->items != 0) {
-        size_t capacity;
-        if (!redwood_index_table_size(p->items, &capacity)) {
+    if (p->items && p->coordinates) {
+        if (p->coordinate_stride && p->coordinates - 1 > (SIZE_MAX - indices) / p->coordinate_stride) {
             return REDWOOD_ERROR;
         }
-        *scratch = capacity * sizeof(size_t);
+        indices += (p->coordinates - 1) * p->coordinate_stride;
+        if (indices > SIZE_MAX / sizeof(int64_t)) {
+            return REDWOOD_ERROR;
+        }
+        inputs[1] = indices * sizeof(int64_t);
     }
-    if (redwood_itemsize(p->dtype) == 0) {
-        if (p->count > SIZE_MAX / sizeof(float)) {
+    size_t count = p->slice_size;
+    for (size_t axis = p->coordinates; axis-- > 0;) {
+        size_t extent = p->indexed_shape[axis];
+        if ((extent > 1 && p->output_indexed_strides[axis] != count) ||
+            (extent && count > SIZE_MAX / extent)) {
             return REDWOOD_ERROR;
         }
-        *scratch = p->count * sizeof(float);
+        count *= extent;
+    }
+    size_t bytes = redwood_itemsize(p->dtype), values;
+    if (count != p->count || !bytes ||
+        !shape_matches(p->values_rank, p->values_shape, p->items * p->slice_size) ||
+        !redwood_span(p->values_rank, p->values_shape, p->values_strides, &values) ||
+        values > SIZE_MAX / bytes) {
+        return REDWOOD_ERROR;
+    }
+    inputs[2] = values * bytes;
+    if (p->mode == 0 && p->items) {
+        size_t table;
+        if (!redwood_index_table_size(p->items, &table)) {
+            return REDWOOD_ERROR;
+        }
+        *scratch = table * sizeof(size_t);
     }
     return REDWOOD_OK;
 }
@@ -425,10 +439,6 @@ static inline RedwoodStatus redwood_coordinates(
         *destination += (size_t)coordinate * p->output_indexed_strides[axis];
     }
     return REDWOOD_OK;
-}
-
-static RedwoodStatus requirements(const void *parameters, size_t *inputs, size_t *outputs, size_t *scratch) {
-    return redwood_index_requirements(parameters, inputs, outputs, scratch, true, false);
 }
 
 static bool can_alias(const void *parameters, size_t output, size_t input) {
