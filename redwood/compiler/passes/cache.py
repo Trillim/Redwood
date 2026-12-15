@@ -1,7 +1,5 @@
 from __future__ import annotations
 
-import math
-
 from ...rdl.core.core_dataclasses import _Region
 from ...rdl.core.core_pydantic_models import (
     _BroadcastArgs,
@@ -14,7 +12,7 @@ from ...rdl.core.core_pydantic_models import (
 from ...rdl.core.graph import Graph
 from ...rdl.core.operator import _Operator
 from ...rdl.core.tensor import Tensor
-from ..artifacts.artifact_dataclasses import _Layout
+from ..artifacts.artifact_dataclasses import _Buffer, _Layout
 from ..artifacts.expressions import _byte_size
 from ..artifacts.parameters import _can_alias, _requirements
 from ..compiler_dataclasses import _ShapeExpression
@@ -29,6 +27,24 @@ from ..kernels.kernel_dataclasses import _KernelBindingContext
 from .infer import _constant_expression, _expression
 from .passes_dataclasses import _KernelMatch
 from .walk import _walk
+
+
+def _fits_cache(source: _Buffer, capacity: tuple[int, ...], axis: int | None) -> bool:
+    if any(
+        size > limit for size, limit in zip(source.maximum_shape, capacity, strict=True)
+    ):
+        return False
+    # Only a nonempty, shorter cache axis can change the row spacing.
+    shape = list(source.shape)
+    if axis is not None and max(1, shape[axis].minimum or 0) < capacity[axis]:
+        shape[axis] = _constant_expression(capacity[axis])
+    strides = _contiguous_strides(tuple(shape))
+    return all(
+        size <= 1 or actual == expected
+        for size, actual, expected in zip(
+            source.maximum_shape, source.strides, strides, strict=True
+        )
+    )
 
 
 def _bind_caches(
@@ -149,7 +165,7 @@ def _bind_caches(
         if (
             not isinstance(args, _CacheAssignArgs)
             or args.cache.dtype in _QUANTIZED_DTYPES
-            or args.cache.mode == "sliding"
+            or (args.action == "append" and args.cache.mode == "sliding")
         ):
             continue
         source = args.value
@@ -169,7 +185,6 @@ def _bind_caches(
             buffer.storage != "arena"
             or buffer.dtype != args.cache.dtype
             or source_buffer.byte_offset is not None
-            or source_buffer.strides != _contiguous_strides(source_buffer.shape)
         ):
             continue
         capacity_shape = tuple(
@@ -178,26 +193,16 @@ def _bind_caches(
             if dimension is not None
         )
         axis = args.cache.axis
-        if args.action == "assign" and source_buffer.maximum_shape != capacity_shape:
+        if not _fits_cache(source_buffer, capacity_shape, axis):
+            continue
+        schema = call.kernel.parameter_schema
+        output_slot = call.outputs.index(output)
+        alignment = schema.output_alignments[output_slot]
+        if alignment > 64:
             continue
         if args.action == "append":
-            if axis is None or math.prod(capacity_shape[:axis]) != 1:
-                continue
-            if (
-                any(
-                    dimension != capacity_shape[index]
-                    for index, dimension in enumerate(source_buffer.maximum_shape)
-                    if index != axis
-                )
-                or source_buffer.maximum_shape[axis] > capacity_shape[axis]
-            ):
-                continue
-            slot = call.outputs.index(output)
-            alignment = call.kernel.parameter_schema.output_alignments[slot]
-            if (
-                alignment > 64
-                or _byte_size(args.cache.dtype, capacity_shape[axis + 1 :]) % alignment
-            ):
+            assert axis is not None
+            if _byte_size(args.cache.dtype, capacity_shape[axis + 1 :]) % alignment:
                 continue
         start, stop = layout.positions[call.anchor][0], layout.positions[operator][0]
         overlapping = [
@@ -206,7 +211,7 @@ def _bind_caches(
             if cache_source(layout.buffers[tensor].name) == args.cache.name
         ]
         if overlapping:
-            if args.action != "assign" or args.cache.mode != "overwrite":
+            if args.action != "assign":
                 continue
             parameters = call.kernel.bind(
                 _KernelBindingContext(
@@ -218,11 +223,9 @@ def _bind_caches(
                     call.attributes,
                 )
             )
-            output_slot = call.outputs.index(output)
-            schema = call.kernel.parameter_schema
-            if schema.output_alignments[output_slot] > 64 or _requirements(
-                schema, parameters
-            ).outputs[output_slot] > _byte_size(args.cache.dtype, capacity_shape):
+            if _requirements(schema, parameters).outputs[output_slot] > _byte_size(
+                args.cache.dtype, capacity_shape
+            ):
                 continue
             compatible = True
             for input_slot in overlapping:
