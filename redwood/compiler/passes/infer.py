@@ -1461,7 +1461,8 @@ def _comparisons(
         return []
     args = producer.args
     if isinstance(args, _ConstructArgs):
-        return _comparisons(state, producer.regions[0].outputs[0], truth)
+        index = producer.outputs.index(tensor)
+        return _comparisons(state, producer.regions[0].outputs[index], truth)
     if isinstance(args, _CastArgs) and _dtype(state, args.x) == "bool":
         return _comparisons(state, args.x, truth)
     if isinstance(args, _CompareArgs):
