@@ -222,9 +222,11 @@ void verify_schema(
 ) {
     if (!schema.requirements || (schema.field_count && !schema.fields) ||
         (schema.input_count && !schema.input_alignments) ||
-        (schema.output_count && !schema.output_alignments) ||
-        !std::has_single_bit(schema.scratch_alignment)) {
+        (schema.output_count && !schema.output_alignments)) {
         throw std::invalid_argument(name + ": incomplete parameter schema");
+    }
+    if (!std::has_single_bit(schema.scratch_alignment)) {
+        throw std::invalid_argument(name + ": invalid buffer alignment");
     }
     const auto &record = metadata.at("parameters");
     const auto &fields = record.at("fields");
@@ -241,7 +243,10 @@ void verify_schema(
             throw std::invalid_argument(name + ": manifest disagrees with native alignments");
         }
         for (size_t index = 0; index < count; ++index) {
-            if (!std::has_single_bit(actual[index]) || integer<size_t>(declared[index]) != actual[index]) {
+            if (!std::has_single_bit(actual[index])) {
+                throw std::invalid_argument(name + ": invalid buffer alignment");
+            }
+            if (integer<size_t>(declared[index]) != actual[index]) {
                 throw std::invalid_argument(name + ": manifest disagrees with native alignments");
             }
         }
@@ -255,7 +260,8 @@ void verify_schema(
     for (size_t index = 0; index < schema.field_count; ++index) {
         const auto &field = schema.fields[index];
         const auto &declared = fields.at(index);
-        if (!field.name || !field.type || !names.insert(field.name).second ||
+        if (!field.name || !*field.name || !field.type || !*field.type ||
+            !names.insert(field.name).second ||
             declared.at("name") != field.name || declared.at("type") != field.type ||
             integer<size_t>(declared.at("offset")) != field.offset ||
             declared.at("length") != (field.length ? Json(field.length) : Json(nullptr))) {

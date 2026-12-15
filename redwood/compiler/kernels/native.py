@@ -121,10 +121,10 @@ def _read_features(library: c.CDLL, backend: _Backend) -> int:
 def _read_capabilities(library: c.CDLL, name: str) -> int:
     function = getattr(library, f"{name}_capabilities")
     function.argtypes, function.restype = [], c.POINTER(_NativeCapabilities)
-    capabilities = cast("c._Pointer[_NativeCapabilities]", function()).contents
-    if capabilities.abi_version != 1:
+    capabilities = cast("c._Pointer[_NativeCapabilities]", function())
+    if not capabilities or capabilities.contents.abi_version != 1:
         raise ValueError(f"{name}: incompatible kernel ABI")
-    return int(capabilities.required)
+    return int(capabilities.contents.required)
 
 
 def _read_schema(library: c.CDLL, name: str) -> _ParameterSchema:
@@ -133,16 +133,38 @@ def _read_schema(library: c.CDLL, name: str) -> _ParameterSchema:
         [],
         c.POINTER(_NativeSchema),
     )
-    native = cast("c._Pointer[_NativeSchema]", native_function()).contents
-    fields = tuple(
-        _ParameterField(
-            field.name.decode(),
-            field.type.decode(),
+    schema = cast("c._Pointer[_NativeSchema]", native_function())
+    if not schema:
+        raise ValueError(f"{name}: missing kernel parameter schema")
+    native = schema.contents
+    if (
+        not native.requirements
+        or (native.field_count and not native.fields)
+        or (native.input_count and not native.input_alignments)
+        or (native.output_count and not native.output_alignments)
+    ):
+        raise ValueError(f"{name}: incomplete parameter schema")
+    inputs = tuple(native.input_alignments[i] for i in range(native.input_count))
+    outputs = tuple(native.output_alignments[i] for i in range(native.output_count))
+    alignments = (*inputs, *outputs, native.scratch_alignment)
+    if any(alignment.bit_count() != 1 for alignment in alignments):
+        raise ValueError(f"{name}: invalid buffer alignment")
+
+    fields: dict[str, _ParameterField] = {}
+    for index in range(native.field_count):
+        field = native.fields[index]
+        if not field.name or not field.type:
+            raise ValueError(f"{name}: invalid schema field")
+        key = field.name.decode()
+        kind = field.type.decode()
+        if key in fields or kind not in _NATIVE_TYPES:
+            raise ValueError(f"{name}: invalid schema field {key}")
+        fields[key] = _ParameterField(
+            key,
+            kind,
             field.offset,
-            field.length.decode() if field.length else None,
+            field.length.decode() if field.length is not None else None,
         )
-        for field in native.fields[: native.field_count]
-    )
     native_type = cast(
         type[c.Structure],
         type(
@@ -152,9 +174,11 @@ def _read_schema(library: c.CDLL, name: str) -> _ParameterSchema:
                 "_fields_": [
                     (
                         field.name,
-                        c.c_void_p if field.length else _NATIVE_TYPES[field.type],
+                        c.c_void_p
+                        if field.length is not None
+                        else _NATIVE_TYPES[field.type],
                     )
-                    for field in fields
+                    for field in fields.values()
                 ]
             },
         ),
@@ -164,21 +188,21 @@ def _read_schema(library: c.CDLL, name: str) -> _ParameterSchema:
         or c.alignment(native_type) != native.alignment
     ):
         raise ValueError(f"{name}: inconsistent parameter schema")
-    for field in fields:
+    for field in fields.values():
         if getattr(native_type, field.name).offset != field.offset:
             raise ValueError(f"{name}: inconsistent field offset")
+        if field.length is not None:
+            length = fields.get(field.length)
+            if length is None or length.length is not None or length.type == "float":
+                raise ValueError(f"{name}: invalid array length field {field.length}")
     return _ParameterSchema(
         native.size,
         native.alignment,
-        fields,
+        tuple(fields.values()),
         native.input_count,
         native.output_count,
-        tuple(native.input_alignments[: native.input_count])
-        if native.input_count
-        else (),
-        tuple(native.output_alignments[: native.output_count])
-        if native.output_count
-        else (),
+        inputs,
+        outputs,
         native.scratch_alignment,
         int(native.requirements),
         int(native.can_alias) if native.can_alias else None,
