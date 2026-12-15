@@ -312,7 +312,6 @@ int main(int argc, char **argv) {
         configure_pipes();
         std::filesystem::path directory;
         size_t threads = 0;
-        uint64_t capabilities = 0;
         for (int i = 1; i + 1 < argc; i += 2) {
             const auto key = std::filesystem::path(argv[i]).string();
             if (key == "--bundle") {
@@ -320,14 +319,12 @@ int main(int argc, char **argv) {
 
             } else if (key == "--threads") {
                 threads = std::stoull(argv[i + 1]);
-            } else if (key == "--capabilities") {
-                capabilities = std::stoull(argv[i + 1]);
             } else {
                 throw std::runtime_error("unknown worker option: " + key);
             }
         }
         if (argc % 2 != 1 || directory.empty() || threads < 1 || threads > 65536) {
-            throw std::runtime_error("expected --bundle DIR --threads N --capabilities MASK");
+            throw std::runtime_error("expected --bundle DIR --threads N");
         }
         std::optional<Runtime> runtime;
         std::atomic<Runtime *> active_runtime{nullptr};
@@ -357,7 +354,7 @@ int main(int argc, char **argv) {
                 std::_Exit(130);
             }
         });
-        runtime.emplace(directory, threads, capabilities);
+        runtime.emplace(directory, threads);
         active_runtime.store(&*runtime, std::memory_order_release);
         return serve(*runtime);
     } catch (const std::exception &error) {

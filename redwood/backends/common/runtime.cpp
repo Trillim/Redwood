@@ -707,8 +707,7 @@ void Runtime::note_sample() {
 }
 
 Runtime::Runtime(
-    const std::filesystem::path &model_directory, size_t threads,
-    uint64_t capabilities
+    const std::filesystem::path &model_directory, size_t threads
 ) : directory(model_directory) {
     try {
         std::ifstream manifest(directory / "executable.json");
@@ -773,10 +772,9 @@ Runtime::Runtime(
             throw std::invalid_argument("weight bundle data_start disagrees with header");
         }
 
-        // Software availability comes from Python; hardware is checked in this process.
-        capabilities &= UINT64_C(0xffffffff00000000);
-        if (base.at("backend") != "scalar") {
-            capabilities |= redwood_features();
+        auto capabilities = redwood_features();
+        if (base.at("backend") == "scalar") {
+            capabilities &= REDWOOD_CAP_LIBM | REDWOOD_CAP_PLATFORM_BLAS;
         }
 
         std::unordered_map<std::string, void *> kernel_libraries;

@@ -7,6 +7,13 @@
 #include <mutex>
 #include <thread>
 
+struct RedwoodBlasProvider {
+    RedwoodBlas functions;
+    uint64_t capabilities;
+};
+
+const RedwoodBlasProvider &blas_provider();
+
 struct RedwoodCpuContext;
 struct RedwoodCpuWorker {
     alignas(64) std::atomic_size_t generation;
@@ -17,7 +24,7 @@ struct RedwoodCpuWorker {
 };
 
 struct RedwoodCpuContext : RedwoodBackend {
-    RedwoodThreadPool pool;
+    RedwoodCpuServices services;
     RedwoodCpuWorker *workers;
     std::mutex mutex;
     std::condition_variable work_ready;

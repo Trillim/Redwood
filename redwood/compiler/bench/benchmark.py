@@ -13,7 +13,7 @@ from ..artifacts.parameters import _pack, _requirements
 from ..dtype import _decode
 from ..kernels.bindings import _DTYPE_IDS
 from ..kernels.kernel_dataclasses import _Backend
-from ..kernels.native import _read_schema
+from ..kernels.native import _read_capabilities, _read_features, _read_schema
 from .bench_dataclasses import (
     _BenchmarkFailure,
     _BenchmarkInput,
@@ -48,6 +48,11 @@ def _invoke(
     invocation: _Invocation, harness: Path, max_bytes: int, repeats: int = 3
 ) -> tuple[tuple[float, ...], tuple[bytes, ...], int]:
     library = c.CDLL(str(invocation.library))
+    harness_library = c.CDLL(str(harness))
+    required = _read_capabilities(library, invocation.kernel)
+    available = _read_features(harness_library, invocation.backend)
+    if required & available != required:
+        raise ValueError(f"{invocation.kernel}: unavailable kernel capabilities")
     schema = _read_schema(library, invocation.kernel)
     packed = _pack(schema, invocation.parameters)
     footprint = _requirements(schema, invocation.parameters, packed=packed)
@@ -109,7 +114,6 @@ def _invoke(
                 regions[allocation.address] = allocation.size
     outputs = [_allocation(size, alignment) for size in output_sizes]
     scratch = _allocation(scratch_size, alignment)
-    harness_library = c.CDLL(str(harness))
     create = harness_library.redwood_create
     create.argtypes, create.restype = [c.c_size_t], c.c_void_p
     destroy = harness_library.redwood_destroy

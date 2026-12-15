@@ -39,7 +39,7 @@ _SOFTWARE_CAPABILITIES = {
 }
 _CAPABILITY_FLAGS: dict[_Backend, dict[str, int]] = {
     "scalar": {**_SOFTWARE_CAPABILITIES},
-    "metal": {"metal": 1 << 8},
+    "metal": {"metal": 1 << 8, "metal_bf16": 1 << 10},
     "x86": {
         **_SOFTWARE_CAPABILITIES,
         "avx2": 1 << 0,
@@ -50,11 +50,20 @@ _CAPABILITY_FLAGS: dict[_Backend, dict[str, int]] = {
         "avx_vnni": 1 << 5,
         "avx512_vnni": 1 << 6,
         "fma": 1 << 7,
+        "f16c": 1 << 9,
+        "amx_bf16": 1 << 11,
+        "intel": 1 << 12,
+        "amd": 1 << 13,
+        "openblas_packed": 1 << 35,
     },
     "neon": {
         **_SOFTWARE_CAPABILITIES,
         "neon": 1 << 0,
         "dotprod": 1 << 1,
+        "fp16": 1 << 2,
+        "fhm": 1 << 3,
+        "bf16": 1 << 4,
+        "i8mm": 1 << 5,
     },
 }
 
@@ -101,6 +110,12 @@ _NATIVE_TYPES: dict[
     "uint64_t": c.c_uint64,
     "float": c.c_float,
 }
+
+
+def _read_features(library: c.CDLL, backend: _Backend) -> int:
+    features = library.redwood_features
+    features.argtypes, features.restype = [], c.c_uint64
+    return int(features()) & sum(_CAPABILITY_FLAGS[backend].values())
 
 
 def _read_capabilities(library: c.CDLL, name: str) -> int:

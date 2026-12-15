@@ -8,7 +8,15 @@
 #include <unistd.h>
 
 uint64_t redwood_features() {
-    return REDWOOD_CAP_METAL;
+    auto pool = NS::TransferPtr(NS::AutoreleasePool::alloc()->init());
+    auto device = NS::TransferPtr(MTL::CreateSystemDefaultDevice());
+    if (!device.get()) return 0;
+    uint64_t features = REDWOOD_CAP_METAL;
+    // The Metal 3.1 shaders use BF16 SIMD-group matrix operations.
+    if (__builtin_available(macOS 14.0, *)) {
+        if (device->supportsFamily(MTL::GPUFamilyApple7)) features |= REDWOOD_CAP_METAL_BF16;
+    }
+    return features;
 }
 
 bool redwood_bind(RedwoodBackend *context, const RedwoodRange *ranges, size_t count, bool inputs) {

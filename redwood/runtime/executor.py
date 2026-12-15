@@ -23,7 +23,6 @@ from pydantic import JsonValue, ValidationError
 from .. import _VERSION_ROOT
 from ..compiler.artifacts.artifact_pydantic_models import _ExecutableManifest
 from ..compiler.dtype import _NATIVE_DTYPES, _QUANTIZED_DTYPES, _encode
-from ..compiler.kernels.catalog import _available_capabilities
 from .errors import CancelledError, ExecutionError
 from .runtime_dataclasses import TokenEvent
 from .runtime_pydantic_models import _Response
@@ -137,9 +136,10 @@ class _Worker:
             raise ValueError("x86 backend requires an x86 device")
         if manifest.backend == "neon" and machine not in {"aarch64", "arm64"}:
             raise ValueError("ARM backend requires an ARM64 device")
-        capabilities = _available_capabilities(manifest.backend)
-        if manifest.backend == "metal" and not capabilities:
-            raise ValueError("Metal requires an Apple Silicon Mac with an available GPU")
+        if manifest.backend == "metal" and (
+            sys.platform != "darwin" or machine not in {"aarch64", "arm64"}
+        ):
+            raise ValueError("Metal requires an Apple Silicon Mac")
 
         self.manifest = manifest
         self.last_stats: dict[str, JsonValue] = {}
@@ -168,8 +168,6 @@ class _Worker:
                 str(directory),
                 "--threads",
                 str(threads),
-                "--capabilities",
-                str(capabilities),
             ],
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,

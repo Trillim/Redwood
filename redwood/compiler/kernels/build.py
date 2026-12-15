@@ -18,7 +18,7 @@ from ... import _VERSION_ROOT
 from ..toolchain import _compilers
 from .kernel_dataclasses import _Backend
 from .kernel_pydantic_models import _KernelIndex, _KernelRequest
-from .native import _load_library, _read_capabilities, _read_schema
+from .native import _CAPABILITY_FLAGS, _load_library, _read_capabilities, _read_schema
 
 _KERNEL_ROOT = Path(__file__).resolve().parents[2] / "kernels"
 _HEADER_ROOT = (
@@ -141,6 +141,21 @@ def _kernel_symbol(source: Path, assembly: bytes, *, leading_underscore: bool) -
 
 
 def _embed_metal(source: Path, name: str, assembly: Path) -> None:
+    # Link just the ABI metadata before the shader symbols exist.
+    metadata = assembly.with_suffix(".metadata.dylib")
+    _run(
+        [
+            "clang",
+            "-dynamiclib",
+            "-Wl,-dead_strip",
+            f"-Wl,-exported_symbol,_{name}_capabilities",
+            str(assembly),
+            "-o",
+            str(metadata),
+        ]
+    )
+    required = _read_capabilities(_load_library(metadata), name)
+    metal31 = required & _CAPABILITY_FLAGS["metal"]["metal_bf16"]
     tools = os.environ.get("REDWOOD_METAL_TOOLCHAIN")
     shader = assembly.with_suffix(".metal")
     air = assembly.with_suffix(".air")
@@ -158,8 +173,8 @@ def _embed_metal(source: Path, name: str, assembly: Path) -> None:
     _run(
         [
             *compiler,
-            "-std=metal3.0",
-            "-mmacosx-version-min=13.0",
+            "-std=metal3.1" if metal31 else "-std=metal3.0",
+            "-mmacosx-version-min=14.0" if metal31 else "-mmacosx-version-min=13.0",
             "-isysroot",
             sdk,
             "-O3",
@@ -478,6 +493,7 @@ def _build_harness(backend: str) -> Generator[Path]:
                         "-I",
                         str(_HEADER_ROOT),
                         *_backend_sources(backend, harness=True),
+                        *(["-ldl"] if sys.platform == "linux" else []),
                         "-o",
                         str(output),
                     ],

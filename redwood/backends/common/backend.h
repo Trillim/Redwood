@@ -29,7 +29,7 @@ bool is_cancelled(void *context);
 uint64_t monotonic_nanoseconds();
 
 REDWOOD_KERNEL RedwoodBackend *redwood_create(size_t workers);
-uint64_t redwood_features(void);
+REDWOOD_KERNEL uint64_t redwood_features(void);
 REDWOOD_KERNEL void redwood_destroy(RedwoodBackend *context);
 void redwood_cancel(RedwoodBackend *context);
 RedwoodStatus redwood_invoke(

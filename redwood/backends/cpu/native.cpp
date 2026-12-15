@@ -9,6 +9,11 @@
 #endif
 #if defined(__x86_64__) || defined(__i386__)
 #include <cpuid.h>
+#if defined(__linux__) && defined(__x86_64__)
+#include <asm/prctl.h>
+#include <sys/syscall.h>
+#include <unistd.h>
+#endif
 #endif
 #ifdef _WIN32
 #define WIN32_LEAN_AND_MEAN
@@ -16,7 +21,7 @@
 #include <windows.h>
 #endif
 
-uint64_t redwood_features(void) {
+static uint64_t hardware_features() {
     uint64_t features = 0;
 #if defined(__x86_64__) || defined(__i386__)
     unsigned int a, b, c, d;
@@ -27,9 +32,22 @@ uint64_t redwood_features(void) {
     __asm__ __volatile__("xgetbv" : "=a"(xcr0), "=d"(high) : "c"(0));
     (void)high;
     if ((xcr0 & 6) != 6) return 0;
+    if (__builtin_cpu_is("intel")) features |= REDWOOD_CAP_X86_INTEL;
+    if (__builtin_cpu_is("amd")) features |= REDWOOD_CAP_X86_AMD;
     if (c & (1U << 12)) features |= REDWOOD_CAP_X86_FMA;
+    if (c & (1U << 29)) features |= REDWOOD_CAP_X86_F16C;
     if (!__get_cpuid_count(7, 0, &a, &b, &c, &d)) return features;
     if (b & (1U << 5)) features |= REDWOOD_CAP_X86_AVX2;
+#if defined(ARCH_GET_XCOMP_PERM) && defined(ARCH_REQ_XCOMP_PERM)
+    constexpr unsigned amx_bf16 = (1U << 24) | (1U << 22);
+    constexpr unsigned tile_data = 18;
+    unsigned long state;
+    if ((d & amx_bf16) == amx_bf16 &&
+        syscall(SYS_arch_prctl, ARCH_GET_XCOMP_PERM, &state) == 0 &&
+        ((state & (1UL << tile_data)) || syscall(SYS_arch_prctl, ARCH_REQ_XCOMP_PERM, tile_data) == 0)) {
+        features |= REDWOOD_CAP_X86_AMX_BF16;
+    }
+#endif
     if ((xcr0 & 0xe6) == 0xe6) {
         if (b & (1U << 16)) features |= REDWOOD_CAP_X86_AVX512F;
         if (b & (1U << 30)) features |= REDWOOD_CAP_X86_AVX512BW;
@@ -42,28 +60,46 @@ uint64_t redwood_features(void) {
     }
 #elif defined(__aarch64__)
 #if defined(__APPLE__)
-    int value = 0;
-    size_t size = sizeof(value);
-    if (sysctlbyname("hw.optional.neon", &value, &size, nullptr, 0) == 0 &&
-        size == sizeof(value) && value != 0) {
-        features |= REDWOOD_CAP_NEON;
-    }
-    value = 0;
-    size = sizeof(value);
-    if (sysctlbyname("hw.optional.arm.FEAT_DotProd", &value, &size, nullptr, 0) == 0 &&
-        size == sizeof(value) && value != 0) {
-        features |= REDWOOD_CAP_NEON_DOTPROD;
-    }
+    auto has = [](const char *name) {
+        int value = 0;
+        size_t size = sizeof(value);
+        return sysctlbyname(name, &value, &size, nullptr, 0) == 0 && size == sizeof(value) && value != 0;
+    };
+    if (has("hw.optional.neon")) features |= REDWOOD_CAP_NEON;
+    if (has("hw.optional.arm.FEAT_DotProd")) features |= REDWOOD_CAP_NEON_DOTPROD;
+    if (has("hw.optional.arm.FEAT_FP16")) features |= REDWOOD_CAP_NEON_FP16;
+    if (has("hw.optional.arm.FEAT_FHM")) features |= REDWOOD_CAP_NEON_FHM;
+    if (has("hw.optional.arm.FEAT_BF16")) features |= REDWOOD_CAP_NEON_BF16;
+    if (has("hw.optional.arm.FEAT_I8MM")) features |= REDWOOD_CAP_NEON_I8MM;
 #elif defined(__linux__)
     const unsigned long hwcap = getauxval(AT_HWCAP);
     if (hwcap & HWCAP_ASIMD) features |= REDWOOD_CAP_NEON;
     if (hwcap & HWCAP_ASIMDDP) features |= REDWOOD_CAP_NEON_DOTPROD;
+#ifdef HWCAP_ASIMDHP
+    if (hwcap & HWCAP_ASIMDHP) features |= REDWOOD_CAP_NEON_FP16;
+#endif
+#ifdef HWCAP_ASIMDFHM
+    if (hwcap & HWCAP_ASIMDFHM) features |= REDWOOD_CAP_NEON_FHM;
+#endif
+#if defined(HWCAP2_BF16) || defined(HWCAP2_I8MM)
+    const unsigned long hwcap2 = getauxval(AT_HWCAP2);
+#ifdef HWCAP2_BF16
+    if (hwcap2 & HWCAP2_BF16) features |= REDWOOD_CAP_NEON_BF16;
+#endif
+#ifdef HWCAP2_I8MM
+    if (hwcap2 & HWCAP2_I8MM) features |= REDWOOD_CAP_NEON_I8MM;
+#endif
+#endif
 #elif defined(_WIN32)
     if (IsProcessorFeaturePresent(19)) features |= REDWOOD_CAP_NEON;
     if (IsProcessorFeaturePresent(43)) features |= REDWOOD_CAP_NEON_DOTPROD;
 #endif
 #endif
     return features;
+}
+
+uint64_t redwood_features(void) {
+    return hardware_features() | REDWOOD_CAP_LIBM | blas_provider().capabilities;
 }
 
 static void spin_pause(void) {
@@ -154,7 +190,7 @@ static RedwoodStatus run(
     /* Every worker can claim one index past the end. */
     if (backend->task != nullptr || task == nullptr ||
         std::atomic_load_explicit(&backend->shutdown, std::memory_order_relaxed) ||
-        task_count > SIZE_MAX - backend->pool.worker_count) {
+        task_count > SIZE_MAX - backend->services.pool.worker_count) {
         backend->mutex.unlock();
         return REDWOOD_ERROR;
     }
@@ -166,7 +202,7 @@ static RedwoodStatus run(
     backend->task_count = task_count;
     backend->task = task;
     backend->task_context = task_context;
-    bool parallel = task_count > 1 && backend->pool.worker_count > 1;
+    bool parallel = task_count > 1 && backend->services.pool.worker_count > 1;
     size_t generation = 0;
     if (parallel) {
         generation = std::atomic_load_explicit(&backend->generation, std::memory_order_relaxed) + 1;
@@ -180,7 +216,7 @@ static RedwoodStatus run(
         &backend->workers[0], task, task_context, task_count, parallel);
     if (parallel) {
         /* Cancellation still drains every worker before releasing borrowed task data. */
-        for (size_t index = 1; index < backend->pool.worker_count; ++index) {
+        for (size_t index = 1; index < backend->services.pool.worker_count; ++index) {
             RedwoodCpuWorker *worker = &backend->workers[index];
             while (std::atomic_load_explicit(&worker->generation, std::memory_order_acquire) != generation) {
                 spin_pause();
@@ -209,8 +245,8 @@ RedwoodBackend *redwood_create(size_t worker_count) {
     RedwoodCpuContext *backend = nullptr;
     try {
         backend = new RedwoodCpuContext{};
-        backend->pool = {backend, 0, run};
-        backend->context = {&backend->pool, is_cancelled, backend, nullptr};
+        backend->services = {{backend, 0, run}, &blas_provider().functions};
+        backend->context = {&backend->services.pool, is_cancelled, backend, nullptr};
         backend->workers = new RedwoodCpuWorker[worker_count]{};
         for (size_t index = 0; index < worker_count; ++index) {
             auto &worker = backend->workers[index];
@@ -219,7 +255,7 @@ RedwoodBackend *redwood_create(size_t worker_count) {
             if (index != 0) {
                 worker.thread = std::thread(worker_main, &worker);
             }
-            ++backend->pool.worker_count;
+            ++backend->services.pool.worker_count;
         }
     } catch (...) {
         if (backend) {
@@ -237,7 +273,7 @@ void redwood_destroy(RedwoodBackend *context) {
     backend->cancelled.store(true, std::memory_order_relaxed);
     backend->work_ready.notify_all();
     backend->mutex.unlock();
-    for (size_t index = 1; index < backend->pool.worker_count; ++index) {
+    for (size_t index = 1; index < backend->services.pool.worker_count; ++index) {
         backend->workers[index].thread.join();
     }
     delete[] backend->workers;

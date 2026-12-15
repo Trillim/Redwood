@@ -126,7 +126,7 @@ Allocation decode_packed(const uint8_t *payload, uint32_t dtype, size_t rows, si
 
 class Runtime {
 public:
-    Runtime(const std::filesystem::path &directory, size_t threads, uint64_t capabilities);
+    Runtime(const std::filesystem::path &directory, size_t threads);
     ~Runtime();
     Runtime(const Runtime &) = delete;
     Runtime &operator=(const Runtime &) = delete;

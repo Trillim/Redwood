@@ -248,6 +248,7 @@ def main() -> None:
                         "-I",
                         str(_KERNEL_ROOT),
                         *_backend_sources(kind, harness=True),
+                        *(["-ldl"] if "linux" in target else []),
                         "-o",
                         str(harness),
                     ],

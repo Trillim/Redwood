@@ -15,15 +15,25 @@
 #define REDWOOD_CAP_X86_AVX_VNNI (UINT64_C(1) << 5)
 #define REDWOOD_CAP_X86_AVX512_VNNI (UINT64_C(1) << 6)
 #define REDWOOD_CAP_X86_FMA (UINT64_C(1) << 7)
+#define REDWOOD_CAP_X86_F16C (UINT64_C(1) << 9)
+#define REDWOOD_CAP_X86_AMX_BF16 (UINT64_C(1) << 11)
+#define REDWOOD_CAP_X86_INTEL (UINT64_C(1) << 12)
+#define REDWOOD_CAP_X86_AMD (UINT64_C(1) << 13)
 
 #define REDWOOD_CAP_NEON (UINT64_C(1) << 0)
 #define REDWOOD_CAP_NEON_DOTPROD (UINT64_C(1) << 1)
+#define REDWOOD_CAP_NEON_FP16 (UINT64_C(1) << 2)
+#define REDWOOD_CAP_NEON_FHM (UINT64_C(1) << 3)
+#define REDWOOD_CAP_NEON_BF16 (UINT64_C(1) << 4)
+#define REDWOOD_CAP_NEON_I8MM (UINT64_C(1) << 5)
 
 #define REDWOOD_CAP_METAL (UINT64_C(1) << 8)
+#define REDWOOD_CAP_METAL_BF16 (UINT64_C(1) << 10)
 
 #define REDWOOD_CAP_LIBM (UINT64_C(1) << 32)
 #define REDWOOD_CAP_OPENBLAS (UINT64_C(1) << 33)
 #define REDWOOD_CAP_ACCELERATE (UINT64_C(1) << 34)
+#define REDWOOD_CAP_OPENBLAS_PACKED (UINT64_C(1) << 35)
 #ifdef __APPLE__
 #define REDWOOD_CAP_PLATFORM_BLAS REDWOOD_CAP_ACCELERATE
 #else
@@ -77,7 +87,24 @@ typedef struct {
 } RedwoodThreadPool;
 
 typedef struct {
-    const void *data;
+    void (*sgemm)(int, int, int, int, int, int, float, const float *, int,
+                  const float *, int, float, float *, int);
+    unsigned (*get_threading)(void);
+    int (*set_threading)(unsigned);
+    void (*vector_exp)(float *, const float *, const int *);
+    /* BNNS signatures use SDK types. Cast these at the point of use. */
+    void (*matmul_workspace)(void);
+    void (*matmul)(void);
+} RedwoodBlas;
+
+/* The v1 thread pool is the initial member of the CPU backend's services. */
+typedef struct {
+    RedwoodThreadPool pool;
+    const RedwoodBlas *blas;
+} RedwoodCpuServices;
+
+typedef struct {
+    const void *data; // {NULL, 0} binds the worker's atomic error flag. Store a nonzero value on failure.
     size_t constant_bytes; // Zero binds GPU-only tensor or scratch data. Otherwise copy inline bytes.
 } RedwoodMetalBinding;
 
@@ -108,6 +135,11 @@ typedef struct {
     void *cancellation_context;
     const RedwoodMetal *metal;
 } RedwoodKernelContext;
+
+static inline const RedwoodBlas *redwood_blas(const RedwoodKernelContext *context) {
+    return ((const RedwoodCpuServices *)context->thread_pool)->blas;
+}
+
 typedef RedwoodStatus (*RedwoodKernel)(void *const *, const void *const *, void *, const void *, const RedwoodKernelContext *);
 #ifdef __cplusplus
 }
