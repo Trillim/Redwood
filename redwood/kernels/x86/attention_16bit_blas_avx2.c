@@ -391,16 +391,19 @@ static RedwoodStatus prefill_tile(const RedwoodAttentionTask *task, size_t index
     return REDWOOD_OK;
 }
 
-static RedwoodStatus prefill(void *opaque, size_t slot, size_t worker) {
-    (void)worker;
+static RedwoodStatus prefill(void *opaque, size_t lane, size_t worker) {
     const RedwoodAttentionTask *task = opaque;
     const RedwoodAttentionParameters *p = task->parameters;
-    size_t jobs = p->heads * query_tiles(p, task->tile), slots = jobs < MAX_TASKS ? jobs : MAX_TASKS;
+    size_t tiles = query_tiles(p, task->tile);
+    size_t jobs = p->heads * tiles;
+    bool dynamic = jobs > MAX_TASKS && task->context->thread_pool->worker_count <= MAX_TASKS;
+    size_t slot = dynamic ? worker : lane;
     const RedwoodBlas *blas = redwood_blas(task->context);
     unsigned previous = task->use_blas && blas->get_threading != NULL ? blas->get_threading() : 1;
     bool restore = previous != 1 && blas->set_threading != NULL && blas->set_threading(1) == 0;
     RedwoodStatus status = REDWOOD_OK;
-    for (size_t index = slot; index < jobs; index += slots) {
+    for (size_t job = lane; job < jobs; job += dynamic ? jobs : MAX_TASKS) {
+        size_t index = (job % p->heads) * tiles + tiles - 1 - job / p->heads;
         status = prefill_tile(task, index, slot);
         if (status != REDWOOD_OK) break;
     }
@@ -567,7 +570,8 @@ REDWOOD_KERNEL RedwoodStatus redwood_x86_attention_16bit_blas_avx2(
             }
         }
     }
-    size_t jobs = p->heads * query_tiles(p, tile), slots = jobs < MAX_TASKS ? jobs : MAX_TASKS;
+    size_t jobs = p->heads * query_tiles(p, tile);
+    size_t slots = context->thread_pool->worker_count > MAX_TASKS && jobs > MAX_TASKS ? MAX_TASKS : jobs;
     return context->thread_pool->run(context->thread_pool->context, slots, prefill, &task);
 }
 
