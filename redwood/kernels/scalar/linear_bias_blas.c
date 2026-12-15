@@ -1,10 +1,4 @@
 #include "common.h"
-#include <stdatomic.h>
-#ifdef _WIN32
-#include <windows.h>
-#else
-#include <dlfcn.h>
-#endif
 
 #if defined(__FLT16_MANT_DIG__)
 __extension__ typedef _Float16 RedwoodFloat16;
@@ -16,8 +10,6 @@ __extension__ typedef _Float16 RedwoodFloat16;
 #define LANES 32
 #define WORKSPACE (BLOCK_M * BLOCK_K + BLOCK_K * BLOCK_N + BLOCK_M * BLOCK_N)
 #define WIDE_LIMIT (8 * 1024 * 1024)
-
-static bool initialize_blas(void);
 
 typedef struct {
     size_t batches;
@@ -87,7 +79,6 @@ static size_t block_m(const Parameters *p) {
          (p->a_row_stride == 1 && p->a_col_stride >= p->m && p->a_col_stride <= INT32_MAX));
     return direct && p->m >= 128 ? 256 : BLOCK_M;
 }
-
 
 static bool bf16_projection(const Parameters *p) {
 #if defined(__APPLE__)
@@ -171,7 +162,7 @@ static RedwoodStatus requirements(const void *parameters, size_t *inputs,
     if (small(p)) {
         return REDWOOD_OK;
     }
-    if (p->n > INT32_MAX || !initialize_blas()) {
+    if (p->n > INT32_MAX) {
         return REDWOOD_ERROR;
     }
     size_t rows = p->m / block_m(p) + (p->m % block_m(p) != 0);
@@ -189,89 +180,6 @@ static RedwoodStatus requirements(const void *parameters, size_t *inputs,
         }
     }
     return REDWOOD_OK;
-}
-
-typedef void (*Sgemm)(int, int, int, int, int, int, float, const float *, int,
-                      const float *, int, float, float *, int);
-static Sgemm sgemm;
-#ifdef __APPLE__
-typedef unsigned (*GetThreading)(void);
-typedef int (*SetThreading)(unsigned);
-static GetThreading get_threading;
-static SetThreading set_threading;
-#endif
-static atomic_uint blas_state = 0;
-
-static bool initialize_blas(void) {
-    if (atomic_load_explicit(&blas_state, memory_order_acquire) == 2) {
-        return sgemm != NULL;
-    }
-    unsigned expected = 0;
-    if (atomic_compare_exchange_strong_explicit(&blas_state, &expected, 1,
-                                                memory_order_acq_rel, memory_order_acquire)) {
-#ifdef _WIN32
-        static const char *const names[] = {"libopenblas.dll", "openblas.dll"};
-        for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); ++i) {
-            HMODULE library = LoadLibraryA(names[i]);
-            if (library != NULL) {
-                FARPROC address = GetProcAddress(library, "cblas_sgemm");
-                if (address != NULL) {
-                    _Static_assert(sizeof(sgemm) == sizeof(address), "function pointer size");
-                    memcpy(&sgemm, &address, sizeof(sgemm));
-#ifdef __APPLE__
-                    void *getter = dlsym(library, "BLASGetThreading");
-                    void *setter = dlsym(library, "BLASSetThreading");
-                    if (getter != NULL && setter != NULL) {
-                        memcpy(&get_threading, &getter, sizeof(get_threading));
-                        memcpy(&set_threading, &setter, sizeof(set_threading));
-                    }
-#endif
-                    break;
-                }
-                FreeLibrary(library);
-            }
-        }
-#else
-#ifdef __APPLE__
-        static const char *const names[] = {"/System/Library/Frameworks/Accelerate.framework/Accelerate"};
-#else
-        static const char *const names[] = {"libopenblas.so.0", "libopenblas.so"};
-#endif
-        for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); ++i) {
-            void *library = dlopen(names[i], RTLD_LOCAL | RTLD_LAZY);
-            if (library != NULL) {
-#ifdef __APPLE__
-                void *address = dlsym(library, "cblas_sgemm$NEWLAPACK");
-                if (address == NULL) {
-                    address = dlsym(library, "cblas_sgemm");
-                }
-#else
-                void *address = dlsym(library, "cblas_sgemm");
-#endif
-                if (address != NULL) {
-                    _Static_assert(sizeof(sgemm) == sizeof(address), "function pointer size");
-                    memcpy(&sgemm, &address, sizeof(sgemm));
-#ifdef __APPLE__
-                    void *getter = dlsym(library, "BLASGetThreading");
-                    void *setter = dlsym(library, "BLASSetThreading");
-                    if (getter != NULL && setter != NULL) {
-                        memcpy(&get_threading, &getter, sizeof(get_threading));
-                        memcpy(&set_threading, &setter, sizeof(set_threading));
-                    }
-#endif
-                    break;
-                }
-                dlclose(library);
-            }
-        }
-#endif
-        atomic_store_explicit(&blas_state, 2, memory_order_release);
-    } else {
-        while (atomic_load_explicit(&blas_state, memory_order_acquire) != 2) {
-            atomic_signal_fence(memory_order_acquire);
-        }
-    }
-    return sgemm != NULL;
 }
 
 static inline float load(const void *data, size_t index, uint32_t dtype) {
@@ -395,6 +303,7 @@ static RedwoodStatus ungrouped_project_impl(void *opaque, size_t index, size_t w
     (void)worker;
     const BlasTask *job = opaque;
     const Task *t = &job->task;
+    const RedwoodBlas *blas = redwood_blas(t->context);
     const Parameters *p = t->p;
     size_t width = block_n(p);
     size_t depth = block_k(p);
@@ -466,8 +375,8 @@ static RedwoodStatus ungrouped_project_impl(void *opaque, size_t index, size_t w
                     return status;
                 }
             }
-            sgemm(101, a_trans, b_trans, (int)m, (int)n, (int)k, 1.0f,
-                  a, lda, b, ldb, first == 0 ? 0.0f : 1.0f, c, ldc);
+            blas->sgemm(101, a_trans, b_trans, (int)m, (int)n, (int)k, 1.0f,
+                        a, lda, b, ldb, first == 0 ? 0.0f : 1.0f, c, ldc);
         }
         for (size_t r = 0; r < m; ++r) {
             for (size_t col = 0; col < n; ++col) {
@@ -483,6 +392,7 @@ static RedwoodStatus grouped_project_impl(void *opaque, size_t index, size_t wor
     (void)worker;
     const BlasTask *job = opaque;
     const Task *t = &job->task;
+    const RedwoodBlas *blas = redwood_blas(t->context);
     const Parameters *p = t->p;
     size_t width = block_n(p), depth = block_k(p);
     size_t columns = p->n / width + (p->n % width != 0);
@@ -545,8 +455,8 @@ static RedwoodStatus grouped_project_impl(void *opaque, size_t index, size_t wor
                 }
                 size_t output = (batch * p->m + row) * p->n + column;
                 float *c = (float *)t->output + output;
-                sgemm(101, a_trans, b_trans, (int)m, (int)n, (int)k, 1.0f,
-                      a, lda, b_pack, ldb, first == 0 ? 0.0f : 1.0f, c, (int)p->n);
+                blas->sgemm(101, a_trans, b_trans, (int)m, (int)n, (int)k, 1.0f,
+                            a, lda, b_pack, ldb, first == 0 ? 0.0f : 1.0f, c, (int)p->n);
                 if (first + k == p->k) {
                     for (size_t r = 0; r < m; ++r) {
                         for (size_t col = 0; col < n; ++col) {
@@ -569,11 +479,13 @@ static RedwoodStatus project_impl(void *opaque, size_t index, size_t worker) {
 
 static RedwoodStatus project(void *opaque, size_t index, size_t worker) {
 #ifdef __APPLE__
-    if (get_threading != NULL && set_threading != NULL) {
-        unsigned previous = get_threading();
-        if (previous != 1 && set_threading(1) == 0) {
+    const BlasTask *job = opaque;
+    const RedwoodBlas *blas = redwood_blas(job->task.context);
+    if (blas->get_threading != NULL && blas->set_threading != NULL) {
+        unsigned previous = blas->get_threading();
+        if (previous != 1 && blas->set_threading(1) == 0) {
             RedwoodStatus status = project_impl(opaque, index, worker);
-            (void)set_threading(previous);
+            (void)blas->set_threading(previous);
             return status;
         }
     }
@@ -591,6 +503,7 @@ static RedwoodStatus project_wide(void *opaque, size_t index, size_t worker) {
     (void)worker;
     const WideProjection *job = opaque;
     const Task *task = job->task;
+    const RedwoodBlas *blas = redwood_blas(task->context);
     const Parameters *p = task->p;
     if (task->context->is_cancelled(task->context->cancellation_context)) {
         return REDWOOD_CANCELLED;
@@ -614,16 +527,16 @@ static RedwoodStatus project_wide(void *opaque, size_t index, size_t worker) {
     }
     float *output = (float *)task->output + row * p->n;
 #ifdef __APPLE__
-    unsigned previous = get_threading && set_threading ? get_threading() : 1;
-    if (previous != 1 && set_threading(1) != 0) {
+    unsigned previous = blas->get_threading && blas->set_threading ? blas->get_threading() : 1;
+    if (previous != 1 && blas->set_threading(1) != 0) {
         return REDWOOD_ERROR;
     }
 #endif
-    sgemm(101, 111, 112, (int)rows, (int)p->n, (int)p->k, 1.0f,
-          input, (int)p->k, task->b, (int)p->k, 0.0f, output, (int)p->n);
+    blas->sgemm(101, 111, 112, (int)rows, (int)p->n, (int)p->k, 1.0f,
+                input, (int)p->k, task->b, (int)p->k, 0.0f, output, (int)p->n);
 #ifdef __APPLE__
     if (previous != 1) {
-        (void)set_threading(previous);
+        (void)blas->set_threading(previous);
     }
 #endif
     const float *bias = task->bias;
@@ -655,16 +568,14 @@ REDWOOD_KERNEL RedwoodStatus redwood_scalar_blas_linear_bias(void *const *output
         return count == 1 ? small_project(&task, 0, 0) :
             context->thread_pool->run(context->thread_pool->context, count, small_project, &task);
     }
-    if (!initialize_blas()) {
-        return REDWOOD_ERROR;
-    }
     if (wide_projection(p)) {
         const RedwoodThreadPool *pool = context->thread_pool;
         size_t target = pool->worker_count <= 1 ? 1 : (pool->worker_count < 16 ? pool->worker_count * 2 : 32);
         size_t rows = p->m / target + (p->m % target != 0);
         size_t limit = 256;
 #if defined(__APPLE__) && defined(__aarch64__)
-        if (pool->worker_count == 1 && get_threading && set_threading) {
+        const RedwoodBlas *blas = redwood_blas(context);
+        if (pool->worker_count == 1 && blas->get_threading && blas->set_threading) {
             /* Reuse weights across more rows while bounding work between cancellation checks. */
             limit = (UINT64_C(1) << 32) / (p->n * p->k);
         }
