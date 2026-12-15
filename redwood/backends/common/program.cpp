@@ -51,13 +51,14 @@ std::pair<size_t, size_t> matrix_dimensions(const Shape &shape) {
     return {rows, rows == 0 ? 0 : elements(shape) / rows};
 }
 
-std::pair<uint8_t *, size_t> cache_storage(const Runtime &runtime, const Json &metadata) {
+View cache_storage(const Runtime &runtime, const Json &metadata, const Shape &capacity) {
     size_t offset = json_integer_exact(metadata.at("offset")).size();
     size_t bytes = json_integer_exact(metadata.at("size")).size();
     if (offset > runtime.cache.size || bytes > runtime.cache.size - offset) {
         throw std::runtime_error("cache view exceeds storage");
     }
-    return {runtime.cache.data + offset, bytes};
+    return {runtime.cache.data + offset, capacity, contiguous_strides(capacity),
+            dtype_id(name_of(metadata.at("dtype"))), bytes};
 }
 
 View payload_view(uint8_t *data, size_t bytes, size_t span) {
@@ -459,6 +460,11 @@ void Runtime::copy_cache(const std::string &name, bool write, const View &destin
 View Runtime::logical_view(const std::string &name, Allocation &decoded) {
     View source = view(name);
     if (!itemsize(source.dtype)) {
+        if (!elements(source.shape)) {
+            source.dtype = REDWOOD_FP32;
+            source.span = 0;
+            return source;
+        }
         const auto [rows, columns] = storage_shape(name);
         if (packed_bytes(source.dtype, rows, columns) > source.span) {
             throw std::runtime_error("packed tensor exceeds storage");
@@ -467,9 +473,7 @@ View Runtime::logical_view(const std::string &name, Allocation &decoded) {
         source.data = decoded.data;
         source.dtype = REDWOOD_FP32;
         source.span = decoded.size;
-        if (elements(source.shape)) {
-            view_footprint(source, sizeof(float));
-        }
+        view_footprint(source, sizeof(float));
     } else if (source.dtype == REDWOOD_BF16) {
         size_t count = elements(source.shape);
         size_t bytes = byte_count(Wide{count} * sizeof(float));
@@ -496,64 +500,73 @@ View Runtime::logical_view(const std::string &name, Allocation &decoded) {
     return source;
 }
 
-View Runtime::cache_view(const std::string &name, Allocation &decoded, bool capacity) {
-    const auto &metadata = base.at("caches").at(name);
-    uint32_t dtype = dtype_id(name_of(metadata.at("dtype")));
-    auto [data, bytes] = cache_storage(*this, metadata);
-    auto dimensions = metadata.at("shape").get<Shape>();
-    Shape strides = contiguous_strides(dimensions);
-    if (!itemsize(dtype)) {
-        const auto [rows, columns] = matrix_dimensions(dimensions);
-        if (packed_bytes(dtype, rows, columns) > bytes) {
-            throw std::runtime_error("packed cache exceeds storage");
-        }
-        decoded = decode_packed(data, dtype, rows, columns, *this);
-        data = decoded.data;
-        bytes = decoded.size;
-        dtype = REDWOOD_FP32;
-    }
-    View view{data, std::move(dimensions), std::move(strides), dtype, bytes};
-    if (!capacity && metadata.at("axis").is_number_integer()) {
-        size_t axis = axis_index(json_integer(metadata.at("axis")), view.shape.size());
-        return slice(std::move(view), axis, 0, lengths.at(name));
-    }
-    return view;
-}
-
 void Runtime::cache_read(const Json &instruction) {
     const auto &name = name_of(instruction.at("cache"));
     const auto &output = name_of(instruction.at("output"));
     const auto &metadata = base.at("caches").at(name);
-    auto dimensions = metadata.at("shape").get<Shape>();
+    const auto capacity = metadata.at("shape").get<Shape>();
+    auto &dimensions = shapes[output];
+    dimensions = capacity;
     if (metadata.at("axis").is_number_integer()) {
         size_t axis = axis_index(json_integer(metadata.at("axis")), dimensions.size());
         dimensions[axis] = lengths.at(name);
     }
-    shapes[output] = std::move(dimensions);
     if (instruction.at("snapshot").get<bool>()) {
         synchronize();
-        Allocation decoded;
-        View source = cache_view(name, decoded);
-        uint32_t dtype = dtype_id(name_of(buffer(output).at("dtype")));
-        if (itemsize(dtype)) {
+        View source = cache_storage(*this, metadata, capacity);
+        source.shape = dimensions;
+        if (itemsize(source.dtype)) {
             copy_cache(name, false, view(output), source);
-            return;
+        } else if (elements(source.shape)) {
+            const auto [rows, columns] = matrix_dimensions(source.shape);
+            const size_t size = packed_bytes(source.dtype, rows, columns);
+            copy_cache(name, false, payload_view(address(output), size, span(output)),
+                       payload_view(source.data, size, source.span));
         }
-        const auto [rows, columns] = matrix_dimensions(source.shape);
-        Shape dense_strides = contiguous_strides(source.shape);
-        Allocation dense;
-        if (source.strides != dense_strides) {
-            dense = Allocation(byte_count(Wide{elements(source.shape)} * sizeof(float)));
-            View target{dense.data, source.shape, std::move(dense_strides), REDWOOD_FP32, dense.size};
-            copy_cache(name, false, target, source);
-            source = std::move(target);
+    }
+}
+
+void Runtime::merge_cache(const std::string &name, const std::string &source, const View &target,
+                          const Shape &active, size_t axis, int64_t begin, int64_t evicted) {
+    const bool packed = !itemsize(target.dtype);
+    const auto [rows, columns] = matrix_dimensions(active);
+    if (packed && begin == 0 && storage_shape(source) == std::pair{rows, columns} &&
+        shape(source) == active && strides(source) == contiguous_strides(active) &&
+        dtype_id(name_of(buffer(source).at("dtype"))) == target.dtype) {
+        synchronize();
+        const size_t size = packed_bytes(target.dtype, rows, columns);
+        copy_cache(name, true, payload_view(target.data, size, target.span),
+                   payload_view(address(source), size, span(source)));
+        return;
+    }
+    Allocation decoded_source;
+    View values = packed ? logical_view(source, decoded_source) : view(source);
+    const uint32_t dtype = packed ? REDWOOD_FP32 : target.dtype;
+    Allocation storage(byte_count(Wide{elements(active)} * itemsize(dtype)));
+    View combined{storage.data, active, contiguous_strides(active), dtype, storage.size};
+    const auto retained = std::max<int64_t>(0, begin - evicted);
+    if (retained) {
+        View previous = target;
+        Allocation decoded_cache;
+        if (packed) {
+            previous.shape[axis] = begin;
+            const auto [old_rows, old_columns] = matrix_dimensions(previous.shape);
+            decoded_cache = decode_packed(target.data, target.dtype, old_rows, old_columns, *this);
+            previous = {decoded_cache.data, previous.shape, contiguous_strides(previous.shape),
+                        REDWOOD_FP32, decoded_cache.size};
         }
-        if (source.dtype != REDWOOD_FP32) {
-            throw std::runtime_error("packed cache snapshot requires decoded float32 values");
-        }
-        const auto packed = encode_packed(reinterpret_cast<const float *>(source.data), dtype, rows, columns, *this);
-        copy_cache(name, false, payload_view(address(output), packed.size, span(output)),
-                   payload_view(packed.data, packed.size, packed.size));
+        copy_cache(name, true, slice(combined, axis, 0, retained), slice(previous, axis, evicted, begin));
+    } else if (evicted > begin) {
+        values = slice(values, axis, evicted - begin, values.shape.at(axis));
+    }
+    copy_cache(name, true, retained ? slice(combined, axis, retained, active[axis]) : combined, values);
+    if (packed) {
+        const auto payload = encode_packed(reinterpret_cast<const float *>(combined.data), target.dtype,
+                                           rows, columns, *this);
+        copy_cache(name, true, payload_view(target.data, payload.size, target.span),
+                   payload_view(payload.data, payload.size, payload.size));
+    } else {
+        copy_cache(name, true, target, combined);
     }
 }
 
@@ -561,24 +574,27 @@ void Runtime::cache_write(const Json &instruction) {
     const auto &name = name_of(instruction.at("cache"));
     const auto &source = name_of(instruction.at("input"));
     const auto &metadata = base.at("caches").at(name);
-    auto capacity = metadata.at("shape").get<Shape>();
-    Shape dimensions = shape(source);
-    bool metadata_only = instruction.at("metadata_only").get<bool>();
-    uint32_t dtype = dtype_id(name_of(metadata.at("dtype")));
-    bool packed = !itemsize(dtype);
-    Allocation decoded_cache;
-    Allocation decoded_source;
-    View target;
-    if (!metadata_only) {
-        if (packed) synchronize();
-        target = cache_view(name, decoded_cache, true);
+    const auto dimensions = shape(source);
+    const bool variable = metadata.at("axis").is_number_integer();
+    const bool append = instruction.at("action") == "append";
+    const auto capacity = metadata.at("shape").get<Shape>();
+    const size_t axis = variable ? axis_index(json_integer(metadata.at("axis")), capacity.size()) : 0;
+    const int64_t begin = append ? lengths.at(name) : 0;
+    const int64_t end = variable ? expression_integer(Wide{begin} + dimensions.at(axis)) : 0;
+    const int64_t evicted = variable ? std::max<int64_t>(0, end - capacity[axis]) : 0;
+    if (!variable && capacity != dimensions) {
+        throw std::runtime_error("overwrite cache shape differs from its capacity");
     }
+    if (evicted && (!append || metadata.at("mode") != "sliding")) {
+        throw std::runtime_error("cache capacity exceeded");
+    }
+
     auto write_view = [&](const View &destination) {
         const auto *transfer = base.find("transfer_kernel");
-        if (backend->context.metal && !packed && transfer && transfer->is_string() &&
+        if (backend->context.metal && transfer && transfer->is_string() &&
             backing(source).second.at("storage") == "arena" &&
             dimensions == destination.shape && dimensions.size() <= 8 &&
-            dtype == dtype_id(name_of(buffer(source).at("dtype"))) &&
+            destination.dtype == dtype_id(name_of(buffer(source).at("dtype"))) &&
             destination.strides == contiguous_strides(dimensions) &&
             strides(source) == destination.strides) {
             const auto count = elements(dimensions);
@@ -587,66 +603,33 @@ void Runtime::cache_write(const Json &instruction) {
                 Json parameters = {
                     {"count", count}, {"rank", dimensions.size()}, {"shape", dimensions}, {"strides", destination.strides},
                     {"source_offset", 0}, {"source_rows", rows}, {"source_columns", columns},
-                    {"output_rows", rows}, {"output_columns", columns}, {"input_dtype", dtype}, {"output_dtype", dtype},
+                    {"output_rows", rows}, {"output_columns", columns},
+                    {"input_dtype", destination.dtype}, {"output_dtype", destination.dtype},
                 };
                 invoke(&instruction, name_of(*transfer), parameters, {{address(source), span(source)}},
                        {{destination.data, destination.span}}, Json{{"size", 0}, {"offset", 0}});
                 return;
             }
         }
-        View values = packed ? logical_view(source, decoded_source) : view(source);
-        copy_cache(name, true, destination, values);
+        copy_cache(name, true, destination, view(source));
     };
-    auto save_packed = [&]() {
-        if (packed && !metadata_only) {
-            const auto [rows, columns] = matrix_dimensions(target.shape);
-            const auto payload = encode_packed(reinterpret_cast<const float *>(target.data), dtype, rows, columns, *this);
-            const auto [data, bytes] = cache_storage(*this, metadata);
-            copy_cache(name, true, payload_view(data, payload.size, bytes),
-                       payload_view(payload.data, payload.size, payload.size));
+    if (!instruction.at("metadata_only").get<bool>() && (!variable || end > begin)) {
+        View target = cache_storage(*this, metadata, capacity);
+        const bool packed = !itemsize(target.dtype);
+        if (!packed && !evicted) {
+            write_view(variable ? slice(target, axis, begin, end) : target);
+        } else {
+            // Packed caches use the logical shape for both codes and scales.
+            Shape active = capacity;
+            if (variable) {
+                active[axis] = end - evicted;
+            }
+            merge_cache(name, source, target, active, axis, begin, evicted);
         }
-    };
-    if (!metadata.at("axis").is_number_integer()) {
-        if (capacity != dimensions) {
-            throw std::runtime_error("overwrite cache shape differs from its capacity");
-        }
-        if (!metadata_only) {
-            write_view(target);
-        }
-        save_packed();
-        return;
     }
-
-    size_t axis = axis_index(json_integer(metadata.at("axis")), capacity.size());
-    int64_t write = dimensions.at(axis);
-    bool append = instruction.at("action") == "append";
-    int64_t begin = append ? lengths.at(name) : 0;
-    int64_t end = expression_integer(Wide{begin} + write);
-    bool sliding = append && metadata.at("mode") == "sliding";
-    if (end <= capacity[axis]) {
-        if (!metadata_only) {
-            write_view(slice(target, axis, begin, end));
-        }
-        save_packed();
-        lengths.at(name) = end;
-        return;
+    if (variable) {
+        lengths.at(name) = end - evicted;
     }
-    if (!sliding) {
-        throw std::runtime_error("cache capacity exceeded");
-    }
-    if (!metadata_only) {
-        View values = packed ? logical_view(source, decoded_source) : view(source);
-        Shape combined_shape = capacity;
-        combined_shape[axis] = end;
-        size_t bytes = byte_count(Wide{elements(combined_shape)} * itemsize(target.dtype));
-        std::unique_ptr<uint8_t[]> snapshot(new uint8_t[bytes]);
-        View combined{snapshot.get(), combined_shape, contiguous_strides(combined_shape), target.dtype, bytes};
-        copy_cache(name, true, slice(combined, axis, 0, begin), slice(target, axis, 0, begin));
-        copy_cache(name, true, slice(combined, axis, begin, end), values);
-        copy_cache(name, true, target, slice(std::move(combined), axis, end - capacity[axis], end));
-    }
-    save_packed();
-    lengths.at(name) = capacity[axis];
 }
 
 void Runtime::scalar_copy(const std::string &source, const std::string &destination,

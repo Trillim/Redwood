@@ -141,7 +141,6 @@ public:
     size_t span(const std::string &name);
     std::pair<size_t, size_t> storage_shape(const std::string &name);
     View view(const std::string &name);
-    View cache_view(const std::string &name, Allocation &decoded, bool capacity = false);
     View logical_view(const std::string &name, Allocation &decoded);
     Integer scalar_integer(const std::string &name, size_t index = 0);
     bool truth(const std::string &name);
@@ -159,6 +158,8 @@ public:
     void program(const Json &instructions);
     void reduce(const Json &instruction);
     void cache_read(const Json &instruction);
+    void merge_cache(const std::string &name, const std::string &source, const View &target,
+                     const Shape &active, size_t axis, int64_t begin, int64_t evicted);
     void cache_write(const Json &instruction);
     void scalar_copy(const std::string &source, const std::string &destination,
                      const Json &transfer, size_t source_offset = 0, size_t destination_offset = 0);
