@@ -163,9 +163,7 @@ static inline __attribute__((always_inline)) void redwood_packed_neon_decode16(
 }
 
 #include <string.h>
-#define BF16_DECODE_STAGED_MIN_KEYS 256
-#define BF16_DECODE_STAGED_KEY_TILE 32
-#define BF16_DECODE_STAGED_VALUE_TILE 32
+#define BF16_DECODE_MAX_PARTS 32
 
 static inline float32x4_t exp_reduced(float32x4_t x, float32x4_t exponent) {
     float32x4_t r = vfmsq_n_f32(x, exponent, 0.693359375f);
@@ -292,6 +290,11 @@ static bool attention_16bit_types(const RedwoodAttentionParameters *p) {
         p->k_dtype == p->q_dtype && p->v_dtype == p->q_dtype && p->output_dtype == p->q_dtype;
 }
 
+static size_t grouped_decode_parts(size_t visible) {
+    size_t parts = visible / 256;
+    return parts < BF16_DECODE_MAX_PARTS ? parts : BF16_DECODE_MAX_PARTS;
+}
+
 static inline RedwoodStatus redwood_attention_requirements(const void *parameters, size_t *inputs, size_t *outputs, size_t *scratch) {
     const RedwoodAttentionParameters *p = (const RedwoodAttentionParameters *)parameters;
     inputs[0] = 0;
@@ -336,14 +339,16 @@ static inline RedwoodStatus redwood_attention_requirements(const void *parameter
     }
     outputs[0] = p->heads * p->queries * p->value_dim * redwood_itemsize(p->output_dtype);
     *scratch = p->heads * tiles * (p->value_dim + 64) * sizeof(float);
-    if (p->q_dtype == REDWOOD_BF16 && attention_16bit_types(p) && p->length >= BF16_DECODE_STAGED_MIN_KEYS) {
-        /* Ignore window and layout for the maximum-shape decode reservation. */
-        if (p->heads > SIZE_MAX / sizeof(float) / p->length) {
+    if (p->q_dtype == REDWOOD_BF16 && attention_16bit_types(p) && grouped_decode_parts(p->length) > 1) {
+        /* Each partial stores a maximum, a denominator and up to 256 channels. */
+        size_t parts = grouped_decode_parts(p->length);
+        size_t width = p->value_dim < 256 ? p->value_dim : 256;
+        size_t bytes = parts * (width + 2) * sizeof(float);
+        if (p->heads > SIZE_MAX / bytes) {
             return REDWOOD_ERROR;
         }
-        size_t bytes = p->heads * p->length * sizeof(float);
-        if (bytes > *scratch) {
-            *scratch = bytes;
+        if (p->heads * bytes > *scratch) {
+            *scratch = p->heads * bytes;
         }
     }
 
@@ -1007,9 +1012,15 @@ static bool grouped_normalize_scores(
     float next = fmaxf(*maximum, peak);
     float normalizer = next == -INFINITY ? 0.0f : next;
     *previous = *maximum == -INFINITY ? 0.0f : expf(*maximum - normalizer);
-    /* Keep the reduction order stable across attention tiles. */
-    float sum = 0;
-    for (key = 0; key < count; ++key) {
+    float32x4_t sums = vdupq_n_f32(0);
+    key = 0;
+    for (; vectorize && count - key >= 4; key += 4) {
+        float32x4_t weights = exp_negative(vsubq_f32(vld1q_f32(scores + key), vdupq_n_f32(normalizer)));
+        vst1q_f32(scores + key, weights);
+        sums = vaddq_f32(sums, weights);
+    }
+    float sum = vaddvq_f32(sums);
+    for (; key < count; ++key) {
         scores[key] = expf(scores[key] - normalizer);
         sum += scores[key];
     }
@@ -1083,9 +1094,37 @@ static bool store_bf16_attention(
     return vminvq_u32(valid) != 0;
 }
 
+/* Accumulate two query heads across channels without padding the group to four heads. */
+static inline void paired_scores(
+    const uint16_t *query, size_t query_stride, const uint16_t *keys, size_t stride,
+    size_t width, float *const scores[4], size_t offset
+) {
+    float32x4_t a[8], b[8];
+    for (size_t i = 0; i < 8; ++i) {
+        a[i] = b[i] = vdupq_n_f32(0);
+    }
+    for (size_t channel = 0; channel < width; channel += 8) {
+        uint16x8_t q0 = vld1q_u16(query + channel);
+        uint16x8_t q1 = vld1q_u16(query + query_stride + channel);
+        for (size_t i = 0; i < 8; ++i) {
+            uint16x8_t k = vld1q_u16(keys + i * stride + channel);
+            float32x4_t lo = widen_16bit(vget_low_u16(k), false);
+            float32x4_t hi = widen_high_16bit(k, false);
+            a[i] = vfmaq_f32(a[i], lo, widen_16bit(vget_low_u16(q0), false));
+            b[i] = vfmaq_f32(b[i], lo, widen_16bit(vget_low_u16(q1), false));
+            a[i] = vfmaq_f32(a[i], hi, widen_high_16bit(q0, false));
+            b[i] = vfmaq_f32(b[i], hi, widen_high_16bit(q1, false));
+        }
+    }
+    for (size_t i = 0; i < 8; i += 4) {
+        vst1q_f32(scores[0] + offset + i, vpaddq_f32(vpaddq_f32(a[i], a[i + 1]), vpaddq_f32(a[i + 2], a[i + 3])));
+        vst1q_f32(scores[1] + offset + i, vpaddq_f32(vpaddq_f32(b[i], b[i + 1]), vpaddq_f32(b[i + 2], b[i + 3])));
+    }
+}
+
 static RedwoodStatus grouped_16bit_attention(
     const RedwoodAttentionTask *task, size_t kv_head, size_t begin,
-    const size_t queries[4], const size_t outputs[4], const size_t ends[4], size_t rows
+    const size_t queries[4], const size_t outputs[4], const size_t ends[4], size_t rows, float *partial
 ) {
     const RedwoodAttentionParameters *p = task->parameters;
     const RedwoodKernelContext *context = task->context;
@@ -1134,7 +1173,13 @@ static RedwoodStatus grouped_16bit_attention(
                     }
                 }
             }
-            if (tile == 16) {
+            if (bf16_decode && rows == 2 && p->value_dim % 32 == 0) {
+                const uint16_t *q = (const uint16_t *)task->query + queries[0];
+                for (size_t i = 0; i < tile; i += 8) {
+                    paired_scores(q, p->q_strides[0], keys + i * p->k_strides[1], p->k_strides[1],
+                                  p->key_dim, scores, key + i);
+                }
+            } else if (tile == 16) {
                 grouped_scores(transposed, keys, p->key_dim, p->k_strides[1], scores, key, 16, false);
             } else {
                 grouped_scores(transposed, keys, p->key_dim, p->k_strides[1], scores, key, 8, fp16);
@@ -1215,6 +1260,13 @@ static RedwoodStatus grouped_16bit_attention(
         if (context->is_cancelled(context->cancellation_context)) {
             return REDWOOD_CANCELLED;
         }
+        if (partial) {
+            *partial++ = maximum[row];
+            *partial++ = denominator[row];
+            memcpy(partial, accumulator[row], p->value_dim * sizeof(float));
+            partial += p->value_dim;
+            continue;
+        }
         float divisor = denominator[row] > 0.0f ? denominator[row] : 1.0f;
         if (bf16_decode && ((uintptr_t)task->output & 1) == 0) {
             uint16_t *output = (uint16_t *)task->output + outputs[row];
@@ -1246,7 +1298,7 @@ static RedwoodStatus grouped_prefill(
         int64_t end = (int64_t)p->length - (int64_t)(p->queries - position) + 1;
         ends[row] = p->causal ? (end < 0 ? 0 : (size_t)end) : p->length;
     }
-    return grouped_16bit_attention(task, kv_head, 0, queries, outputs, ends, 4);
+    return grouped_16bit_attention(task, kv_head, 0, queries, outputs, ends, 4, NULL);
 }
 
 static void accumulate_bf16_values64(
@@ -1949,32 +2001,48 @@ static size_t decode_group_width(const RedwoodAttentionParameters *p, size_t wor
     return 4;
 }
 
+typedef struct {
+    RedwoodAttentionTask *attention;
+    size_t groups, parts, visible;
+} RedwoodGroupedDecode;
+
 static RedwoodStatus grouped_decode(void *opaque, size_t index, size_t worker) {
-    const RedwoodAttentionTask *task = opaque;
+    const RedwoodGroupedDecode *decode = opaque;
+    RedwoodAttentionTask *task = decode->attention;
     const RedwoodAttentionParameters *p = task->parameters;
     size_t ratio = p->heads / p->kv_heads;
-    size_t group_size = decode_group_width(p, task->context->thread_pool->worker_count);
-    size_t groups_per_kv = ratio / group_size + (ratio % group_size != 0);
-    size_t kv_head = index / groups_per_kv;
-    size_t offset = group_size * (index % groups_per_kv);
+    size_t group_size = decode->parts > 1 ? 4 : decode_group_width(p, task->context->thread_pool->worker_count);
+    size_t groups_per_kv = decode->groups / p->kv_heads;
+    size_t part = index / decode->groups;
+    size_t group = index % decode->groups;
+    size_t kv_head = group / groups_per_kv;
+    size_t offset = group_size * (group % groups_per_kv);
     size_t first_head = kv_head * ratio + offset;
     size_t heads = ratio - offset < group_size ? ratio - offset : group_size;
     if (heads > 1 && attention_default_fpcr()) {
-        size_t begin = p->windowed && p->length > p->window ? p->length - p->window : 0;
+        size_t width = decode->visible / decode->parts;
+        size_t remainder = decode->visible % decode->parts;
+        size_t begin = p->length - decode->visible + part * width + (part < remainder ? part : remainder);
         size_t queries[4], outputs[4], ends[4];
         for (size_t row = 0; row < 4; ++row) {
             size_t head = first_head + (row < heads ? row : 0);
             queries[row] = head * p->q_strides[0];
             outputs[row] = head * p->value_dim;
-            ends[row] = p->length;
+            ends[row] = begin + width + (part < remainder);
         }
-        RedwoodStatus status = grouped_16bit_attention(task, kv_head, begin, queries, outputs, ends, heads);
+        float *partial = decode->parts > 1 ?
+            task->scratch + (part * p->heads + first_head) * (p->value_dim + 2) : NULL;
+        RedwoodStatus status = grouped_16bit_attention(task, kv_head, begin, queries, outputs, ends, heads, partial);
         if (status != REDWOOD_ERROR) {
             return status;
         }
     }
+    if (decode->parts > 1) {
+        atomic_store_explicit(task->ordinary, false, memory_order_relaxed);
+        return REDWOOD_OK;
+    }
     for (size_t head = first_head; head < first_head + heads; ++head) {
-        RedwoodStatus status = redwood_attention_task(opaque, head, worker);
+        RedwoodStatus status = redwood_attention_task(task, head, worker);
         if (status != REDWOOD_OK) {
             return status;
         }
@@ -1982,154 +2050,39 @@ static RedwoodStatus grouped_decode(void *opaque, size_t index, size_t worker) {
     return REDWOOD_OK;
 }
 
-typedef struct {
-    const RedwoodAttentionTask *attention;
-    size_t groups, parts, visible, value_parts;
-} RedwoodStagedDecode;
-
-static RedwoodStatus staged_decode_scores(void *opaque, size_t index, size_t worker) {
+static RedwoodStatus merge_grouped_decode(void *opaque, size_t head, size_t worker) {
     (void)worker;
-    const RedwoodStagedDecode *decode = opaque;
-    const RedwoodAttentionTask *task = decode->attention;
+    const RedwoodGroupedDecode *decode = opaque;
+    RedwoodAttentionTask *task = decode->attention;
     const RedwoodAttentionParameters *p = task->parameters;
-    const RedwoodKernelContext *context = task->context;
-    if (!attention_default_fpcr()) {
-        atomic_store_explicit(task->ordinary, false, memory_order_relaxed);
-        return REDWOOD_OK;
-    }
-    if (!atomic_load_explicit(task->ordinary, memory_order_relaxed)) {
-        return REDWOOD_OK;
-    }
-
-    size_t part = index / decode->groups;
-    size_t group = index % decode->groups;
-    size_t ratio = p->heads / p->kv_heads;
-    size_t per_kv = ratio / 4 + (ratio % 4 != 0);
-    size_t kv_head = group / per_kv;
-    size_t offset = (group % per_kv) * 4;
-    size_t first_head = kv_head * ratio + offset;
-    size_t heads = ratio - offset < 4 ? ratio - offset : 4;
-    size_t tiles = decode->visible / BF16_DECODE_STAGED_KEY_TILE +
-        (decode->visible % BF16_DECODE_STAGED_KEY_TILE != 0);
-    size_t width = tiles / decode->parts;
-    size_t remainder = tiles % decode->parts;
-    size_t first = (part * width + (part < remainder ? part : remainder)) * BF16_DECODE_STAGED_KEY_TILE;
-    size_t past = (part + 1) * width + (part + 1 < remainder ? part + 1 : remainder);
-    size_t last = past == tiles ? decode->visible : past * BF16_DECODE_STAGED_KEY_TILE;
-    size_t queries[4];
-    float transposed[256 * 4];
-    for (size_t row = 0; row < 4; ++row) {
-        queries[row] = (first_head + (row < heads ? row : 0)) * p->q_strides[0];
-    }
-    grouped_pack_queries(task, queries, transposed);
-    size_t begin = p->length - decode->visible;
-    size_t base = kv_head * p->k_strides[0];
-    float discard[3][16];
-    for (size_t key = first; key < last;) {
-        if (context->is_cancelled(context->cancellation_context)) {
-            return REDWOOD_CANCELLED;
-        }
-        size_t start = base + (begin + key) * p->k_strides[1];
-        float *scores[4];
-        for (size_t row = 0; row < 4; ++row) {
-            scores[row] = row < heads ? task->scratch + (first_head + row) * decode->visible + key :
-                discard[row - heads];
-        }
-        size_t count = last - key;
-        const uint16_t *keys = (const uint16_t *)task->keys + start;
-        if (count >= 16) {
-            grouped_scores(transposed, keys, p->key_dim, p->k_strides[1], scores, 0, 16, false);
-            key += 16;
-        } else if (count >= 8) {
-            grouped_scores(transposed, keys, p->key_dim, p->k_strides[1], scores, 0, 8, false);
-            key += 8;
-        } else if (count >= 4) {
-            grouped_scores(transposed, keys, p->key_dim, p->k_strides[1], scores, 0, 4, false);
-            key += 4;
-        } else {
-            for (size_t row = 0; row < heads; ++row) {
-                RedwoodStatus status = redwood_attention_score(task, queries[row], start, scores[row]);
-                if (status != REDWOOD_OK) {
-                    return status;
-                }
-            }
-            ++key;
-        }
-    }
-    return REDWOOD_OK;
-}
-
-static RedwoodStatus staged_decode_values(void *opaque, size_t index, size_t worker) {
-    (void)worker;
-    const RedwoodStagedDecode *decode = opaque;
-    const RedwoodAttentionTask *task = decode->attention;
-    const RedwoodAttentionParameters *p = task->parameters;
-    const RedwoodKernelContext *context = task->context;
-    if (!attention_default_fpcr()) {
-        atomic_store_explicit(task->ordinary, false, memory_order_relaxed);
-        return REDWOOD_OK;
-    }
-    if (!atomic_load_explicit(task->ordinary, memory_order_relaxed)) {
-        return REDWOOD_OK;
-    }
-    size_t head = index / decode->value_parts;
-    size_t part = index % decode->value_parts;
-    size_t kv_head = head / (p->heads / p->kv_heads);
-    size_t tiles = p->value_dim / 8;
-    size_t width = tiles / decode->value_parts;
-    size_t remainder = tiles % decode->value_parts;
-    size_t first_channel = (part * width + (part < remainder ? part : remainder)) * 8;
-    size_t channels = (width + (part < remainder)) * 8;
-    size_t begin = p->length - decode->visible;
-    size_t base = kv_head * p->v_strides[0] + first_channel;
-    const float *raw = task->scratch + head * decode->visible;
-    float accum[256] = {0};
-    float maximum = -INFINITY, denominator = 0.0f;
-    float scale = p->default_scale ? 1.0f / sqrtf((float)p->key_dim) : p->scale;
-    /* Preserve the legacy 64-key rescale and per-channel FMA order. */
-    for (size_t block = 0; block < decode->visible; block += 64) {
-        if (context->is_cancelled(context->cancellation_context)) {
-            return REDWOOD_CANCELLED;
-        }
-        size_t count = decode->visible - block < 64 ? decode->visible - block : 64;
-        float scores[64], previous;
-        memcpy(scores, raw + block, count * sizeof(float));
-        if (!grouped_normalize_scores(scores, count, scale, &maximum, &denominator, &previous, true)) {
-            atomic_store_explicit(task->ordinary, false, memory_order_relaxed);
-            return REDWOOD_OK;
-        }
-        const uint16_t *values = (const uint16_t *)task->values + base + (begin + block) * p->v_strides[1];
-        size_t channel = 0;
-        for (; channels - channel >= 64; channel += 64) {
-            accumulate_bf16_values64(accum + channel, values + channel, p->v_strides[1], scores, count, previous);
-        }
-        for (; channel < channels; channel += 8) {
-            float32x4_t a = vmulq_n_f32(vld1q_f32(accum + channel), previous);
-            float32x4_t b = vmulq_n_f32(vld1q_f32(accum + channel + 4), previous);
-            for (size_t key = 0; key < count; ++key) {
-                const uint16_t *value = values + key * p->v_strides[1] + channel;
-                uint16x8_t bits = vld1q_u16(value);
-                float32x4_t v0 = vreinterpretq_f32_u32(vshll_n_u16(vget_low_u16(bits), 16));
-                float32x4_t v1 = vreinterpretq_f32_u32(vshll_n_u16(vget_high_u16(bits), 16));
-                a = vfmaq_n_f32(a, v0, scores[key]);
-                b = vfmaq_n_f32(b, v1, scores[key]);
-            }
-            vst1q_f32(accum + channel, a);
-            vst1q_f32(accum + channel + 4, b);
-        }
-    }
-    if (context->is_cancelled(context->cancellation_context)) {
+    if (task->context->is_cancelled(task->context->cancellation_context)) {
         return REDWOOD_CANCELLED;
     }
-    float divisor = denominator > 0.0f ? denominator : 1.0f;
-    size_t out = head * p->value_dim + first_channel;
-    for (size_t channel = 0; channel < channels; ++channel) {
-        float value = accum[channel] / divisor;
-        if (isnan(value)) {
-            atomic_store_explicit(task->ordinary, false, memory_order_relaxed);
-            return REDWOOD_OK;
+    if (!attention_default_fpcr()) {
+        atomic_store_explicit(task->ordinary, false, memory_order_relaxed);
+        return REDWOOD_OK;
+    }
+    const float *partial = task->scratch + head * (p->value_dim + 2);
+    size_t stride = p->heads * (p->value_dim + 2);
+    float maximum = -INFINITY;
+    for (size_t part = 0; part < decode->parts; ++part) {
+        maximum = fmaxf(maximum, partial[part * stride]);
+    }
+    float accumulator[256] = {0};
+    float denominator = 0;
+    for (size_t part = 0; part < decode->parts; ++part) {
+        const float *source = partial + part * stride;
+        float weight = source[0] == -INFINITY ? 0 : expf(source[0] - maximum);
+        denominator += source[1] * weight;
+        for (size_t channel = 0; channel < p->value_dim; channel += 4) {
+            float32x4_t sum = vld1q_f32(accumulator + channel);
+            sum = vfmaq_n_f32(sum, vld1q_f32(source + 2 + channel), weight);
+            vst1q_f32(accumulator + channel, sum);
         }
-        redwood_store(task->output, out + channel, REDWOOD_BF16, (RedwoodValue){.f = value});
+    }
+    uint16_t *output = (uint16_t *)task->output + head * p->value_dim;
+    if (!store_bf16_attention(output, accumulator, p->value_dim, denominator > 0 ? denominator : 1)) {
+        atomic_store_explicit(task->ordinary, false, memory_order_relaxed);
     }
     return REDWOOD_OK;
 }
@@ -2221,42 +2174,36 @@ REDWOOD_KERNEL RedwoodStatus redwood_neon_attention(
         attention_default_fpcr()) {
         size_t workers = context->thread_pool->worker_count;
         size_t groups = p->kv_heads * (ratio / 4 + (ratio % 4 != 0));
-        if (p->q_dtype == REDWOOD_BF16 && visible >= BF16_DECODE_STAGED_MIN_KEYS && workers / groups >= 3 &&
-            ratio % 4 != 1 && p->heads <= SIZE_MAX / sizeof(float) / p->length) {
-            size_t parts = workers / groups + (workers % groups != 0);
-            size_t tiles = visible / BF16_DECODE_STAGED_KEY_TILE + (visible % BF16_DECODE_STAGED_KEY_TILE != 0);
-            parts = parts < tiles ? parts : tiles;
-            size_t value_parts = workers / p->heads;
-            if (value_parts < 1) {
-                value_parts = 1;
-            }
-            size_t max_value_parts = p->value_dim / BF16_DECODE_STAGED_VALUE_TILE;
-            if (value_parts > max_value_parts) {
-                value_parts = max_value_parts > 0 ? max_value_parts : 1;
-            }
-            const RedwoodThreadPool *pool = context->thread_pool;
-            RedwoodStagedDecode decode = {&task, groups, parts, visible, value_parts};
-            RedwoodStatus status = pool->run(pool->context, groups * parts, staged_decode_scores, &decode);
+        const RedwoodThreadPool *pool = context->thread_pool;
+        RedwoodGroupedDecode decode = {&task, groups, 1, visible};
+        /* Split keys when at least half the workers would idle in the last wave. */
+        size_t tail = workers > 1 ? groups % workers : 0;
+        size_t parts = grouped_decode_parts(visible);
+        if (p->q_dtype == REDWOOD_BF16 && parts > 1 && tail && tail <= workers / 2 &&
+            ratio % 4 != 1 && ((uintptr_t)task.output & 1) == 0) {
+            decode.parts = parts;
+            RedwoodStatus status = pool->run(pool->context, groups * decode.parts, grouped_decode, &decode);
             if (status != REDWOOD_OK) {
                 return status;
             }
             if (atomic_load_explicit(&ordinary, memory_order_relaxed)) {
-                status = pool->run(pool->context, p->heads * value_parts, staged_decode_values, &decode);
+                status = pool->run(pool->context, p->heads, merge_grouped_decode, &decode);
                 if (status != REDWOOD_OK || atomic_load_explicit(&ordinary, memory_order_relaxed)) {
                     return status;
                 }
             }
+            decode.parts = 1;
         }
         if (decode_group_width(p, workers) == 2) {
-            groups = p->heads / 2;
+            decode.groups = p->heads / 2;
         }
-        if (groups == 1) {
-            return grouped_decode(&task, 0, 0);
+        if (decode.groups == 1) {
+            return grouped_decode(&decode, 0, 0);
         }
         /* Keep enough groups to use the workers when each key block is small. */
-        if (groups >= workers / 4 + (workers % 4 != 0) || visible >= 512 ||
+        if (decode.groups >= workers / 4 + (workers % 4 != 0) || visible >= 512 ||
             (p->q_dtype == REDWOOD_BF16 && visible >= 64)) {
-            return context->thread_pool->run(context->thread_pool->context, groups, grouped_decode, &task);
+            return pool->run(pool->context, decode.groups, grouped_decode, &decode);
         }
     }
     bool optimized = optimized_layout(p);
