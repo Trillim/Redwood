@@ -1198,10 +1198,22 @@ def _ordinary(
         }
         if isinstance(args, _GatherArgs):
             info = state.result.tensors[args.x]
+            active = True if args.mask is None else _known_bool(state, args.mask)
+            value_range = None
+            if active is True:
+                value_range = _range(state, args.x)
+            elif _integer(info.dtype):
+                fill = int(bool(args.fill)) if info.dtype == "bool" else int(args.fill)
+                value_range = (
+                    (fill, fill)
+                    if active is False
+                    else _join_range(_range(state, args.x), (fill, fill))
+                )
             values = None
             coordinates_values = state.result.tensors[args.indices].values
             if (
-                len(source) == 1
+                active is True
+                and len(source) == 1
                 and coordinates == 1
                 and info.values is not None
                 and coordinates_values is not None
@@ -1217,7 +1229,7 @@ def _ordinary(
                         for position in positions
                         if position is not None
                     )
-            _store(state, output, indexed, info.dtype, values, _range(state, args.x))
+            _store(state, output, indexed, info.dtype, values, value_range)
         else:
             dtype = _promote(
                 _dtype(state, args.x),
@@ -1279,16 +1291,28 @@ def _ordinary(
                         )
                 else:
                     propagated = tuple(replaced)
-            _store(
-                state,
-                output,
-                source,
-                dtype,
-                values=propagated,
-                value_range=_join_range(
+            value_range = None
+            if args.mode == "replace":
+                value_range = _join_range(
                     _range(state, args.x), _range(state, args.values)
-                ),
-            )
+                )
+            elif propagated is None and _integer(dtype):
+                # Every update may hit the same element, or miss it entirely.
+                count = _product(indices[:-1]).maximum
+                low, high = _range(state, args.x)
+                update_low, update_high = _range(state, args.values)
+                if (
+                    count is not None
+                    and low is not None
+                    and high is not None
+                    and update_low is not None
+                    and update_high is not None
+                ):
+                    value_range = (
+                        low + count * min(0, update_low),
+                        high + count * max(0, update_high),
+                    )
+            _store(state, output, source, dtype, propagated, value_range)
         operator.args = args.model_copy(update=updates)
     elif isinstance(args, _RandomArgs):
         shape = _dimensions(state, args.shape)
