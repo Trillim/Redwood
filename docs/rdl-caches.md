@@ -5,7 +5,7 @@ section: "Extend Redwood"
 order: 5
 ---
 
-A `Cache` is persistent tensor storage owned by a runtime session. Declare it in the outer graph. Its shape is a fixed capacity, and its dtype specifies storage.
+A `Cache` is persistent tensor storage initialized once per runtime session. Declare it in the outer graph. Give its fixed capacity as a tuple of nonnegative integers. Its dtype specifies storage.
 
 ```text
 Cache(*, name, shape, dtype, mode="overwrite", axis=None, initial=0)

@@ -9,8 +9,9 @@ from .types import DType
 
 
 class Cache:
-    """Session storage with fixed capacity, initialized once per inference run.
+    """Fixed-capacity storage initialized once per session.
 
+    Contents persist across successful calls until the graph updates them.
     Overwrite caches start filled with initial. Append and sliding caches start
     logically empty. Sliding reads expose retained entries in chronological order.
     Dtype specifies storage. The compiler converts writes to that dtype and

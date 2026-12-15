@@ -57,7 +57,7 @@ Input(
 | `maximum_shape` | Explicit bounds for variable dimensions; fixed dimensions must match |
 | `minimum`, `maximum`, `multiple_of` | Value constraints for scalar integer inputs |
 
-A scalar has `shape=()`. A token sequence usually has `shape=(None,)`.
+Supply a tuple of nonnegative integers. Use `None` for a variable input dimension. Booleans and floats are invalid dimensions. A scalar has `shape=()`. A token sequence usually has `shape=(None,)`.
 
 ```python
 with Graph() as graph:

@@ -20,10 +20,14 @@ class Shape:
     dimensions: tuple[int | None, ...]
 
     def __post_init__(self) -> None:
-        if any(
-            dimension is not None and dimension < 0 for dimension in self.dimensions
+        if not isinstance(self.dimensions, tuple) or any(
+            dimension is not None and (type(dimension) is not int or dimension < 0)
+            for dimension in self.dimensions
         ):
-            raise ValueError("fixed dimensions cannot be negative")
+            raise ValueError(
+                f"invalid shape {self.dimensions!r}. Expected a tuple with "
+                "nonnegative integers for fixed dimensions and None for dynamic dimensions"
+            )
 
 
 @dataclass(frozen=True, slots=True)
