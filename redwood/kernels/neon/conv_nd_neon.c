@@ -1,8 +1,5 @@
 #include "common.h"
 #include <limits.h>
-#ifdef __APPLE__
-#include <dlfcn.h>
-#endif
 
 #define TRANSPOSED 0
 #define BIASED 0
@@ -291,9 +288,6 @@ typedef struct {
     const Task *task;
     float *scratch;
     size_t first, n, base, k, lanes;
-    void (*sgemm)(int, int, int, int, int, int, float, const float *, int, const float *, int, float, float *, int);
-    unsigned (*get_threading)(void);
-    int (*set_threading)(unsigned);
 } TimeBlock;
 
 static RedwoodStatus convolve_time_block(void *opaque, size_t lane, size_t worker) {
@@ -306,8 +300,9 @@ static RedwoodStatus convolve_time_block(void *opaque, size_t lane, size_t worke
     const size_t rows = OUTPUT_BLOCK / block->lanes;
     float *scratch = block->scratch;
     float *weights = scratch + POSITION_BLOCK * CHANNEL_BLOCK * taps + lane * rows * k;
-    unsigned previous = block->get_threading();
-    if (previous != 1 && block->set_threading(1) != 0) {
+    const RedwoodBlas *blas = redwood_blas(task->context);
+    unsigned previous = blas->get_threading();
+    if (previous != 1 && blas->set_threading(1) != 0) {
         return REDWOOD_ERROR;
     }
     RedwoodStatus status = REDWOOD_OK;
@@ -327,13 +322,13 @@ static RedwoodStatus convolve_time_block(void *opaque, size_t lane, size_t worke
                 weights[i * k + j] = redwood_load(task->weight, index + j, p->weight_dtype).f;
             }
         }
-        block->sgemm(101, 111, 112, (int)m, (int)n, (int)k, 1.0f, weights, (int)k,
-              scratch, (int)k, base == 0 ? 0.0f : 1.0f,
-              (float *)task->output + output * length + first, (int)length);
+        blas->sgemm(101, 111, 112, (int)m, (int)n, (int)k, 1.0f, weights, (int)k,
+                    scratch, (int)k, base == 0 ? 0.0f : 1.0f,
+                    (float *)task->output + output * length + first, (int)length);
     }
 done:
     if (previous != 1) {
-        (void)block->set_threading(previous);
+        (void)blas->set_threading(previous);
     }
     return status;
 }
@@ -341,8 +336,8 @@ done:
 static RedwoodStatus convolve_time_major(const Task *task, float *scratch) {
     const Parameters *p = task->p;
     const size_t taps = p->kernel[0], length = task->output_volume;
-    void *library = dlopen("/System/Library/Frameworks/Accelerate.framework/Accelerate", RTLD_LOCAL | RTLD_LAZY);
-    if (!library) {
+    const RedwoodBlas *blas = redwood_blas(task->context);
+    if (!blas->get_threading || !blas->set_threading) {
         return REDWOOD_ERROR;
     }
     const RedwoodThreadPool *pool = task->context->thread_pool;
@@ -350,16 +345,6 @@ static RedwoodStatus convolve_time_major(const Task *task, float *scratch) {
     if (p->outputs >= OUTPUT_BLOCK) {
         block.lanes = pool->worker_count >= 4 ? 4 : pool->worker_count >= 2 ? 2 : 1;
     }
-    void *gemm = dlsym(library, "cblas_sgemm$NEWLAPACK");
-    void *getter = dlsym(library, "BLASGetThreading"), *setter = dlsym(library, "BLASSetThreading");
-    memcpy(&block.sgemm, &gemm, sizeof(block.sgemm));
-    memcpy(&block.get_threading, &getter, sizeof(block.get_threading));
-    memcpy(&block.set_threading, &setter, sizeof(block.set_threading));
-    if (!block.sgemm || !block.get_threading || !block.set_threading) {
-        dlclose(library);
-        return REDWOOD_ERROR;
-    }
-    RedwoodStatus status = REDWOOD_OK;
     /* Pack each window in channel-then-tap order to match the weight reduction.
        Blocking channels bounds scratch independently of the audio length. */
     for (size_t first = 0; first < length; first += POSITION_BLOCK) {
@@ -379,16 +364,14 @@ static RedwoodStatus convolve_time_major(const Task *task, float *scratch) {
             block.n = n;
             block.base = base;
             block.k = k;
-            status = block.lanes == 1 ? convolve_time_block(&block, 0, 0) :
+            RedwoodStatus status = block.lanes == 1 ? convolve_time_block(&block, 0, 0) :
                 pool->run(pool->context, block.lanes, convolve_time_block, &block);
             if (status != REDWOOD_OK) {
-                goto done;
+                return status;
             }
         }
     }
-done:
-    dlclose(library);
-    return status;
+    return REDWOOD_OK;
 }
 #endif
 

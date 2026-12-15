@@ -2,11 +2,6 @@
 #include <arm_neon.h>
 #include <math.h>
 #include <stdatomic.h>
-#ifdef _WIN32
-#include <windows.h>
-#else
-#include <dlfcn.h>
-#endif
 
 /* Gated projection. */
 
@@ -467,81 +462,6 @@ static RedwoodStatus dense_glu_project_columns(void *opaque, size_t index, size_
     return REDWOOD_OK;
 }
 
-typedef void (*DenseGluSgemm)(int, int, int, int, int, int, float, const float *, int,
-                      const float *, int, float, float *, int);
-static DenseGluSgemm dense_glu_sgemm;
-#ifdef __APPLE__
-typedef unsigned (*DenseGluGetThreading)(void);
-typedef int (*DenseGluSetThreading)(unsigned);
-static DenseGluGetThreading dense_glu_get_threading;
-static DenseGluSetThreading dense_glu_set_threading;
-#endif
-static atomic_uint dense_glu_blas_state = 0;
-
-static bool dense_glu_initialize_blas(void) {
-    if (atomic_load_explicit(&dense_glu_blas_state, memory_order_acquire) == 2) {
-        return dense_glu_sgemm != NULL;
-    }
-    unsigned expected = 0;
-    if (atomic_compare_exchange_strong_explicit(&dense_glu_blas_state, &expected, 1,
-                                                memory_order_acq_rel, memory_order_acquire)) {
-#ifdef _WIN32
-        static const char *const names[] = {"libopenblas.dll", "openblas.dll"};
-        for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); ++i) {
-            HMODULE library = LoadLibraryA(names[i]);
-            if (library != NULL) {
-                FARPROC address = GetProcAddress(library, "cblas_sgemm");
-                if (address != NULL) {
-                    _Static_assert(sizeof(dense_glu_sgemm) == sizeof(address), "function pointer size");
-                    memcpy(&dense_glu_sgemm, &address, sizeof(dense_glu_sgemm));
-                    break;
-                }
-                FreeLibrary(library);
-            }
-        }
-#else
-#ifdef __APPLE__
-        static const char *const names[] = {"/System/Library/Frameworks/Accelerate.framework/Accelerate"};
-#else
-        static const char *const names[] = {"libopenblas.so.0", "libopenblas.so"};
-#endif
-        for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); ++i) {
-            void *library = dlopen(names[i], RTLD_LOCAL | RTLD_LAZY);
-            if (library != NULL) {
-#ifdef __APPLE__
-                void *address = dlsym(library, "cblas_sgemm$NEWLAPACK");
-                if (address == NULL) {
-                    address = dlsym(library, "cblas_sgemm");
-                }
-#else
-                void *address = dlsym(library, "cblas_sgemm");
-#endif
-                if (address != NULL) {
-                    _Static_assert(sizeof(dense_glu_sgemm) == sizeof(address), "function pointer size");
-                    memcpy(&dense_glu_sgemm, &address, sizeof(dense_glu_sgemm));
-#ifdef __APPLE__
-                    void *getter = dlsym(library, "BLASGetThreading");
-                    void *setter = dlsym(library, "BLASSetThreading");
-                    if (getter != NULL && setter != NULL) {
-                        memcpy(&dense_glu_get_threading, &getter, sizeof(dense_glu_get_threading));
-                        memcpy(&dense_glu_set_threading, &setter, sizeof(dense_glu_set_threading));
-                    }
-#endif
-                    break;
-                }
-                dlclose(library);
-            }
-        }
-#endif
-        atomic_store_explicit(&dense_glu_blas_state, 2, memory_order_release);
-    } else {
-        while (atomic_load_explicit(&dense_glu_blas_state, memory_order_acquire) != 2) {
-            atomic_signal_fence(memory_order_acquire);
-        }
-    }
-    return dense_glu_sgemm != NULL;
-}
-
 static inline float dense_glu_load(const void *data, size_t index, uint32_t dtype) {
     if (dtype == REDWOOD_FP32) {
         float value;
@@ -610,6 +530,7 @@ enum { DENSE_GLU_MAX_ROW_REUSE = 8 };
 
 static RedwoodStatus dense_glu_blas_grouped(const DenseGluBlasTask *job, size_t index) {
     const DenseGluTask *t = &job->task;
+    const RedwoodBlas *blas = redwood_blas(t->context);
     const DenseGluParameters *p = t->p;
     const size_t width = dense_glu_block_n(p);
     const size_t depth = dense_glu_block_k(p);
@@ -656,7 +577,7 @@ static RedwoodStatus dense_glu_blas_grouped(const DenseGluBlasTask *job, size_t 
                         return REDWOOD_CANCELLED;
                     }
                     const size_t m = rows - r < DENSE_GLU_BLOCK_M ? rows - r : DENSE_GLU_BLOCK_M;
-                    dense_glu_sgemm(101, 111, 112, (int)m, (int)n, (int)k, 1.0f,
+                    blas->sgemm(101, 111, 112, (int)m, (int)n, (int)k, 1.0f,
                         a + r * lda, (int)lda, b_pack, (int)k,
                         start == 0 ? 0.0f : 1.0f, output + r * ldc, (int)ldc);
                 }
@@ -691,6 +612,7 @@ static RedwoodStatus dense_glu_blas_project_impl(void *opaque, size_t index, siz
     }
 #endif
     const DenseGluTask *t = &job->task;
+    const RedwoodBlas *blas = redwood_blas(t->context);
     const DenseGluParameters *p = t->p;
     size_t width = dense_glu_block_n(p);
     size_t depth = dense_glu_block_k(p);
@@ -767,7 +689,7 @@ static RedwoodStatus dense_glu_blas_project_impl(void *opaque, size_t index, siz
                 }
                 float *destination = projection == 0 ? c : c_pack;
                 int destination_stride = projection == 0 ? ldc : (int)n;
-                dense_glu_sgemm(101, a_trans, b_trans, (int)m, (int)n, (int)k, 1.0f,
+                blas->sgemm(101, a_trans, b_trans, (int)m, (int)n, (int)k, 1.0f,
                       a, lda, b, ldb, first == 0 ? 0.0f : 1.0f, destination, destination_stride);
             }
         }
@@ -789,12 +711,13 @@ static RedwoodStatus dense_glu_blas_project_impl(void *opaque, size_t index, siz
 static RedwoodStatus dense_glu_blas_project(void *opaque, size_t index, size_t worker) {
 #ifdef __APPLE__
     DenseGluBlasTask *job = opaque;
-    if (dense_glu_get_threading != NULL && dense_glu_set_threading != NULL) {
-        const unsigned previous = dense_glu_get_threading();
+    const RedwoodBlas *blas = redwood_blas(job->task.context);
+    if (blas->get_threading != NULL && blas->set_threading != NULL) {
+        const unsigned previous = blas->get_threading();
         if (previous != 1) {
-            if (dense_glu_set_threading(1) == 0) {
+            if (blas->set_threading(1) == 0) {
                 const RedwoodStatus status = dense_glu_blas_project_impl(opaque, index, worker);
-                (void)dense_glu_set_threading(previous);
+                (void)blas->set_threading(previous);
                 return status;
             }
             if (job->reuse > 1) {
@@ -839,9 +762,6 @@ static RedwoodStatus dense_glu_run(void *const *outputs, const void *const *inpu
     }
     DenseGluTask task = {outputs[0], inputs[0], inputs[1], inputs[2], p, context};
     if (dense_glu_blas_shape(p)) {
-        if (!dense_glu_initialize_blas()) {
-            return REDWOOD_ERROR;
-        }
         size_t rows = p->m / DENSE_GLU_BLOCK_M + (p->m % DENSE_GLU_BLOCK_M != 0);
         size_t columns = p->n / dense_glu_block_n(p) + (p->n % dense_glu_block_n(p) != 0);
         size_t count = rows * columns;
@@ -849,8 +769,9 @@ static RedwoodStatus dense_glu_run(void *const *outputs, const void *const *inpu
         DenseGluBlasTask job = {task, scratch, count, lanes, 1, DENSE_GLU_WORKSPACE, ATOMIC_VAR_INIT(true)};
 #if defined(__APPLE__)
         const size_t workers = context->thread_pool->worker_count;
+        const RedwoodBlas *blas = redwood_blas(context);
         if (p->b_dtype != REDWOOD_FP32 && rows > 1 && columns >= workers &&
-            workers != 0 && dense_glu_get_threading != NULL && dense_glu_set_threading != NULL) {
+            workers != 0 && blas->get_threading != NULL && blas->set_threading != NULL) {
             const size_t width = dense_glu_block_n(p);
             const size_t depth = dense_glu_block_k(p);
             size_t reuse = rows < DENSE_GLU_MAX_ROW_REUSE ? rows : DENSE_GLU_MAX_ROW_REUSE;
@@ -2074,81 +1995,6 @@ static RedwoodStatus dense_project_columns(void *opaque, size_t index, size_t wo
     return REDWOOD_OK;
 }
 
-typedef void (*DenseSgemm)(int, int, int, int, int, int, float, const float *, int,
-                      const float *, int, float, float *, int);
-static DenseSgemm dense_sgemm;
-#ifdef __APPLE__
-typedef unsigned (*DenseGetThreading)(void);
-typedef int (*DenseSetThreading)(unsigned);
-static DenseGetThreading dense_get_threading;
-static DenseSetThreading dense_set_threading;
-#endif
-static atomic_uint dense_blas_state = 0;
-
-static bool dense_initialize_blas(void) {
-    if (atomic_load_explicit(&dense_blas_state, memory_order_acquire) == 2) {
-        return dense_sgemm != NULL;
-    }
-    unsigned expected = 0;
-    if (atomic_compare_exchange_strong_explicit(&dense_blas_state, &expected, 1,
-                                                memory_order_acq_rel, memory_order_acquire)) {
-#ifdef _WIN32
-        static const char *const names[] = {"libopenblas.dll", "openblas.dll"};
-        for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); ++i) {
-            HMODULE library = LoadLibraryA(names[i]);
-            if (library != NULL) {
-                FARPROC address = GetProcAddress(library, "cblas_sgemm");
-                if (address != NULL) {
-                    _Static_assert(sizeof(dense_sgemm) == sizeof(address), "function pointer size");
-                    memcpy(&dense_sgemm, &address, sizeof(dense_sgemm));
-                    break;
-                }
-                FreeLibrary(library);
-            }
-        }
-#else
-#ifdef __APPLE__
-        static const char *const names[] = {"/System/Library/Frameworks/Accelerate.framework/Accelerate"};
-#else
-        static const char *const names[] = {"libopenblas.so.0", "libopenblas.so"};
-#endif
-        for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); ++i) {
-            void *library = dlopen(names[i], RTLD_LOCAL | RTLD_LAZY);
-            if (library != NULL) {
-#ifdef __APPLE__
-                void *address = dlsym(library, "cblas_sgemm$NEWLAPACK");
-                if (address == NULL) {
-                    address = dlsym(library, "cblas_sgemm");
-                }
-#else
-                void *address = dlsym(library, "cblas_sgemm");
-#endif
-                if (address != NULL) {
-                    _Static_assert(sizeof(dense_sgemm) == sizeof(address), "function pointer size");
-                    memcpy(&dense_sgemm, &address, sizeof(dense_sgemm));
-#ifdef __APPLE__
-                    void *getter = dlsym(library, "BLASGetThreading");
-                    void *setter = dlsym(library, "BLASSetThreading");
-                    if (getter != NULL && setter != NULL) {
-                        memcpy(&dense_get_threading, &getter, sizeof(dense_get_threading));
-                        memcpy(&dense_set_threading, &setter, sizeof(dense_set_threading));
-                    }
-#endif
-                    break;
-                }
-                dlclose(library);
-            }
-        }
-#endif
-        atomic_store_explicit(&dense_blas_state, 2, memory_order_release);
-    } else {
-        while (atomic_load_explicit(&dense_blas_state, memory_order_acquire) != 2) {
-            atomic_signal_fence(memory_order_acquire);
-        }
-    }
-    return dense_sgemm != NULL;
-}
-
 static inline float dense_load(const void *data, size_t index, uint32_t dtype) {
     if (dtype == REDWOOD_FP32) {
         float value;
@@ -2233,6 +2079,7 @@ static RedwoodStatus ungrouped_project_impl(void *opaque, size_t index, size_t w
     (void)worker;
     const DenseBlasTask *job = opaque;
     const DenseTask *t = &job->task;
+    const RedwoodBlas *blas = redwood_blas(t->context);
     const DenseParameters *p = t->p;
     size_t width = job->width;
     size_t depth = job->depth;
@@ -2304,7 +2151,7 @@ static RedwoodStatus ungrouped_project_impl(void *opaque, size_t index, size_t w
                     return status;
                 }
             }
-            dense_sgemm(101, a_trans, b_trans, (int)m, (int)n, (int)k, 1.0f,
+            blas->sgemm(101, a_trans, b_trans, (int)m, (int)n, (int)k, 1.0f,
                   a, lda, b, ldb, first == 0 ? 0.0f : 1.0f, c, ldc);
         }
         if (p->out_dtype != REDWOOD_FP32) {
@@ -2323,6 +2170,7 @@ static RedwoodStatus grouped_project_impl(void *opaque, size_t index, size_t wor
     (void)worker;
     const DenseBlasTask *job = opaque;
     const DenseTask *t = &job->task;
+    const RedwoodBlas *blas = redwood_blas(t->context);
     const DenseParameters *p = t->p;
     size_t width = job->width, depth = job->depth;
     size_t columns = p->n / width + (p->n % width != 0);
@@ -2385,7 +2233,7 @@ static RedwoodStatus grouped_project_impl(void *opaque, size_t index, size_t wor
                 }
                 size_t output = (batch * p->m + row) * p->n + column;
                 float *c = (float *)t->output + output;
-                dense_sgemm(101, a_trans, b_trans, (int)m, (int)n, (int)k, 1.0f,
+                blas->sgemm(101, a_trans, b_trans, (int)m, (int)n, (int)k, 1.0f,
                       a, lda, b_pack, ldb, first == 0 ? 0.0f : 1.0f, c, (int)p->n);
             }
         }
@@ -2401,11 +2249,13 @@ static RedwoodStatus dense_blas_project_impl(void *opaque, size_t index, size_t 
 
 static RedwoodStatus dense_blas_project(void *opaque, size_t index, size_t worker) {
 #ifdef __APPLE__
-    if (dense_get_threading != NULL && dense_set_threading != NULL) {
-        unsigned previous = dense_get_threading();
-        if (previous != 1 && dense_set_threading(1) == 0) {
+    const DenseBlasTask *job = opaque;
+    const RedwoodBlas *blas = redwood_blas(job->task.context);
+    if (blas->get_threading != NULL && blas->set_threading != NULL) {
+        unsigned previous = blas->get_threading();
+        if (previous != 1 && blas->set_threading(1) == 0) {
             RedwoodStatus status = dense_blas_project_impl(opaque, index, worker);
-            (void)dense_set_threading(previous);
+            (void)blas->set_threading(previous);
             return status;
         }
     }
@@ -2425,9 +2275,6 @@ static RedwoodStatus dense_run(void *const *outputs, const void *const *inputs,
     }
     DenseTask task = {outputs[0], inputs[0], inputs[1], p, context};
     if (dense_blas_shape(p, context->thread_pool->worker_count)) {
-        if (!dense_initialize_blas()) {
-            return REDWOOD_ERROR;
-        }
         size_t height = block_m(p), width = dense_block_n(p), depth = dense_block_k(p);
         bool single = context->thread_pool->worker_count == 1 && p->out_dtype == REDWOOD_FP32;
         bool direct_input = single && direct_activation(p);

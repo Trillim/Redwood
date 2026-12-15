@@ -3,8 +3,6 @@
 #include <stdatomic.h>
 #if defined(__APPLE__)
 #include <Accelerate/Accelerate.h>
-#include <dlfcn.h>
-#include <pthread.h>
 #endif
 
 #if defined(__apple_build_version__) && __clang_major__ <= 17
@@ -634,19 +632,6 @@ typedef ssize_t (*WorkspaceSize)(bool, bool, float, const BNNSNDArrayDescriptor 
     const BNNSNDArrayDescriptor *, const BNNSNDArrayDescriptor *, const BNNSFilterParameters *);
 typedef int (*Matmul)(bool, bool, float, const BNNSNDArrayDescriptor *,
     const BNNSNDArrayDescriptor *, const BNNSNDArrayDescriptor *, void *, const BNNSFilterParameters *);
-static WorkspaceSize workspace_size;
-static Matmul matmul;
-
-static void load_bnns(void) {
-    void *library = dlopen("/System/Library/Frameworks/Accelerate.framework/Accelerate", RTLD_LOCAL | RTLD_LAZY);
-    if (library) {
-        void *size = dlsym(library, "BNNSMatMulWorkspaceSize");
-        void *multiply = dlsym(library, "BNNSMatMul");
-        memcpy(&workspace_size, &size, sizeof(workspace_size));
-        memcpy(&matmul, &multiply, sizeof(matmul));
-    }
-}
-
 static bool expand_weights(uint16_t *weights, const uint8_t *packed, size_t elements) {
     uint8x16_t invalid = vdupq_n_u8(0);
     // Each table entry is the high byte of -1, 0 or 1 in FP16.
@@ -685,6 +670,9 @@ static RedwoodStatus project_prefill(void *opaque, size_t lane, size_t worker) {
     uint16_t *weights = (uint16_t *)(base + lane * lane_bytes(width));
     float *sums = (float *)(weights + PREFILL_COLUMNS * width);
     void *workspace = sums + PREFILL_COLUMNS * PREFILL_ROWS;
+    const RedwoodBlas *blas = redwood_blas(task->context);
+    WorkspaceSize workspace_size = (WorkspaceSize)blas->matmul_workspace;
+    Matmul matmul = (Matmul)blas->matmul;
     const BNNSFilterParameters options = {.n_threads = 1};
     size_t columns = ((p->outputs + job->lanes - 1) / job->lanes + 31) / 32 * 32;
     if (columns > PREFILL_COLUMNS) {
@@ -721,9 +709,8 @@ static RedwoodStatus project_prefill(void *opaque, size_t lane, size_t worker) {
 }
 
 static bool prefill(const Task *task, void *scratch, RedwoodStatus *status) {
-    static pthread_once_t once = PTHREAD_ONCE_INIT;
-    pthread_once(&once, load_bnns);
-    if (!workspace_size || !matmul) {
+    const RedwoodBlas *blas = redwood_blas(task->context);
+    if (!blas->matmul_workspace || !blas->matmul) {
         return false;
     }
     const Parameters *p = task->p;

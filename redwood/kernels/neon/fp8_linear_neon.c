@@ -1,10 +1,6 @@
 #include "common.h"
 #include <arm_neon.h>
 #include <float.h>
-#if defined(__APPLE__)
-#include <dlfcn.h>
-#include <stdatomic.h>
-#endif
 
 #define SCALE_BLOCK 128
 #define DIRECT_COLUMNS 32
@@ -40,48 +36,6 @@ static size_t ceil_div(size_t count, size_t block) {
 }
 
 #if defined(__APPLE__)
-typedef void (*Sgemm)(int, int, int, int, int, int, float, const float *, int,
-                      const float *, int, float, float *, int);
-typedef unsigned (*GetThreading)(void);
-typedef int (*SetThreading)(unsigned);
-static Sgemm sgemm;
-static GetThreading get_threading;
-static SetThreading set_threading;
-static atomic_uint blas_state;
-
-static bool initialize_blas(void) {
-    if (atomic_load_explicit(&blas_state, memory_order_acquire) == 2) {
-        return sgemm != NULL;
-    }
-    unsigned expected = 0;
-    if (atomic_compare_exchange_strong_explicit(&blas_state, &expected, 1,
-                                                memory_order_acq_rel, memory_order_acquire)) {
-        void *blas = dlopen("/System/Library/Frameworks/Accelerate.framework/Accelerate", RTLD_LOCAL | RTLD_LAZY);
-        if (blas != NULL) {
-            void *address = dlsym(blas, "cblas_sgemm$NEWLAPACK");
-            if (address == NULL) {
-                address = dlsym(blas, "cblas_sgemm");
-            }
-            void *getter = dlsym(blas, "BLASGetThreading");
-            void *setter = dlsym(blas, "BLASSetThreading");
-            if (address != NULL && getter != NULL && setter != NULL) {
-                _Static_assert(sizeof(sgemm) == sizeof(address), "function pointer size");
-                memcpy(&sgemm, &address, sizeof(sgemm));
-                memcpy(&get_threading, &getter, sizeof(get_threading));
-                memcpy(&set_threading, &setter, sizeof(set_threading));
-            } else {
-                dlclose(blas);
-            }
-        }
-        atomic_store_explicit(&blas_state, 2, memory_order_release);
-    } else {
-        while (atomic_load_explicit(&blas_state, memory_order_acquire) != 2) {
-            atomic_signal_fence(memory_order_acquire);
-        }
-    }
-    return sgemm != NULL;
-}
-
 static bool blas_shape(const Parameters *p) {
     return p->tokens >= 16 && p->width >= 128 && p->width <= INT32_MAX &&
         p->outputs >= BLAS_COLUMNS && p->outputs <= INT32_MAX;
@@ -319,6 +273,7 @@ static void pack_activations(const Task *task, size_t first_row, size_t rows,
 }
 
 static RedwoodStatus project_blas(const Task *task, size_t lane) {
+    const RedwoodBlas *blas = redwood_blas(task->context);
     const Parameters *p = task->p;
     /* A single worker can reuse the other lanes' scratch for wider tiles. */
     size_t block = task->lanes == 1 && p->outputs >= SINGLE_COLUMNS ? SINGLE_COLUMNS : BLAS_COLUMNS;
@@ -350,8 +305,8 @@ static RedwoodStatus project_blas(const Task *task, size_t lane) {
                 pack_activations(task, row, rows, k, depth, a_pack);
             }
             pack_weights(task, column, columns, k, depth, b_pack);
-            sgemm(101, 111, 112, (int)rows, (int)columns, (int)depth, 1.0f,
-                  a, lda, b_pack, (int)depth, k == 0 ? 0.0f : 1.0f, c, ldc);
+            blas->sgemm(101, 111, 112, (int)rows, (int)columns, (int)depth, 1.0f,
+                        a, lda, b_pack, (int)depth, k == 0 ? 0.0f : 1.0f, c, ldc);
         }
         if (!direct_output) {
             for (size_t r = 0; r < rows; ++r) {
@@ -365,16 +320,17 @@ static RedwoodStatus project_blas(const Task *task, size_t lane) {
     return cancelled(task) ? REDWOOD_CANCELLED : REDWOOD_OK;
 }
 
-static RedwoodStatus blas(void *opaque, size_t lane, size_t worker) {
+static RedwoodStatus blas_task(void *opaque, size_t lane, size_t worker) {
     (void)worker;
     const Task *task = opaque;
-    unsigned previous = get_threading();
-    if (previous != 1 && set_threading(1) != 0) {
+    const RedwoodBlas *blas = redwood_blas(task->context);
+    unsigned previous = blas->get_threading();
+    if (previous != 1 && blas->set_threading(1) != 0) {
         return REDWOOD_ERROR;
     }
     RedwoodStatus status = project_blas(task, lane);
     if (previous != 1) {
-        (void)set_threading(previous);
+        (void)blas->set_threading(previous);
     }
     return status;
 }
@@ -400,14 +356,15 @@ REDWOOD_KERNEL RedwoodStatus redwood_neon_fp8_linear(
                  context, ceil_div(p->width, SCALE_BLOCK), scratch, 0};
     const RedwoodThreadPool *pool = context->thread_pool;
 #if defined(__APPLE__)
-    if (blas_shape(p) && initialize_blas()) {
+    const RedwoodBlas *blas = redwood_blas(context);
+    if (blas_shape(p) && blas->get_threading && blas->set_threading) {
         if (pool->worker_count == 1) {
             task.lanes = 1;
-            return blas(&task, 0, 0);
+            return blas_task(&task, 0, 0);
         }
         size_t tiles = blas_tiles(p, BLAS_COLUMNS);
         task.lanes = tiles < BLAS_LANES ? tiles : BLAS_LANES;
-        return pool->run(pool->context, task.lanes, blas, &task);
+        return pool->run(pool->context, task.lanes, blas_task, &task);
     }
 #endif
     size_t count = p->tokens * ceil_div(p->outputs, DIRECT_COLUMNS);

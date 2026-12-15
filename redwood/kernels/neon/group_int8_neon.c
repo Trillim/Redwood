@@ -1,9 +1,5 @@
 #include "common.h"
 #include <arm_neon.h>
-#if defined(__APPLE__)
-#include <dlfcn.h>
-#include <pthread.h>
-#endif
 
 typedef struct {
     size_t tokens, width, outputs;
@@ -170,28 +166,6 @@ static RedwoodStatus project_neon(void *opaque, size_t tile, size_t worker) {
 }
 
 #if defined(__APPLE__)
-static void (*sgemm)(int, int, int, int, int, int, float, const float *, int,
-                     const float *, int, float, float *, int);
-static unsigned (*get_threading)(void);
-static int (*set_threading)(unsigned);
-
-static void load_blas(void) {
-    void *library = dlopen("/System/Library/Frameworks/Accelerate.framework/Accelerate",
-                           RTLD_LOCAL | RTLD_LAZY);
-    if (library) {
-        void *multiply = dlsym(library, "cblas_sgemm$NEWLAPACK");
-        void *get = dlsym(library, "BLASGetThreading");
-        void *set = dlsym(library, "BLASSetThreading");
-        if (multiply && get && set) {
-            memcpy(&sgemm, &multiply, sizeof(sgemm));
-            memcpy(&get_threading, &get, sizeof(get_threading));
-            memcpy(&set_threading, &set, sizeof(set_threading));
-        } else {
-            dlclose(library);
-        }
-    }
-}
-
 static uint16x4_t to_bf16(float32x4_t values) {
     uint32x4_t bits = vreinterpretq_u32_f32(values);
     uint32x4_t odd = vandq_u32(vshrq_n_u32(bits, 16), vdupq_n_u32(1));
@@ -225,6 +199,7 @@ static RedwoodStatus expand_input(void *opaque, size_t tile, size_t worker) {
 static RedwoodStatus prefill_columns(void *opaque, size_t tile, size_t worker) {
     const Panel *panel = opaque;
     const Task *task = panel->task;
+    const RedwoodBlas *blas = redwood_blas(task->context);
     const Parameters *p = task->p;
     size_t row = panel->row, rows = panel->rows;
     size_t col = tile * panel->columns;
@@ -251,8 +226,8 @@ static RedwoodStatus prefill_columns(void *opaque, size_t tile, size_t worker) {
             }
         }
     }
-    sgemm(101, 111, 112, (int)rows, (int)cols, (int)p->width, 1.0f,
-          input, (int)p->width, weights, (int)p->width, 0.0f, totals, (int)cols);
+    blas->sgemm(101, 111, 112, (int)rows, (int)cols, (int)p->width, 1.0f,
+                input, (int)p->width, weights, (int)p->width, 0.0f, totals, (int)cols);
     for (size_t r = 0; r < rows; ++r) {
         float scale = 1.0f / task->scales[row + r];
         size_t offset = (row + r) * p->outputs + col;
@@ -279,13 +254,15 @@ static RedwoodStatus prefill_columns(void *opaque, size_t tile, size_t worker) {
 }
 
 static RedwoodStatus project_blas(void *opaque, size_t tile, size_t worker) {
-    unsigned previous = get_threading();
-    if (previous != 1 && set_threading(1) != 0) {
+    const Panel *panel = opaque;
+    const RedwoodBlas *blas = redwood_blas(panel->task->context);
+    unsigned previous = blas->get_threading();
+    if (previous != 1 && blas->set_threading(1) != 0) {
         return REDWOOD_ERROR;
     }
     RedwoodStatus status = prefill_columns(opaque, tile, worker);
     if (previous != 1) {
-        set_threading(previous);
+        blas->set_threading(previous);
     }
     return status;
 }
@@ -351,19 +328,18 @@ REDWOOD_KERNEL RedwoodStatus redwood_neon_group_int8(
     }
     Task task = {outputs[0], inputs[0], inputs[1], inputs[2], p, columns, context};
 #if defined(__APPLE__)
-    if (workers <= 12 && scratch && prefill_bytes(p)) {
-        static pthread_once_t once = PTHREAD_ONCE_INIT;
-        pthread_once(&once, load_blas);
-        if (sgemm && workers == 1) {
-            unsigned previous = get_threading();
-            if (previous == 1 || set_threading(1) == 0) {
+    const RedwoodBlas *blas = redwood_blas(context);
+    if (workers <= 12 && scratch && prefill_bytes(p) && blas->get_threading && blas->set_threading) {
+        if (workers == 1) {
+            unsigned previous = blas->get_threading();
+            if (previous == 1 || blas->set_threading(1) == 0) {
                 RedwoodStatus status = prefill(&task, scratch, panel_rows(p), PANEL_COLUMNS);
                 if (previous != 1) {
-                    set_threading(previous);
+                    blas->set_threading(previous);
                 }
                 return status;
             }
-        } else if (sgemm && p->output_dtype == REDWOOD_FP32) {
+        } else if (p->output_dtype == REDWOOD_FP32) {
             // Share expanded activations and reserve private weights and sums per worker.
             size_t capacity = prefill_bytes(p) / sizeof(float);
             size_t tile = workers <= 4 && p->tokens >= 512 ? 128 : 64;

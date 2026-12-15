@@ -1,9 +1,5 @@
 #include "common.h"
 #include <arm_neon.h>
-#if defined(__APPLE__)
-#include <dlfcn.h>
-#include <pthread.h>
-#endif
 
 typedef struct {
     size_t tokens, width, outputs;
@@ -256,28 +252,6 @@ static RedwoodStatus project_neon(void *opaque, size_t tile, size_t worker) {
 }
 
 #if defined(__APPLE__)
-static void (*sgemm)(int, int, int, int, int, int, float, const float *, int,
-                     const float *, int, float, float *, int);
-static unsigned (*get_threading)(void);
-static int (*set_threading)(unsigned);
-
-static void load_blas(void) {
-    void *library = dlopen("/System/Library/Frameworks/Accelerate.framework/Accelerate",
-                           RTLD_LOCAL | RTLD_LAZY);
-    if (library) {
-        void *multiply = dlsym(library, "cblas_sgemm$NEWLAPACK");
-        void *get = dlsym(library, "BLASGetThreading");
-        void *set = dlsym(library, "BLASSetThreading");
-        if (multiply && get && set) {
-            memcpy(&sgemm, &multiply, sizeof(sgemm));
-            memcpy(&get_threading, &get, sizeof(get_threading));
-            memcpy(&set_threading, &set, sizeof(set_threading));
-        } else {
-            dlclose(library);
-        }
-    }
-}
-
 static void expand_panel(float *dst, const int8_t *src, size_t rows, size_t width, size_t stride) {
     for (size_t r = 0; r < rows; ++r) {
         for (size_t k = 0; k < width; k += 8) {
@@ -289,6 +263,7 @@ static void expand_panel(float *dst, const int8_t *src, size_t rows, size_t widt
 }
 
 static RedwoodStatus prefill(const Task *task, float *input) {
+    const RedwoodBlas *blas = redwood_blas(task->context);
     const Parameters *p = task->p;
     size_t height = p->tokens < PANEL_ROWS ? p->tokens : PANEL_ROWS;
     size_t width = p->outputs < PANEL_COLUMNS ? p->outputs : PANEL_COLUMNS;
@@ -311,8 +286,8 @@ static RedwoodStatus prefill(const Task *task, float *input) {
                     expand_panel(input, task->input + row * p->width + k, rows, count, p->width);
                 }
                 expand_panel(weights, task->weight + col * p->width + k, cols, count, p->width);
-                sgemm(101, 111, 112, (int)rows, (int)cols, (int)count, 1.0f,
-                      input, (int)count, weights, (int)count, 0.0f, partial, (int)cols);
+                blas->sgemm(101, 111, 112, (int)rows, (int)cols, (int)count, 1.0f,
+                            input, (int)count, weights, (int)count, 0.0f, partial, (int)cols);
                 for (size_t i = 0; i < rows * cols; ++i) {
                     sums[i] = (k ? sums[i] : 0) + (int32_t)partial[i];
                 }
@@ -356,18 +331,15 @@ REDWOOD_KERNEL RedwoodStatus redwood_neon_row_int8(
     }
     Task task = {outputs[0], inputs[0], inputs[1], inputs[2], p, columns, context};
 #if defined(__APPLE__)
-    if (workers == 1 && scratch && p->width % 8 == 0 && prefill_bytes(p)) {
-        static pthread_once_t once = PTHREAD_ONCE_INIT;
-        pthread_once(&once, load_blas);
-        if (sgemm) {
-            unsigned previous = get_threading();
-            if (previous == 1 || set_threading(1) == 0) {
-                RedwoodStatus status = prefill(&task, scratch);
-                if (previous != 1) {
-                    set_threading(previous);
-                }
-                return status;
+    const RedwoodBlas *blas = redwood_blas(context);
+    if (workers == 1 && scratch && p->width % 8 == 0 && prefill_bytes(p) && blas->get_threading && blas->set_threading) {
+        unsigned previous = blas->get_threading();
+        if (previous == 1 || blas->set_threading(1) == 0) {
+            RedwoodStatus status = prefill(&task, scratch);
+            if (previous != 1) {
+                blas->set_threading(previous);
             }
+            return status;
         }
     }
 #endif
