@@ -1407,6 +1407,9 @@ def _joined_shape(
                 if a.minimum is None or b.minimum is None
                 else min(a.minimum, b.minimum)
             )
+            # A repeatedly shrinking loop dimension can reach zero in later iterations.
+            if a.tensor is output and low != a.minimum:
+                low = 0
             high = (
                 None
                 if a.maximum is None or b.maximum is None
@@ -1723,7 +1726,7 @@ def _control(
     previous: (
         tuple[
             tuple[DType, ...],
-            tuple[tuple[int | None, ...] | None, ...],
+            tuple[tuple[_ShapeExpression, ...] | None, ...],
             tuple[tuple[int | None, int | None], ...],
         ]
         | None
@@ -1778,13 +1781,13 @@ def _control(
             zip(initial, body.outputs, strict=True)
         ):
             dtype = _promote(_dtype(state, value), _dtype(state, result), numeric=False)
-            start, end = state.result.tensors[value], state.result.tensors[result]
+            end = state.result.tensors[result]
             if isinstance(args, _ReduceArgs):
                 if end.shape != ():
                     raise ValueError("reducer must return scalar accumulator values")
                 shape = ()
             else:
-                shape = _joined_shape(body.parameters[index], start, end)
+                shape = _joined_shape(body.parameters[index], infos[index], end)
             joined_infos.append(
                 _TensorInfo(shape, tuple(d.maximum for d in shape), dtype)
             )
@@ -1822,7 +1825,7 @@ def _control(
             joined_ranges.append(interval)
         current = (
             tuple(joined_dtypes),
-            tuple(info.maximum_shape for info in joined_infos),
+            tuple(info.shape for info in joined_infos),
             tuple(joined_ranges),
         )
         infos, dtypes, ranges = joined_infos, joined_dtypes, joined_ranges
