@@ -59,6 +59,11 @@ class _TextRequest(BaseModel):
         return self
 
 
+class _PocketTTSRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True, str_strip_whitespace=True)
+    text: str = Field(min_length=1)
+
+
 class _ImageRequest(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
     prompt: str
@@ -71,5 +76,8 @@ class _ImageRequest(BaseModel):
 class _AudioRequest(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
     path: str
+
+
+class _WhisperRequest(_AudioRequest):
     language: str = "en"
     task: Literal["transcribe", "translate"] = "transcribe"

@@ -9,10 +9,16 @@ from typing import cast
 
 import numpy as np
 from numpy.typing import NDArray
-from pydantic import JsonValue
+from pydantic import JsonValue, ValidationError
 
 from .processing_dataclasses import Audio, TensorInputs
-from .processing_pydantic_models import _AudioRequest, _ImageRequest, _TextRequest
+from .processing_pydantic_models import (
+    _AudioRequest,
+    _ImageRequest,
+    _PocketTTSRequest,
+    _TextRequest,
+    _WhisperRequest,
+)
 from .utils import _Tokenizer, load_audio, log_mel, tokenize
 
 
@@ -92,7 +98,7 @@ def whisper(
     request = (
         value
         if isinstance(value, Audio)
-        else _AudioRequest.model_validate(
+        else _WhisperRequest.model_validate(
             {"path": value} if isinstance(value, str) else value
         )
     )
@@ -138,12 +144,13 @@ def parakeet(
 def pocket_tts(
     value: object, *, assets: Mapping[str, Path], options: Mapping[str, JsonValue]
 ) -> TensorInputs:
-    """Accept a text string and use PocketTTS's bundled SentencePiece tokenizer."""
-    request = _TextRequest.model_validate(
-        {"text": value} if isinstance(value, str) else value
-    )
-    if request.text is None or not request.text.strip():
-        raise ValueError("PocketTTS requires nonempty plain text")
+    """Accept a string or {text} and use PocketTTS's bundled SentencePiece tokenizer."""
+    try:
+        request = _PocketTTSRequest.model_validate(
+            {"text": value} if isinstance(value, str) else value
+        )
+    except ValidationError as error:
+        raise ValueError(f"PocketTTS requires nonempty plain text. {error}") from error
     prompt = " ".join(request.text.split())
     prompt = prompt[0].upper() + prompt[1:]
     core = prompt.rstrip("\"'”’)]» ")

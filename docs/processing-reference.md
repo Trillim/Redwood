@@ -43,13 +43,13 @@ Assets must contain `features` and `tokenizer`. Audio is converted to mono 16 kH
 
 ## Parakeet
 
-`preprocessing.parakeet` accepts an audio path, a path request, or `Audio`. It converts audio to mono 16 kHz and returns NeMo-style normalized log-mel features under `mel`.
+`preprocessing.parakeet` accepts an audio path, `{"path":"sample.wav"}`, or `Audio`. It rejects Whisper's `language` and `task` fields. It converts audio to mono 16 kHz and returns NeMo-style normalized log-mel features under `mel`.
 
 The graph handles prediction. Pair the supplied token-producing graph with text postprocessing and its tokenizer assets.
 
 ## PocketTTS
 
-`preprocessing.pocket_tts` accepts nonempty plain text, normalizes whitespace/capitalization and adds final punctuation when needed. It returns tokenized text under `tokens` using local tokenizer assets.
+`preprocessing.pocket_tts` accepts nonempty plain text as a string or as `{"text":"Hello"}`. It rejects `messages` and `reset`. It normalizes whitespace and capitalization, adds final punctuation when needed and returns tokenized text under `tokens` using local tokenizer assets.
 
 Add any voice features or other conditioning inputs required by the RDL through a custom preprocessor.
 
