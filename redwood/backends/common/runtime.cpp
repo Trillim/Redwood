@@ -82,18 +82,6 @@ uint8_t *slice(uint8_t *base, size_t capacity, size_t offset, size_t size) {
     return offset ? base + offset : base;
 }
 
-std::pair<const std::string *, const Json *> backing(const Runtime &runtime, const std::string &name) {
-    auto *tensor = &name;
-    for (size_t depth = 0; depth < runtime.buffer_index.size(); ++depth) {
-        const auto &record = runtime.buffer(*tensor);
-        if (record.at("storage") != "alias") {
-            return {tensor, &record};
-        }
-        tensor = &record.at("source").string();
-    }
-    throw std::invalid_argument(name + ": cyclic alias binding");
-}
-
 size_t cache_offset(Runtime &runtime, const Json &record) {
     const auto offset = record.find("byte_offset");
     return offset == nullptr ? 0 : runtime.evaluate(*offset).size();
@@ -904,6 +892,18 @@ const Json &Runtime::buffer(const std::string &name) const {
     return *buffer_index.at(name);
 }
 
+std::pair<const std::string &, const Json &> Runtime::backing(const std::string &name) const {
+    auto *tensor = &name;
+    for (size_t depth = 0; depth < buffer_index.size(); ++depth) {
+        const auto &record = buffer(*tensor);
+        if (record.at("storage") != "alias") {
+            return {*tensor, record};
+        }
+        tensor = &record.at("source").string();
+    }
+    throw std::invalid_argument(name + ": cyclic alias binding");
+}
+
 void Runtime::bind_inputs(std::vector<Input> incoming) {
     const auto &ports = base.at("inputs");
     if (incoming.size() != ports.size()) {
@@ -1028,7 +1028,7 @@ Shape Runtime::strides(const std::string &name) {
 }
 
 uint8_t *Runtime::address(const std::string &name) {
-    const auto &record = *backing(*this, name).second;
+    const auto &record = backing(name).second;
     const auto &storage = record.at("storage").string();
     if (storage == "input") {
         return inputs.at(record.at("source").string()).payload.data;
@@ -1054,7 +1054,7 @@ uint8_t *Runtime::address(const std::string &name) {
 }
 
 size_t Runtime::span(const std::string &name) {
-    const auto &record = *backing(*this, name).second;
+    const auto &record = backing(name).second;
     const auto &storage = record.at("storage").string();
     if (storage == "input") {
         return inputs.at(record.at("source").string()).payload.size;
@@ -1072,14 +1072,13 @@ size_t Runtime::span(const std::string &name) {
 }
 
 std::pair<size_t, size_t> Runtime::storage_shape(const std::string &name) {
-    const auto [tensor, root] = backing(*this, name);
-    const auto &record = *root;
+    const auto [tensor, record] = backing(name);
     const auto &storage = record.at("storage").string();
     if (storage == "cache") {
         const auto &metadata = base.at("caches").at(record.at("source").string());
         return matrix_shape(metadata.at("shape").get<Shape>());
     }
-    return matrix_shape(shape(*tensor));
+    return matrix_shape(shape(tensor));
 }
 
 View Runtime::view(const std::string &name) {

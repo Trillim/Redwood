@@ -241,6 +241,7 @@ int serve(Runtime &runtime) {
                 });
             }
             runtime.program(*runtime.active_program);
+            runtime.synchronize();
             runtime.finish_token_stream();
             for (const auto &[name, tensor] : runtime.base.at("outputs").items()) {
                 Allocation output;

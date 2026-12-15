@@ -132,6 +132,7 @@ public:
     Runtime &operator=(const Runtime &) = delete;
 
     const Json &buffer(const std::string &name) const;
+    std::pair<const std::string &, const Json &> backing(const std::string &name) const;
     void activate(const Json &plan);
     void bind_inputs(std::vector<Input> incoming);
     Shape shape(const std::string &name);
@@ -200,6 +201,7 @@ public:
     std::unordered_map<std::string, CacheCopyProfile> copy_by_cache;
 
 private:
+    void program(Json::Array::const_iterator begin, Json::Array::const_iterator end);
     void emit_tokens(const View &tokens, size_t count);
     TokenStream token_stream;
 };

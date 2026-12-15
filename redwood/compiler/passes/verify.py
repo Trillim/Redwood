@@ -119,6 +119,8 @@ def _program(
             name = instruction.get("kernel")
             if not isinstance(name, str) or name not in manifest.kernels:
                 raise ValueError("instruction references an unknown kernel")
+            if not isinstance(instruction.get("scalar_launch", False), bool):
+                raise ValueError("invalid scalar launch flag")
             kernel = manifest.kernels[name]
             inputs, outputs = (
                 _strings(instruction.get("inputs"), "inputs"),

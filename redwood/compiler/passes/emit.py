@@ -38,7 +38,7 @@ from ..kernels.native import _CAPABILITY_FLAGS
 from .cleanup import _cleanup
 from .infer import _constant_expression
 from .optimize import _observable
-from .passes_dataclasses import _Selection
+from .passes_dataclasses import _KernelMatch, _Selection
 
 
 def _parameter(
@@ -172,6 +172,38 @@ def _token_stream(graph: Graph, layout: _Layout, program: list[_JSON]) -> None:
             return
 
 
+def _scalar_launch(call: _KernelMatch, layout: _Layout) -> bool:
+    """Only speculate total scalar operations before a loop branch is resolved."""
+    if (
+        call.kernel.backend != "metal"
+        or len(call.outputs) != 1
+        or layout.buffers[call.outputs[0]].shape
+    ):
+        return False
+    if len(call.covered) == 1 and call.anchor.op in {
+        "compare",
+        "select",
+        "add",
+        "sub",
+        "cast",
+    }:
+        return True
+    if call.inputs:
+        return False
+    # A resolved dimension has no data inputs and may read only an input shape.
+    source = _source(call.outputs[0])._producer
+    values = layout.inference.tensors[call.outputs[0]].values
+    return (
+        source is not None
+        and isinstance(source.args, _GatherArgs)
+        and source.args.x._producer is not None
+        and source.args.x._producer.op == "shape"
+        and values is not None
+        and len(values) == 1
+        and values[0].op in {"const", "dimension"}
+    )
+
+
 def _program(
     region: _Region,
     layout: _Layout,
@@ -291,6 +323,7 @@ def _program(
                 {
                     "op": "call",
                     "kernel": call.kernel.name,
+                    **({"scalar_launch": True} if _scalar_launch(call, layout) else {}),
                     "effectful": any(_observable(owner) for owner in owned),
                     "inputs": tensors(call.inputs),
                     "outputs": tensors(call.outputs),

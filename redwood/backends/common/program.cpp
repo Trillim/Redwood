@@ -197,6 +197,64 @@ size_t coordinate_offset(const Shape &coordinates, const Shape &strides) {
     return offset;
 }
 
+bool arena_overlap(const Json &left, const Json &right) {
+    if (left.at("storage") != "arena" || right.at("storage") != "arena") {
+        return false;
+    }
+    size_t a = json_integer_exact(left.at("offset")).size();
+    size_t b = json_integer_exact(right.at("offset")).size();
+    return a <= b ? b - a < json_integer_exact(left.at("size")).size()
+                  : a - b < json_integer_exact(right.at("size")).size();
+}
+
+bool fixed_views(const Runtime &runtime, const Json &block) {
+    for (const auto &instruction : block) {
+        if (instruction.at("op") != "views") {
+            return false;
+        }
+        for (const auto &output : instruction.at("outputs")) {
+            const auto &shape = runtime.buffer(name_of(output)).at("shape");
+            if (!std::all_of(shape.begin(), shape.end(), integer_literal)) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+bool scalar_launch(const Runtime &runtime, const Json &instruction) {
+    if (instruction.at("op") != "call" || !instruction.value("scalar_launch", false) ||
+        instruction.value("effectful", true) || instruction.at("scratch").at("size") != 0) {
+        return false;
+    }
+    const auto native_scalar = [&](const Json &tensor) {
+        const auto &buffer = runtime.buffer(name_of(tensor));
+        const auto dtype = dtype_id(name_of(buffer.at("dtype")));
+        return buffer.at("shape").empty() && itemsize(dtype) && !redwood_float(dtype) &&
+               runtime.backing(name_of(tensor)).second.at("storage") != "cache";
+    };
+    const auto &outputs = instruction.at("outputs");
+    const auto &inputs = instruction.at("inputs");
+    if (outputs.size() != 1 || !native_scalar(outputs.at(0)) ||
+        runtime.backing(name_of(outputs.at(0))).second.at("storage") != "arena" ||
+        !std::all_of(inputs.begin(), inputs.end(), native_scalar)) {
+        return false;
+    }
+    const auto input_dimension = [&](const Json &value) {
+        return value.is_object() && value.value("op", "") == "dimension" &&
+               runtime.buffer(name_of(value.at("tensor"))).at("storage") == "input";
+    };
+    const auto *key = instruction.find("argument_key");
+    if (!key || !std::all_of(key->begin(), key->end(), input_dimension)) {
+        return false;
+    }
+    const auto &parameters = instruction.at("parameters");
+    return std::all_of(parameters.items().begin(), parameters.items().end(), [&](const auto &field) {
+        const auto &value = field.second;
+        return integer_literal(value) || (value.is_array() && value.empty()) || input_dimension(value);
+    });
+}
+
 } // namespace
 
 Integer Runtime::evaluate(const Json &value) {
@@ -496,6 +554,7 @@ void Runtime::cache_read(const Json &instruction) {
     }
     shapes[output] = std::move(dimensions);
     if (instruction.at("snapshot").get<bool>()) {
+        synchronize();
         Allocation decoded;
         View source = cache_view(name, decoded);
         uint32_t dtype = dtype_id(name_of(buffer(output).at("dtype")));
@@ -533,11 +592,34 @@ void Runtime::cache_write(const Json &instruction) {
     Allocation decoded_cache;
     Allocation decoded_source;
     View target;
-    View values;
     if (!metadata_only) {
+        if (packed) synchronize();
         target = cache_view(name, decoded_cache, true);
-        values = packed ? logical_view(source, decoded_source) : view(source);
     }
+    auto write_view = [&](const View &destination) {
+        const auto *transfer = base.find("transfer_kernel");
+        if (backend->context.metal && !packed && transfer && transfer->is_string() &&
+            backing(source).second.at("storage") == "arena" &&
+            dimensions == destination.shape && dimensions.size() <= 8 &&
+            dtype == dtype_id(name_of(buffer(source).at("dtype"))) &&
+            destination.strides == contiguous_strides(dimensions) &&
+            strides(source) == destination.strides) {
+            const auto count = elements(dimensions);
+            if (count && count <= UINT32_MAX) {
+                const auto [rows, columns] = matrix_dimensions(dimensions);
+                Json parameters = {
+                    {"count", count}, {"rank", dimensions.size()}, {"shape", dimensions}, {"strides", destination.strides},
+                    {"source_offset", 0}, {"source_rows", rows}, {"source_columns", columns},
+                    {"output_rows", rows}, {"output_columns", columns}, {"input_dtype", dtype}, {"output_dtype", dtype},
+                };
+                invoke(&instruction, name_of(*transfer), parameters, {{address(source), span(source)}},
+                       {{destination.data, destination.span}}, Json{{"size", 0}, {"offset", 0}});
+                return;
+            }
+        }
+        View values = packed ? logical_view(source, decoded_source) : view(source);
+        copy_cache(name, true, destination, values);
+    };
     auto save_packed = [&]() {
         if (packed && !metadata_only) {
             const auto [rows, columns] = matrix_dimensions(target.shape);
@@ -552,7 +634,7 @@ void Runtime::cache_write(const Json &instruction) {
             throw std::runtime_error("overwrite cache shape differs from its capacity");
         }
         if (!metadata_only) {
-            copy_cache(name, true, target, values);
+            write_view(target);
         }
         save_packed();
         return;
@@ -566,7 +648,7 @@ void Runtime::cache_write(const Json &instruction) {
     bool sliding = append && metadata.at("mode") == "sliding";
     if (end <= capacity[axis]) {
         if (!metadata_only) {
-            copy_cache(name, true, slice(target, axis, begin, end), values);
+            write_view(slice(target, axis, begin, end));
         }
         save_packed();
         lengths.at(name) = end;
@@ -576,6 +658,7 @@ void Runtime::cache_write(const Json &instruction) {
         throw std::runtime_error("cache capacity exceeded");
     }
     if (!metadata_only) {
+        View values = packed ? logical_view(source, decoded_source) : view(source);
         Shape combined_shape = capacity;
         combined_shape[axis] = end;
         size_t bytes = byte_count(Wide{elements(combined_shape)} * itemsize(target.dtype));
@@ -667,6 +750,7 @@ void Runtime::reduce(const Json &instruction) {
                 scalar_copy(values[index], parameters[count + index], transfer, offset);
             }
             program(instruction.at("program"));
+            synchronize();
             // Identity carries can alias other result slots, so capture the full tuple first.
             for (size_t index = 0; index < count; ++index) {
                 std::memcpy(snapshots[index].data(), address(results[index]), widths[index]);
@@ -685,7 +769,12 @@ void Runtime::reduce(const Json &instruction) {
 }
 
 void Runtime::program(const Json &instructions) {
-    for (const auto &instruction : instructions) {
+    program(instructions.begin(), instructions.end());
+}
+
+void Runtime::program(Json::Array::const_iterator begin, Json::Array::const_iterator end) {
+    for (auto position = begin; position != end; ++position) {
+        const auto &instruction = *position;
         uint64_t started = 0;
         uint64_t previous_instruction_ns = 0;
         if (profile) {
@@ -694,7 +783,6 @@ void Runtime::program(const Json &instructions) {
         }
         const auto &op = name_of(instruction.at("op"));
         if (op != "call") {
-            synchronize();
             check_cancelled();
         }
         if (op != "guard") {
@@ -739,23 +827,57 @@ void Runtime::program(const Json &instructions) {
         } else if (op == "while") {
             const auto &condition = instruction.at("condition");
             const auto &body = instruction.at("body");
+            const auto &copies = condition.at("copies");
+            const auto &predicate = condition.at("program");
+            const auto &body_copies = body.at("copies");
+            const auto &code = body.at("program");
+            const auto &result = condition.at("result");
+            auto prefix_end = code.begin();
+            const bool batch = backend->context.metal && instruction.contains("token_stream") &&
+                !profile && probe_outputs.empty() && fixed_views(*this, copies) &&
+                std::all_of(predicate.begin(), predicate.end(),
+                            [&](const Json &item) { return scalar_launch(*this, item); });
+            if (batch && fixed_views(*this, body_copies)) {
+                const auto &carry = instruction.at("outputs");
+                const auto &while_result = backing(name_of(result)).second;
+                const auto eligible = [&](const Json &item) {
+                    if (!scalar_launch(*this, item)) {
+                        return false;
+                    }
+                    const auto &write = backing(name_of(item.at("outputs").at(0))).second;
+                    return !arena_overlap(write, while_result) &&
+                        std::none_of(carry.begin(), carry.end(), [&](const Json &tensor) {
+                            return arena_overlap(write, backing(name_of(tensor)).second);
+                        });
+                };
+                auto first_branch = std::find_if_not(code.begin(), code.end(), eligible);
+                if (first_branch != code.end() && first_branch->at("op") == "if") {
+                    prefix_end = first_branch;
+                }
+            }
             program(instruction.at("initial_copies"));
-            emit_loop_tokens(instruction);
             const Integer maximum = json_integer_exact(instruction.at("maximum_iterations"));
             for (Integer iteration = 0; iteration <= maximum; iteration = iteration + 1) {
                 check_cancelled();
-                program(condition.at("copies"));
-                program(condition.at("program"));
-                if (!truth(name_of(condition.at("result")))) {
+                if (!batch) emit_loop_tokens(instruction);
+                program(copies);
+                program(predicate);
+                // The next iteration's scalar predicates can finish with the streamed token.
+                const bool queued_prefix = prefix_end != code.begin() && iteration < maximum;
+                if (queued_prefix) {
+                    program(body_copies);
+                    program(code.begin(), prefix_end);
+                }
+                if (batch) emit_loop_tokens(instruction);
+                if (!truth(name_of(result))) {
                     break;
                 }
                 if (iteration == maximum) {
                     throw std::runtime_error("compiled loop iteration bound exceeded");
                 }
-                program(body.at("copies"));
-                program(body.at("program"));
+                if (!queued_prefix) program(body_copies);
+                program(queued_prefix ? prefix_end : code.begin(), code.end());
                 program(body.at("updates"));
-                emit_loop_tokens(instruction);
             }
         } else if (op == "reduce") {
             reduce(instruction);
@@ -781,7 +903,6 @@ void Runtime::program(const Json &instructions) {
             }
         }
     }
-    synchronize();
     check_cancelled();
 }
 
