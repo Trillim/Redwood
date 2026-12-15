@@ -1,16 +1,18 @@
 #include "common.h"
 #include <arm_neon.h>
-#include <stdlib.h>
 
-typedef struct RoutedQ8 RoutedQ8;
+enum { ROUTES_PER_TILE = 4, Q8_GROUP = 32, Q8_MAX_WIDTH = 8192, Q8_MAX_BYTES = 8 * 1024 * 1024 };
+
+typedef struct {
+    int8_t values[Q8_GROUP];
+    float scale;
+} RoutedQ8;
 
 typedef struct {
     size_t tokens, routes, experts, n, k;
     size_t a_token_stride, a_route_stride, index_token_stride, index_route_stride;
     uint32_t a_dtype;
 } Parameters;
-
-enum { ROUTES_PER_TILE = 4 };
 
 typedef struct {
     void *output;
@@ -54,6 +56,17 @@ static RedwoodStatus requirements(const void *parameters, size_t *inputs, size_t
     inputs[2] = index_span * sizeof(int64_t);
     outputs[0] = slots * p->n * sizeof(float);
     *scratch = (2 * (p->experts + 1) + slots) * sizeof(size_t);
+    if (p->n >= 16) {
+        // Larger shapes fall back to FP32, but smaller requests can use the entire Q8 budget.
+        size_t rows = (p->a_token_stride ? p->tokens : 1) * (p->a_route_stride ? p->routes : 1);
+        size_t groups = (p->k < Q8_MAX_WIDTH ? p->k : Q8_MAX_WIDTH) / Q8_GROUP;
+        size_t limit = Q8_MAX_BYTES / sizeof(RoutedQ8);
+        size_t count = rows > limit / groups ? limit : rows * groups;
+        if (count > (SIZE_MAX - *scratch) / sizeof(RoutedQ8)) {
+            return REDWOOD_ERROR;
+        }
+        *scratch += count * sizeof(RoutedQ8);
+    }
     return REDWOOD_OK;
 }
 
@@ -274,13 +287,6 @@ static inline __attribute__((always_inline)) RedwoodStatus project_fp32(
     }
     return REDWOOD_OK;
 }
-
-enum { Q8_GROUP = 32, Q8_MAX_WIDTH = 8192, Q8_MAX_BYTES = 8 * 1024 * 1024 };
-
-struct RoutedQ8 {
-    int8_t values[Q8_GROUP];
-    float scale;
-};
 
 __asm__(
     ".irp reg,0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31\n"
@@ -546,19 +552,13 @@ static RedwoodStatus project(void *opaque, size_t tile, size_t worker) {
     return project_fp32(task, expert, first, end, slots, activation, count, ROUTES_PER_TILE, 2);
 }
 
-static __attribute__((noinline)) RedwoodStatus try_routed_int8(Task *task, bool *handled) {
+static RedwoodStatus try_routed_int8(Task *task, RoutedQ8 *quantized, bool *handled) {
     const Parameters *p = task->p;
     size_t groups = p->k / Q8_GROUP;
     size_t token_rows = p->a_token_stride == 0 ? 1 : p->tokens;
     size_t route_rows = p->a_route_stride == 0 ? 1 : p->routes;
     size_t max_groups = Q8_MAX_BYTES / sizeof(RoutedQ8);
     if (token_rows > max_groups / route_rows / groups) {
-        return REDWOOD_OK;
-    }
-    size_t total = token_rows * route_rows * groups;
-    RoutedQ8 local[512];
-    RoutedQ8 *quantized = total <= sizeof(local) / sizeof(local[0]) ? local : malloc(total * sizeof(*quantized));
-    if (quantized == NULL) {
         return REDWOOD_OK;
     }
     size_t a_size = redwood_itemsize(p->a_dtype);
@@ -595,9 +595,6 @@ static __attribute__((noinline)) RedwoodStatus try_routed_int8(Task *task, bool 
         status = pool->run(pool->context, task->tiles[p->experts] * task->column_tiles, project, task);
         task->quantized = NULL;
     }
-    if (quantized != local) {
-        free(quantized);
-    }
     return status;
 }
 
@@ -633,7 +630,7 @@ REDWOOD_KERNEL RedwoodStatus redwood_neon_routed_matmul_dotprod(
     Task task = {outputs[0], inputs[0], codes, scales, p, context, offsets, tiles, slots, columns, column_tiles, NULL, false};
     if (p->n >= 16 && p->k <= Q8_MAX_WIDTH && default_fpcr()) {
         bool handled = false;
-        status = try_routed_int8(&task, &handled);
+        status = try_routed_int8(&task, (RoutedQ8 *)(slots + p->tokens * p->routes), &handled);
         if (status != REDWOOD_OK || handled) {
             return status;
         }
