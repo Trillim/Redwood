@@ -7,8 +7,8 @@ from pathlib import Path
 from pydantic import BaseModel, ConfigDict, Field, ValidationInfo, field_validator
 
 from .bench.bench_dataclasses import _BenchmarkLevel
-from .kernels.build import _host_backend
 from .kernels.kernel_dataclasses import _Backend
+from .toolchain import _host_backend
 
 
 class _CompileRequest(BaseModel):

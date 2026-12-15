@@ -94,7 +94,7 @@ class Model[Input, Output]:
         self._cancelled = Event()
         self._closed = False
         self._running = False
-        self._runtime = Runtime(directory, threads=threads)
+        self._runtime = Runtime._from_manifest(directory, manifest, threads=threads)
 
     @property
     def supports_text_streaming(self) -> bool:

@@ -766,10 +766,7 @@ Runtime::Runtime(
             throw std::invalid_argument("weight bundle data_start disagrees with header");
         }
 
-        auto capabilities = redwood_features();
-        if (base.at("backend") == "scalar") {
-            capabilities &= REDWOOD_CAP_LIBM | REDWOOD_CAP_PLATFORM_BLAS;
-        }
+        const auto capabilities = redwood_features();
 
         std::unordered_map<std::string, void *> kernel_libraries;
         libraries.reserve(base.at("kernels").size());

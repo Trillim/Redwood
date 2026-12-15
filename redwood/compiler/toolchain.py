@@ -8,15 +8,49 @@ import shutil
 import subprocess
 import sys
 from pathlib import Path
+from typing import TYPE_CHECKING, Literal
+
+if TYPE_CHECKING:
+    from .kernels.kernel_dataclasses import _Backend
 
 # Apple Clang otherwise emits instructions from the host CPU even with -march=armv8-a.
 _ARM_BASELINE = "-mcpu=generic" if sys.platform == "darwin" else "-march=armv8-a"
 _ARCH_FLAGS = {
     "x86_64": ("-march=x86-64",),
-    "amd64": ("-march=x86-64",),
     "aarch64": (_ARM_BASELINE,),
-    "arm64": (_ARM_BASELINE,),
 }
+
+
+def _architecture() -> Literal["x86_64", "i686", "aarch64"] | None:
+    machine = platform.machine().lower()
+    if machine in {"x86_64", "amd64"}:
+        return "x86_64"
+    if machine in {"x86", "i386", "i686"}:
+        return "i686"
+    if machine in {"arm64", "aarch64"}:
+        return "aarch64"
+    return None
+
+
+def _host_backend() -> _Backend:
+    architecture = _architecture()
+    if architecture in {"x86_64", "i686"}:
+        return "x86"
+    if architecture == "aarch64":
+        return "neon"
+    return "scalar"
+
+
+def _require_backend(backend: _Backend) -> None:
+    if backend == "scalar":
+        return
+    host = _host_backend()
+    if backend == "x86" and host != "x86":
+        raise ValueError("x86 backend requires an x86 device")
+    if backend == "neon" and host != "neon":
+        raise ValueError("ARM backend requires an ARM64 device")
+    if backend == "metal" and (sys.platform != "darwin" or host != "neon"):
+        raise ValueError("Metal requires an Apple Silicon Mac")
 
 
 def _native_compilers(driver: str) -> list[tuple[str, ...]]:
@@ -39,6 +73,7 @@ def _native_compilers(driver: str) -> list[tuple[str, ...]]:
 
 
 def _compilers(*, cxx: bool = False) -> tuple[tuple[str, ...], ...]:
+    architecture = _architecture()
     variable = "CXX" if cxx else "CC"
     override = os.environ.get(variable)
     commands: list[tuple[str, ...]]
@@ -69,19 +104,9 @@ def _compilers(*, cxx: bool = False) -> tuple[tuple[str, ...], ...]:
             (aliases if b"clang" in version.lower() else genuine_gcc).append(command)
         commands = [("zig", "c++" if cxx else "cc"), *genuine_gcc, *clang, *aliases]
         if sys.platform == "win32":
-            machine = platform.machine().lower()
-            target = {
-                "amd64": "x86_64",
-                "x86_64": "x86_64",
-                "aarch64": "aarch64",
-                "arm64": "aarch64",
-                "i386": "i686",
-                "i686": "i686",
-                "x86": "i686",
-            }.get(machine)
             driver = "g++" if cxx else "gcc"
-            if target is not None:
-                commands.append((f"{target}-w64-mingw32-{driver}",))
+            if architecture is not None:
+                commands.append((f"{architecture}-w64-mingw32-{driver}",))
             commands.append((f"mingw32-{driver}",))
     result: list[tuple[str, ...]] = []
     seen: set[tuple[str, ...]] = set()
@@ -96,7 +121,7 @@ def _compilers(*, cxx: bool = False) -> tuple[tuple[str, ...], ...]:
         flags = (
             ("-mcpu=baseline",)
             if Path(executable).stem.lower() == "zig"
-            else _ARCH_FLAGS.get(platform.machine().lower(), ())
+            else _ARCH_FLAGS.get(architecture, ())
         )
         result.append((executable, *command[1:], *flags))
     if not result:

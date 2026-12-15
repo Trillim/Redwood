@@ -10,6 +10,7 @@ import numpy as np
 from numpy.typing import NDArray
 from pydantic import JsonValue
 
+from ..compiler.artifacts.artifact_pydantic_models import _ExecutableManifest
 from ..compiler.passes.verify import _verify
 from .runtime_dataclasses import TensorSpec, TokenEvent
 from .runtime_pydantic_models import _RunRequest
@@ -19,14 +20,25 @@ class Runtime:
     """Run a compiled model with persistent caches and independently owned outputs."""
 
     def __init__(self, directory: str | Path, *, threads: int | None = None) -> None:
+        self._initialize(Path(directory).expanduser().resolve(), threads, None)
+
+    @classmethod
+    def _from_manifest(
+        cls, directory: Path, manifest: _ExecutableManifest, *, threads: int | None
+    ) -> Self:
+        runtime = cls.__new__(cls)
+        runtime._initialize(directory, threads, manifest)
+        return runtime
+
+    def _initialize(
+        self, directory: Path, threads: int | None, manifest: _ExecutableManifest | None
+    ) -> None:
         from .executor import _Worker
 
         self._lock = RLock()
         self._running = False
-        request = _RunRequest(
-            directory=Path(directory).expanduser().resolve(), threads=threads
-        )
-        manifest = _verify(request.directory)
+        request = _RunRequest(directory=directory, threads=threads)
+        manifest = _verify(request.directory, manifest)
         self._backend = _Worker(request.directory, manifest, request.threads)
 
     @property

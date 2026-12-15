@@ -476,10 +476,13 @@ def _verify_plan(
         raise ValueError("model output is not produced by the program")
 
 
-def _verify(directory: Path) -> _ExecutableManifest:
-    manifest = _ExecutableManifest.model_validate_json(
-        (directory / "executable.json").read_bytes()
-    )
+def _verify(
+    directory: Path, manifest: _ExecutableManifest | None = None
+) -> _ExecutableManifest:
+    if manifest is None:
+        manifest = _ExecutableManifest.model_validate_json(
+            (directory / "executable.json").read_bytes()
+        )
     weights = _read_manifest(directory / manifest.weights)
     constant_size = (directory / manifest.constants).stat().st_size
     _verify_plan(manifest, directory, weights, constant_size)

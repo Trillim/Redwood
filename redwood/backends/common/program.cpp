@@ -5,10 +5,6 @@
 #include <cstring>
 #include <limits>
 
-#if defined(__ARM_NEON)
-#include <arm_neon.h>
-#endif
-
 namespace redwood {
 namespace {
 
@@ -113,7 +109,6 @@ View broadcast_source(const View &source, const Shape &target) {
     return {source.data, target, std::move(strides), source.dtype, source.span};
 }
 
-#if defined(__ARM_NEON)
 bool interleaved_three_channels(const View &view) {
     return view.strides[0] == 3 && view.strides[1] == 1;
 }
@@ -129,36 +124,22 @@ void copy_three_channels(const Runtime &runtime, const View &destination, const 
     const View &planar = ToInterleaved ? source : destination;
     const auto rows = static_cast<size_t>(planar.shape[0]);
     const auto plane_stride = static_cast<size_t>(planar.strides[1]) * width;
+    const auto *const src = source.data;
+    auto *const dst = destination.data;
     for (size_t row = 0; row < rows;) {
         runtime.check_cancelled();
         const size_t end = row + std::min(rows - row, rows_per_chunk);
-        for (; end - row >= 4; row += 4) {
-            const size_t offset = row * width;
-            if constexpr (ToInterleaved) {
-                uint32x4x3_t block;
-                block.val[0] = vreinterpretq_u32_u8(vld1q_u8(source.data + offset));
-                block.val[1] = vreinterpretq_u32_u8(vld1q_u8(source.data + offset + plane_stride));
-                block.val[2] = vreinterpretq_u32_u8(vld1q_u8(source.data + offset + 2 * plane_stride));
-                vst3q_u32(reinterpret_cast<uint32_t *>(destination.data + 3 * offset), block);
-            } else {
-                const auto block = vld3q_u32(reinterpret_cast<const uint32_t *>(source.data + 3 * offset));
-                vst1q_u8(destination.data + offset, vreinterpretq_u8_u32(block.val[0]));
-                vst1q_u8(destination.data + offset + plane_stride, vreinterpretq_u8_u32(block.val[1]));
-                vst1q_u8(destination.data + offset + 2 * plane_stride, vreinterpretq_u8_u32(block.val[2]));
-            }
-        }
         for (; row < end; ++row) {
             for (size_t channel = 0; channel < 3; ++channel) {
                 const size_t planar_offset = row * width + channel * plane_stride;
                 const size_t interleaved_offset = (row * 3 + channel) * width;
                 const size_t source_offset = ToInterleaved ? planar_offset : interleaved_offset;
                 const size_t destination_offset = ToInterleaved ? interleaved_offset : planar_offset;
-                std::memcpy(destination.data + destination_offset, source.data + source_offset, width);
+                std::memcpy(dst + destination_offset, src + source_offset, width);
             }
         }
     }
 }
-#endif
 
 View slice(View view, size_t axis, int64_t begin, int64_t end) {
     if (begin < 0 || end < begin || end > view.shape.at(axis)) {
@@ -388,10 +369,7 @@ void Runtime::copy_view(const View &destination, const View &original) {
         return;
     }
 
-#if defined(__ARM_NEON)
-    if (width == sizeof(uint32_t) && destination.shape.size() == 2 &&
-        destination.shape[0] >= 4 && destination.shape[1] == 3 &&
-        (target | origin) % alignof(uint32_t) == 0) {
+    if (width == sizeof(uint32_t) && destination.shape.size() == 2 && destination.shape[1] == 3) {
         if (interleaved_three_channels(destination) && planar_three_channels(source)) {
             copy_three_channels<true>(*this, destination, source);
             host_copy_bytes += logical_bytes;
@@ -403,7 +381,6 @@ void Runtime::copy_view(const View &destination, const View &original) {
             return;
         }
     }
-#endif
 
     size_t prefix = destination.shape.size();
     size_t block = 1;

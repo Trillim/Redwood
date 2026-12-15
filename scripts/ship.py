@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import os
-import platform
 import shutil
 import subprocess
 import sys
@@ -24,6 +23,7 @@ from redwood.compiler.kernels.build import (
     _run,
 )
 from redwood.compiler.kernels.kernel_pydantic_models import _KernelIndex
+from redwood.compiler.toolchain import _architecture
 
 TARGETS = {
     "linux-x86_64": ("x86_64-linux-gnu.2.28", "manylinux_2_28_x86_64", "x86"),
@@ -272,11 +272,7 @@ def main() -> None:
             wheels.append(wheel)
             print(f"Built {wheel}", flush=True)
 
-    host = (
-        "macos-arm64"
-        if platform.machine().lower() in {"arm64", "aarch64"}
-        else "macos-x86_64"
-    )
+    host = "macos-arm64" if _architecture() == "aarch64" else "macos-x86_64"
     subprocess.run(
         ["uv", "run", "task", "check"],
         check=True,

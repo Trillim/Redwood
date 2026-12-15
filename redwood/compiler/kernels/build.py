@@ -3,7 +3,6 @@ from __future__ import annotations
 import ctypes as c
 import json
 import os
-import platform
 import re
 import shutil
 import signal
@@ -15,7 +14,7 @@ from contextlib import ExitStack, contextmanager
 from pathlib import Path
 
 from ... import _VERSION_ROOT
-from ..toolchain import _compilers
+from ..toolchain import _compilers, _host_backend, _require_backend
 from .kernel_dataclasses import _Backend
 from .kernel_pydantic_models import _KernelIndex, _KernelRequest
 from .native import _CAPABILITY_FLAGS, _load_library, _read_capabilities, _read_schema
@@ -106,15 +105,6 @@ def _run(
                         pass
                     process.wait()
             raise
-
-
-def _host_backend() -> _Backend:
-    machine = platform.machine().lower()
-    if machine in {"x86_64", "amd64", "i386", "i686"}:
-        return "x86"
-    if machine in {"aarch64", "arm64", "armv7l", "armv8l"}:
-        return "neon"
-    return "scalar"
 
 
 def _kernel_symbol(source: Path, assembly: bytes, *, leading_underscore: bool) -> str:
@@ -236,13 +226,7 @@ def _build_backend(
     *,
     builtin: bool = False,
 ) -> Path:
-    if backend == "metal":
-        if sys.platform != "darwin" or _host_backend() != "neon":
-            raise ValueError("Metal kernels require an Apple Silicon Mac")
-    elif backend != "scalar" and backend != _host_backend():
-        raise ValueError(
-            f"cannot build {backend} kernels on a {platform.machine()} host"
-        )
+    _require_backend(backend)
     if not sources:
         raise ValueError(f"no kernel sources for {backend}")
     parent = _VERSION_ROOT / "kernels"

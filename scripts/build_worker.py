@@ -15,11 +15,8 @@ def main() -> None:
     backend = parser.parse_args().backend
     sys.path.insert(0, str(root.parent))
     from redwood import _VERSION_ROOT
-    from redwood.compiler.kernels.build import _backend_sources, _host_backend
-    from redwood.compiler.toolchain import _compilers
-
-    if backend == "metal" and (sys.platform != "darwin" or _host_backend() != "neon"):
-        raise SystemExit("Metal requires an Apple Silicon Mac")
+    from redwood.compiler.kernels.build import _backend_sources
+    from redwood.compiler.toolchain import _compilers, _require_backend
 
     flags = [
         "-O3",
@@ -37,8 +34,12 @@ def main() -> None:
     output.parent.mkdir(parents=True, exist_ok=True)
     failures: list[str] = []
     try:
-        compilers = (("clang++",),) if backend == "metal" else _compilers(cxx=True)
-    except RuntimeError as error:
+        if backend == "metal":
+            _require_backend("metal")
+            compilers = (("clang++",),)
+        else:
+            compilers = _compilers(cxx=True)
+    except (RuntimeError, ValueError) as error:
         raise SystemExit(str(error)) from None
     status = 1
     for compiler in compilers:

@@ -318,7 +318,11 @@ def test_final_text_callback_blocks_reentry_and_closes_on_failure(
             self.closed = True
 
     worker = ScriptedRuntime()
-    monkeypatch.setattr(model_module, "Runtime", lambda directory, *, threads: worker)
+    monkeypatch.setattr(
+        model_module.Runtime,
+        "_from_manifest",
+        lambda directory, manifest, *, threads: worker,
+    )
     preprocessed: list[str] = []
 
     def preprocess(value: str) -> TensorInputs:

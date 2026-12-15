@@ -41,7 +41,7 @@ void Runtime::begin_token_stream(TokenSink sink) {
             return;
         }
         const auto bits = itemsize(dtype) * 8 - !redwood_unsigned(dtype);
-        if (vector.at("maximum_shape").at(0).get<uint64_t>() >= (UINT64_MAX >> (64 - bits))) {
+        if (vector.at("maximum_shape").at(0).get<uint64_t>() > (UINT64_MAX >> (64 - bits))) {
             return;
         }
         token_stream.loop = &loop;

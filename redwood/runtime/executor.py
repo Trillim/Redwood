@@ -1,8 +1,8 @@
 from __future__ import annotations
 
+import ctypes as c
 import json
 import os
-import platform
 import signal
 import struct
 import subprocess
@@ -14,7 +14,7 @@ from pathlib import Path
 from threading import Event, RLock, Thread, Timer, current_thread, main_thread
 from types import FrameType
 from typing import cast
-from weakref import ReferenceType, WeakSet, finalize, ref
+from weakref import ReferenceType, finalize, ref
 
 import numpy as np
 from numpy.typing import NDArray
@@ -23,6 +23,7 @@ from pydantic import JsonValue, ValidationError
 from .. import _VERSION_ROOT
 from ..compiler.artifacts.artifact_pydantic_models import _ExecutableManifest
 from ..compiler.dtype import _NATIVE_DTYPES, _QUANTIZED_DTYPES, _encode
+from ..compiler.toolchain import _require_backend
 from .errors import BusyError, CancelledError, ExecutionError
 from .runtime_dataclasses import TokenEvent
 from .runtime_pydantic_models import _Response
@@ -35,7 +36,7 @@ _CLOSE_GRACE = 0.2
 
 _execution = RLock()
 _active: ReferenceType[_Worker] | None = None
-_sessions: WeakSet[_Worker] = WeakSet()
+_sessions: set[subprocess.Popen[bytes]] = set()
 _handlers: dict[int, int | Callable[[int, FrameType | None], object] | None] = {}
 
 
@@ -70,8 +71,8 @@ def _relay_signal(signum: int, frame: FrameType | None) -> None:
         signal.raise_signal(signum)
 
 
-def _register_signals(session: _Worker) -> None:
-    _sessions.add(session)
+def _register_signals(process: subprocess.Popen[bytes]) -> None:
+    _sessions.add(process)
     if current_thread() is not main_thread():
         return
     for signum in (signal.SIGINT, signal.SIGTERM):
@@ -81,14 +82,34 @@ def _register_signals(session: _Worker) -> None:
             signal.signal(signum, _relay_signal)
 
 
-def _unregister_signals(session: _Worker) -> None:
-    _sessions.discard(session)
-    if _sessions or current_thread() is not main_thread():
+def _restore_signals() -> None:
+    if _sessions:
         return
     for signum, previous in _handlers.items():
         if signal.getsignal(signum) is _relay_signal:
             signal.signal(signum, previous)
     _handlers.clear()
+
+
+@c.CFUNCTYPE(c.c_int, c.c_void_p)
+def _restore_on_main_thread(_: int | None) -> int:
+    _restore_signals()
+    return 0
+
+
+def _unregister_signals(process: subprocess.Popen[bytes]) -> None:
+    _sessions.discard(process)
+    if _sessions or not _handlers:
+        return
+    if current_thread() is main_thread():
+        _restore_signals()
+        return
+    # Only the main thread can change handlers. Recheck for new sessions there.
+    pending = c.pythonapi["Py_AddPendingCall"]
+    pending.argtypes = [type(_restore_on_main_thread), c.c_void_p]
+    pending.restype = c.c_int
+    if pending(_restore_on_main_thread, None) != 0:
+        raise RuntimeError("could not schedule signal handler restoration")
 
 
 def _wait_for_worker(process: subprocess.Popen[bytes], timeout: float) -> None:
@@ -109,6 +130,7 @@ def _close_worker(process: subprocess.Popen[bytes]) -> None:
         _wait_for_worker(process, _CLOSE_GRACE)
     finally:
         process.stdout.close()
+        _unregister_signals(process)
 
 
 class _Worker:
@@ -125,21 +147,7 @@ class _Worker:
         threads = manifest.threads if threads is None else threads
         if not 1 <= threads <= 65536:
             raise ValueError("threads must be between 1 and 65536")
-        machine = platform.machine().lower()
-        if manifest.backend == "x86" and machine not in {
-            "x86_64",
-            "amd64",
-            "i386",
-            "i686",
-            "x86",
-        }:
-            raise ValueError("x86 backend requires an x86 device")
-        if manifest.backend == "neon" and machine not in {"aarch64", "arm64"}:
-            raise ValueError("ARM backend requires an ARM64 device")
-        if manifest.backend == "metal" and (
-            sys.platform != "darwin" or machine not in {"aarch64", "arm64"}
-        ):
-            raise ValueError("Metal requires an Apple Silicon Mac")
+        _require_backend(manifest.backend)
 
         self.manifest = manifest
         self.last_stats: dict[str, JsonValue] = {}
@@ -179,7 +187,7 @@ class _Worker:
         self._stdout = cast(FileIO, self._process.stdout)
         self._finish = finalize(self, _close_worker, self._process)
         self._await_ready()
-        _register_signals(self)
+        _register_signals(self._process)
 
     def check_open(self) -> None:
         if not self._finish.alive:
@@ -521,4 +529,3 @@ class _Worker:
         finally:
             self._finish()
             self._inputs.clear()
-            _unregister_signals(self)

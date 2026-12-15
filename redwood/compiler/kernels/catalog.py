@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import ctypes as c
-import sys
 from collections.abc import Callable
 from functools import cache
 from pathlib import Path
@@ -9,7 +8,8 @@ from typing import cast
 
 from ... import _VERSION_ROOT
 from ...rdl.core.core_dataclasses import _TensorTuple
-from .build import _build_harness, _host_backend, _locked
+from ..toolchain import _require_backend
+from .build import _build_harness, _locked
 from .kernel_dataclasses import (
     _Backend,
     _Kernel,
@@ -29,11 +29,7 @@ _LIBRARIES: dict[tuple[Path, int, int, int], c.CDLL] = {}
 
 @cache
 def _available_capabilities(backend: _Backend) -> int:
-    if backend == "metal":
-        if sys.platform != "darwin" or _host_backend() != "neon":
-            return 0
-    elif backend != "scalar" and backend != _host_backend():
-        return 0
+    _require_backend(backend)
     with _build_harness("metal" if backend == "metal" else "cpu") as path:
         return _read_features(_load_library(path), backend)
 
@@ -41,6 +37,7 @@ def _available_capabilities(backend: _Backend) -> int:
 def _discover(backends: tuple[_Backend, ...] = ("scalar",)) -> tuple[_Kernel, ...]:
     result: list[_Kernel] = []
     for backend in backends:
+        _require_backend(backend)
         directory = _VERSION_ROOT / "kernels" / backend
         directory = directory.resolve()
         missing = (
