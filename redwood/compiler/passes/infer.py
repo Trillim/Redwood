@@ -289,7 +289,8 @@ def _expression(op: _ShapeOperation, *args: _ShapeExpression) -> _ShapeExpressio
     return _ShapeExpression(op, (left, right), minimum=low, maximum=high)
 
 
-_FLOATS = {"fp16", "bf16", "fp32"}
+_EXACT_INTEGER_LIMIT = {"fp16": 1 << 11, "bf16": 1 << 8, "fp32": 1 << 24}
+_FLOATS = _EXACT_INTEGER_LIMIT.keys()
 _INTEGERS = {"int8", "uint8", "int16", "uint16", "int32", "uint32", "int64", "uint64"}
 
 
@@ -397,6 +398,9 @@ def _store(
     values: tuple[_ShapeExpression, ...] | None = None,
     value_range: tuple[int | None, int | None] | None = None,
 ) -> _TensorInfo:
+    # Flat elementwise facts are valid only if they cover the broadcast result.
+    if values is not None and shape and _product(shape).value != len(values):
+        values = None
     if value_range is None and values:
         lower_bounds = [value.minimum for value in values]
         upper_bounds = [value.maximum for value in values]
@@ -430,6 +434,17 @@ def _store(
                 )
                 for index, value in enumerate(values)
             )
+    elif value_range is not None:
+        # Rounding a bound outwards can invalidate a later integer comparison.
+        limit = _EXACT_INTEGER_LIMIT.get(dtype) if dtype is not None else None
+        low, high = value_range
+        if (
+            limit is None
+            or low is None
+            or high is None
+            or not -limit <= low <= high <= limit
+        ):
+            value_range = None
     if value_range is not None:
         state.result.value_ranges[tensor] = value_range
     else:
@@ -1593,53 +1608,49 @@ def _operators(region: _Region) -> list[tuple[_Region, _Operator]]:
 
 def _reduction_ranges(
     state: _InferenceState,
-    operator: _Operator,
+    body: _Region,
     args: _ReduceArgs,
-    ranges: list[tuple[int | None, int | None]],
-    unstable: set[int],
+    count: int | None,
 ) -> list[tuple[int | None, int | None]]:
-    source = _shape(state, args.values[0])
-    axes = {axis % len(source) for axis in args.axes} if source else set()
-    count = _product(
-        tuple(value for axis, value in enumerate(source) if axis in axes)
-    ).maximum
-    body = operator.regions[0]
-    for index, (parameter, output) in enumerate(zip(body.parameters, body.outputs)):
-        if index >= len(args.initial):
-            break
-        values = state.result.tensors[output].values
-        offset = None
-        if values is not None and len(values) == 1 and values[0].op in {"add", "sub"}:
-            left, right = values[0].args
-            if left.op == "scalar" and left.tensor is parameter:
-                offset = (
-                    right
-                    if values[0].op == "add"
-                    else _expression("mul", _constant_expression(-1), right)
-                )
-            elif (
-                values[0].op == "add"
-                and right.op == "scalar"
-                and right.tensor is parameter
-            ):
-                offset = left
-        initial_low, initial_high = _range(state, args.initial[index])
+    ranges = []
+    for index, (initial, output) in enumerate(
+        zip(args.initial, body.outputs, strict=True)
+    ):
+        low, high = _range(state, initial)
         if count == 0:
-            ranges[index] = initial_low, initial_high
-        elif (
-            offset is not None
-            and count is not None
-            and offset.minimum is not None
-            and offset.maximum is not None
-            and initial_low is not None
-            and initial_high is not None
+            ranges.append((low, high))
+            continue
+        interval = _join_range((low, high), _range(state, output))
+        # Bound a running sum from its increment, even if the accumulator itself
+        # needed the full integer range when checking the reducer body.
+        node = output._producer
+        if (
+            count is not None
+            and low is not None
+            and high is not None
+            and _integer(_dtype(state, output))
+            and node is not None
+            and isinstance(node.args, _BinaryArgs)
+            and node.op in {"add", "sub"}
         ):
-            ranges[index] = (
-                initial_low + min(0, count * offset.minimum),
-                initial_high + max(0, count * offset.maximum),
-            )
-        elif index in unstable:
-            ranges[index] = _type_range(_dtype(state, output)) or (None, None)
+            parameter = body.parameters[index]
+            step = None
+            if node.args.a is parameter and isinstance(node.args.b, (int, Tensor)):
+                step = _scalar(state, node.args.b)
+                if node.op == "sub":
+                    step = _expression("sub", _constant_expression(0), step)
+            elif node.op == "add" and node.args.b is parameter:
+                step = _scalar(state, node.args.a)
+            if (
+                step is not None
+                and step.minimum is not None
+                and step.maximum is not None
+            ):
+                interval = (
+                    low + min(0, count * step.minimum),
+                    high + max(0, count * step.maximum),
+                )
+        ranges.append(interval)
     return ranges
 
 
@@ -1708,7 +1719,6 @@ def _control(
     ranges = [_range(state, value) for value in initial]
     guards: dict[int, tuple[int | None, int | None]] = {}
     known_iterations: int | None = None
-    unstable_ranges: set[int] = set()
     previous: (
         tuple[
             tuple[DType, ...],
@@ -1815,20 +1825,20 @@ def _control(
             tuple(joined_ranges),
         )
         infos, dtypes, ranges = joined_infos, joined_dtypes, joined_ranges
+        if current == previous:
+            break
         if (
-            current == previous
-            or isinstance(args, _ReduceArgs)
+            isinstance(args, _ReduceArgs)
             and previous is not None
             and current[:2] == previous[:2]
         ):
-            if isinstance(args, _ReduceArgs) and previous is not None:
-                unstable_ranges = {
-                    index
-                    for index, (a, b) in enumerate(
-                        zip(current[2], previous[2], strict=True)
-                    )
-                    if a != b
-                }
+            # Accumulators may depend on one another. Recheck the entire reducer
+            # without assuming that its first two iterations bound later ones.
+            for parameter, dtype in zip(
+                body.parameters[: len(initial)], dtypes, strict=True
+            ):
+                _store(state, parameter, (), dtype)
+            _region(state, body, False)
             break
         previous = current
     else:
@@ -1876,7 +1886,10 @@ def _control(
             if args.keepdims or axis not in axes
         )
         output_shape = [shape] * len(initial)
-        ranges = _reduction_ranges(state, operator, args, ranges, unstable_ranges)
+        count = _product(
+            tuple(value for axis, value in enumerate(source) if axis in axes)
+        )
+        ranges = _reduction_ranges(state, body, args, count.maximum)
     converted_initial = tuple(
         _cast(state, parent, value, dtype, convert)
         for value, dtype in zip(initial, dtypes, strict=True)
