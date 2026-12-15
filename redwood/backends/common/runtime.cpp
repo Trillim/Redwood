@@ -1169,8 +1169,6 @@ void Runtime::invoke(
     const auto scratch_span = integer<size_t>(scratch.at("size"));
     call.scratch = slice(arena.data, arena.size, integer<size_t>(scratch.at("offset")), scratch_span);
     validate_slot({call.scratch, scratch_span}, call.scratch_size, schema.scratch_alignment, name, "scratch");
-    const auto transfer = base.find("transfer_kernel");
-    const bool transfer_copy = transfer != nullptr && *transfer == name;
     for (size_t output = 0; output < targets.size(); ++output) {
         auto *target = targets[output].first;
         const auto size = call.output_sizes[output];
@@ -1188,7 +1186,7 @@ void Runtime::invoke(
         }
         for (size_t input = 0; input < sources.size(); ++input) {
             const auto *source = sources[input].first;
-            if (!transfer_copy && overlaps(target, size, source, call.input_sizes[input]) &&
+            if (overlaps(target, size, source, call.input_sizes[input]) &&
                 (target != source || !schema.can_alias ||
                  !schema.can_alias(call.packed.data, output, input))) {
                 throw std::invalid_argument(name + ": kernel does not allow input/output alias");

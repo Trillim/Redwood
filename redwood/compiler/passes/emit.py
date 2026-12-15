@@ -240,6 +240,8 @@ def _program(
                 }
             )
         elif isinstance(args, _ReduceArgs):
+            if layout.transfer_kernel is None:
+                raise ValueError("reduction requires a native transfer kernel")
             body = operator.regions[0]
             result.append(
                 {
@@ -255,9 +257,7 @@ def _program(
                     ),
                     "results": tensors(body.outputs),
                     "transfer": {
-                        "kernel": layout.transfer_kernel.name
-                        if layout.transfer_kernel is not None
-                        else None,
+                        "kernel": layout.transfer_kernel.name,
                         "scratch": {
                             "offset": layout.transfer_scratch[operator].offset,
                             "size": layout.transfer_scratch[operator].size,

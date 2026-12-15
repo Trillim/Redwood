@@ -94,6 +94,13 @@ static RedwoodStatus requirements(
     return REDWOOD_OK;
 }
 
+static bool can_alias(const void *parameters, size_t output, size_t input) {
+    const ViewParameters *p = parameters;
+    return p && !output && !input && !p->source_offset &&
+           p->input_dtype == p->output_dtype && redwood_itemsize(p->input_dtype) &&
+           redwood_contiguous(p->rank, p->shape, p->strides);
+}
+
 REDWOOD_KERNEL RedwoodStatus redwood_metal_copy(
     void *const *outputs, const void *const *inputs, void *scratch,
     const void *parameters, const RedwoodKernelContext *context
@@ -166,7 +173,7 @@ REDWOOD_KERNEL const RedwoodParameterSchema *redwood_metal_copy_parameters(void)
     static const size_t alignment[] = {1};
     static const RedwoodParameterSchema schema = {
         sizeof(ViewParameters), REDWOOD_ALIGNOF(ViewParameters),
-        sizeof(fields) / sizeof(fields[0]), fields, 1, 1, requirements, NULL, alignment, alignment, 1
+        sizeof(fields) / sizeof(fields[0]), fields, 1, 1, requirements, can_alias, alignment, alignment, 1
     };
     return &schema;
 }

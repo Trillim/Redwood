@@ -158,15 +158,7 @@ def _compile_model(
             selection,
             weights,
             manifest,
-            transfer_kernel=next(
-                (
-                    kernel
-                    for kernel in kernels
-                    if kernel.name.endswith("_copy")
-                    and kernel.backend == request.backend
-                ),
-                None,
-            ),
+            transfer_kernel=matches.transfers.get(request.backend),
         )
         report("Writing and verifying executable manifest")
         executable = _emit(graph, layout, selection, request, temporary)

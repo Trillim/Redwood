@@ -38,6 +38,7 @@ from ..compiler_dataclasses import (
 )
 from ..kernels.bindings import (
     _broadcast_strides,
+    _cast,
     _contiguous_strides,
     _reshape_strides,
     _storage_shape,
@@ -517,8 +518,7 @@ def _pattern_pure(region: _Region, state: _MatchingState) -> bool:
             not region.reads
             and not region.writes
             and all(
-                operator.op
-                not in {"cache", "cache_assign", "cache_read", "if"}
+                operator.op not in {"cache", "cache_assign", "cache_read", "if"}
                 and all(_pattern_pure(body, state) for body in operator.regions)
                 for operator in region.operators
             )
@@ -1145,6 +1145,20 @@ def _match(
         }
         symbolic = _template(kernel, default_arguments, state)
         if symbolic is None:
+            continue
+        if not symbolic.region.operators:
+            # Reduction transfers also construct the stock cast parameters in the worker.
+            if (
+                kernel.library.name == "kernels.so"
+                and kernel.bind is _cast
+                and len(symbolic.outputs) == 1
+                and symbolic.inputs == {symbolic.outputs[0]: "x"}
+                and kernel.parameter_schema.input_count == 1
+                and kernel.parameter_schema.output_count == 1
+                and kernel.physical_inputs in (None, ("x",))
+                and not kernel.packings
+            ):
+                result.transfers[kernel.backend] = kernel
             continue
         static[id(kernel)] = default_arguments, symbolic
         for index, operations in enumerate(symbolic.roots):
