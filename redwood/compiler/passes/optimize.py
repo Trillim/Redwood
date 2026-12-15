@@ -39,6 +39,7 @@ from ...rdl.core.tensor import Tensor
 from ...rdl.core.types import DType
 from ..compiler_dataclasses import _Inference, _OptimizationState, _TensorInfo
 from ..dtype import _NATIVE_DTYPES, _QUANTIZED_DTYPES, _decode, _encode
+from .infer import _type_range
 from .rewrite import _rebuild, _replace_arguments, _replace_tensors
 from .walk import _ordered_operators, _walk
 
@@ -255,9 +256,15 @@ def _compute(
         return None
     value: NDArray[np.generic] | None = None
     if isinstance(args, _CastArgs):
-        source = state.constants.get(args.x)
-        if source is not None:
-            value = _convert(source, args.dtype)
+        value = state.constants.get(args.x)
+        if value is None:
+            return None
+        limits = _type_range(args.dtype)
+        if value.dtype.kind == "f" and limits is not None and args.dtype != "bool":
+            # NumPy may saturate where runtime casts wrap or reject nonfinite values.
+            truncated = np.trunc(value.astype(np.float64))
+            if not np.all((truncated >= limits[0]) & (truncated < limits[1] + 1)):
+                return None
     elif isinstance(args, _CompareArgs):
         left = state.constants.get(args.a)
         right = _literal(args.b, state, args.a.dtype)
