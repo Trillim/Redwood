@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import mmap
 import struct
 from collections.abc import Iterable
 from pathlib import Path
@@ -10,6 +11,18 @@ from .packing import _validate_packing
 from .reader import _CHUNK_BYTES, _unchanged
 from .weights_dataclasses import _ResolvedWeight, _WeightSource
 from .weights_pydantic_models import _WeightManifest, _WeightRecord
+
+
+def _header(records: dict[str, _WeightRecord]) -> tuple[_WeightManifest, bytes]:
+    manifest = _WeightManifest(data_start=8, entries=records)
+    while True:
+        header = manifest.model_dump_json().encode()
+        start = (8 + len(header) + 63) // 64 * 64
+        if start == manifest.data_start:
+            break
+        manifest = manifest.model_copy(update={"data_start": start})
+    length = manifest.data_start - 8
+    return manifest, struct.pack("<Q", length) + header.ljust(length, b" ")
 
 
 def _write_weights(
@@ -42,13 +55,7 @@ def _write_weights(
             records[name] = records[name].model_copy(
                 update={"aliases": [alias for alias in names if alias != name]}
             )
-    manifest = _WeightManifest(data_start=8, entries=records)
-    while True:
-        header = manifest.model_dump_json().encode()
-        start = (8 + len(header) + 63) // 64 * 64
-        if start == manifest.data_start:
-            break
-        manifest = manifest.model_copy(update={"data_start": start})
+    manifest, header = _header(records)
     source_paths = {source.path for source in sources}
     temporary = destination.with_suffix(destination.suffix + ".partial")
     if destination in source_paths or temporary in source_paths:
@@ -56,9 +63,7 @@ def _write_weights(
     destination.parent.mkdir(parents=True, exist_ok=True)
     try:
         with temporary.open("w+b", buffering=_CHUNK_BYTES) as output:
-            output.write(struct.pack("<Q", manifest.data_start - 8))
             output.write(header)
-            output.write(b" " * (manifest.data_start - 8 - len(header)))
             output.truncate(manifest.data_start + total)
             for weight, offset in work.values():
                 for position, data in weight.chunks:
@@ -74,6 +79,41 @@ def _write_weights(
     finally:
         temporary.unlink(missing_ok=True)
     return manifest
+
+
+def _compact_weights(
+    bundle: Path, manifest: _WeightManifest, names: set[str]
+) -> _WeightManifest:
+    """Keep only selected payloads in the compiler's temporary bundle."""
+    records: dict[str, _WeightRecord] = {}
+    offsets: dict[tuple[int, int], int] = {}
+    total = 0
+    for entry in sorted(manifest.entries.values(), key=lambda item: item.offset):
+        if entry.name not in names:
+            continue
+        span = entry.offset, entry.size
+        if span not in offsets:
+            total = (total + 63) // 64 * 64
+            offsets[span] = total
+            total += entry.size
+        records[entry.name] = entry.model_copy(
+            update={
+                "offset": offsets[span],
+                "aliases": [alias for alias in entry.aliases if alias in names],
+            }
+        )
+    compact, header = _header(records)
+    # The header and offsets only shrink, so moving in source order is overlap-safe.
+    with bundle.open("r+b") as file:
+        with mmap.mmap(file.fileno(), 0) as data:
+            data[: len(header)] = header
+            for (offset, size), target in offsets.items():
+                source = manifest.data_start + offset
+                destination = compact.data_start + target
+                if destination != source and size:
+                    data.move(destination, source, size)
+        file.truncate(compact.data_start + total)
+    return compact
 
 
 def _read_manifest(bundle: Path) -> _WeightManifest:

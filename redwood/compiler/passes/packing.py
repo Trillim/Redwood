@@ -35,21 +35,15 @@ def _weight_root(tensor: Tensor, weights: _WeightIndex) -> Tensor | None:
     return tensor
 
 
-def _set_packings(
-    graph: Graph,
-    matches: _MatchSet,
-    selection: _Selection,
-    weights: _WeightIndex,
-    costs: _CostModel | None = None,
-    *,
-    fast: bool = True,
-) -> _Selection:
-    required: dict[Tensor, set[str]] = {}
+def _packing_requirements(
+    graph: Graph, selection: _Selection, weights: _WeightIndex
+) -> dict[Tensor, list[str]]:
+    required: dict[Tensor, list[str]] = {}
     for call in selection.calls.values():
         for tensor in call.inputs:
             root = _weight_root(tensor, weights)
             if root is not None:
-                required.setdefault(root, set()).add(
+                required.setdefault(root, []).append(
                     call.packings.get(tensor, "canonical")
                 )
     public = list(graph._outputs.values())
@@ -65,18 +59,46 @@ def _set_packings(
     for tensor in public:
         root = _weight_root(tensor, weights)
         if root is not None:
-            required.setdefault(root, set()).add("canonical")
-    if any(len(packings) > 1 for packings in required.values()):
-        canonical = replace(
+            required.setdefault(root, []).append("canonical")
+    return required
+
+
+def _bind_packings(
+    graph: Graph, selection: _Selection, weights: _WeightIndex
+) -> set[Tensor]:
+    """Apply a compatible selection or return conflicts without changing bindings."""
+    if not any(call.packings for call in selection.calls.values()) and all(
+        binding.packing == "canonical" for binding in weights.bindings.values()
+    ):
+        return set()
+    required = _packing_requirements(graph, selection, weights)
+    conflicts = {root for root, layouts in required.items() if len(set(layouts)) > 1}
+    if not conflicts:
+        for tensor, binding in weights.bindings.items():
+            packing = required[tensor][0] if tensor in required else "canonical"
+            if packing != binding.packing:
+                weights.bindings[tensor] = replace(binding, packing=packing)
+    return conflicts
+
+
+def _set_packings(
+    graph: Graph,
+    matches: _MatchSet,
+    selection: _Selection,
+    weights: _WeightIndex,
+    costs: _CostModel | None = None,
+    *,
+    fast: bool = True,
+) -> _Selection:
+    while conflicts := _bind_packings(graph, selection, weights):
+        matches = replace(
             matches,
             candidates={
-                operator: tuple(call for call in calls if not call.packings)
+                operator: tuple(
+                    call for call in calls if conflicts.isdisjoint(call.packings)
+                )
                 for operator, calls in matches.candidates.items()
             },
         )
-        selection = _select(graph, canonical, costs=costs, fast=fast)
-        required.clear()
-    for tensor, binding in weights.bindings.items():
-        packing = next(iter(required.get(tensor, ("canonical",))))
-        weights.bindings[tensor] = replace(binding, packing=packing)
+        selection = _select(graph, matches, costs=costs, fast=fast)
     return selection

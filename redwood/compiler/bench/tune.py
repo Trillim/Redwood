@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from collections.abc import Hashable
+from collections.abc import Hashable, Iterator
 from contextlib import ExitStack
 from math import prod
 from pathlib import Path
@@ -33,6 +33,7 @@ from ..compiler_pydantic_models import _CompileRequest
 from ..kernels.build import _build_harness
 from ..kernels.kernel_dataclasses import _Backend, _ParameterValue
 from ..passes.match import _shape_rewriter
+from ..passes.packing import _bind_packings, _packing_requirements, _weight_root
 from ..passes.passes_dataclasses import _KernelMatch, _MatchSet, _Selection
 from ..passes.select import _INTRINSICS, _anchors, _greedy, _specialization
 from ..weights.packing import _repack_row_int8
@@ -487,7 +488,7 @@ def _priority(
     return (
         int(high_level),
         weighted,
-        max((len(value.covered) for value in candidates), default=0),
+        sum(len(value.covered) for value in candidates),
     )
 
 
@@ -554,10 +555,45 @@ def _regions(
     return choices
 
 
+def _explore(
+    selection: _Selection,
+    matches: _MatchSet,
+    operators: tuple[_Operator, ...],
+    *,
+    high: bool,
+) -> Iterator[tuple[tuple[_KernelMatch, ...], list[tuple[_KernelMatch, ...]]]]:
+    for original in selection.calls.values():
+        alternatives = _regions(original, matches, operators, high=high)
+        if alternatives:
+            yield (original,), alternatives
+    if not high:
+        return
+
+    # A fusion can replace several calls only if it covers each one completely.
+    calls = tuple(selection.calls.values())
+    owners = {node: index for index, call in enumerate(calls) for node in call.covered}
+    fusions: dict[tuple[int, ...], list[tuple[_KernelMatch, ...]]] = {}
+    for candidates in matches.candidates.values():
+        for candidate in candidates:
+            if not candidate.covered <= selection.covered:
+                continue
+            indices = tuple(sorted({owners[node] for node in candidate.covered}))
+            if len(indices) > 1 and all(
+                calls[index].covered <= candidate.covered for index in indices
+            ):
+                fusions.setdefault(indices, []).append((candidate,))
+    for indices, alternatives in fusions.items():
+        yield tuple(calls[index] for index in indices), alternatives
+
+
 def _region_key(
-    region: tuple[_KernelMatch, ...], original: _KernelMatch, state: _TuningState
+    region: tuple[_KernelMatch, ...],
+    original: tuple[_KernelMatch, ...],
+    state: _TuningState,
 ) -> Hashable:
-    tensors = dict.fromkeys((*original.inputs, *original.outputs))
+    tensors = dict.fromkeys(
+        tensor for call in original for tensor in (*call.inputs, *call.outputs)
+    )
     slots = {tensor: index for index, tensor in enumerate(tensors)}
 
     def parameter(value: _ParameterValue) -> Hashable:
@@ -662,13 +698,30 @@ def _improve(
     seconds: float,
 ) -> None:
     request = state.request
+    shared = {
+        tensor: layouts[0]
+        for tensor, layouts in _packing_requirements(
+            graph, result.selection, state.weights
+        ).items()
+        if len(layouts) > 1
+    }
+
+    def compatible(candidate: _KernelMatch) -> bool:
+        if candidate.kernel.backend != request.backend:
+            return False
+        for tensor in candidate.inputs:
+            root = _weight_root(tensor, state.weights)
+            if (
+                root is not None
+                and root in shared
+                and candidate.packings.get(tensor, "canonical") != shared[root]
+            ):
+                return False
+        return True
+
     native = _MatchSet(
         candidates={
-            operator: tuple(
-                candidate
-                for candidate in group
-                if candidate.kernel.backend == request.backend
-            )
+            operator: tuple(candidate for candidate in group if compatible(candidate))
             for operator, group in matches.candidates.items()
         },
         views=matches.views,
@@ -685,33 +738,39 @@ def _improve(
         }
     )
     groups: dict[Hashable, list[_TuningRegion]] = {}
-    for original in result.selection.calls.values():
-        alternatives = _regions(original, native, operators, high=high)
-        if not alternatives:
-            continue
+    for original, alternatives in _explore(
+        result.selection, native, operators, high=high
+    ):
+        initial = _region_key(original, original, state)
         choices = {
-            _region_key(region, original, state): region
-            for region in ((original,), *alternatives)
+            _region_key(region, original, state): region for region in alternatives
         }
-        decision_key: Hashable = (
-            request.threads,
-            points,
-            _region_key((original,), original, state),
-            frozenset(choices),
-        )
+        choices[initial] = original
+        decision_key: Hashable = (request.threads, points, initial, frozenset(choices))
         groups.setdefault(decision_key, []).append(_TuningRegion(original, choices))
     ordered = sorted(
         groups.items(),
-        key=lambda item: _priority((item[1][0].original,), state),
+        key=lambda item: _priority(item[1][0].original, state),
         reverse=True,
     )
-    for key, group in ordered:
+    for key, members in ordered:
         if monotonic() >= deadline:
             break
+        # Earlier wins can overlap a proposed fusion. Only compare intact regions.
+        group: list[_TuningRegion] = []
+        occupied: set[_Operator] = set()
+        for member in members:
+            if all(
+                call.anchor not in occupied
+                and result.selection.calls.get(call.anchor) is call
+                for call in member.original
+            ):
+                group.append(member)
+                occupied.update(call.anchor for call in member.original)
+        if not group:
+            continue
         representative = group[0]
-        initial = _region_key(
-            (representative.original,), representative.original, state
-        )
+        initial = _region_key(representative.original, representative.original, state)
         current = state.decisions.get(key, initial)
         representatives = group[:1] if len(group) == 1 else [group[0], group[-1]]
         for alternative in representative.choices if key not in state.decisions else ():
@@ -774,13 +833,17 @@ def _improve(
         covered = set(result.selection.covered)
         for member in group:
             replacement = member.choices[current]
-            del calls[member.original.anchor]
+            for original in member.original:
+                del calls[original.anchor]
+                covered.difference_update(original.covered)
             calls.update((candidate.anchor, candidate) for candidate in replacement)
-            covered.difference_update(member.original.covered)
             covered.update(*(candidate.covered for candidate in replacement))
+        proposed_selection = _Selection(calls, covered)
+        if _bind_packings(graph, proposed_selection, state.weights):
+            continue
         result.accepted += len(group)
         result.propagated += max(0, len(group) - len(representatives))
-        result.selection = _Selection(calls, covered)
+        result.selection = proposed_selection
 
 
 def _tune(

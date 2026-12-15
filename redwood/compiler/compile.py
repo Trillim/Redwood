@@ -25,7 +25,7 @@ from .passes.trace import _trace
 from .passes.validate import _validate
 from .passes.verify import _verify
 from .passes.walk import _collect_checkpoints
-from .weights.bundle import _write_weights
+from .weights.bundle import _compact_weights, _write_weights
 from .weights.resolve import _resolve_payloads, _resolve_weights
 from .weights.weights_dataclasses import _WeightRequest
 
@@ -88,27 +88,12 @@ def _compile_model(
                 for operator, candidates in all_matches.candidates.items()
             },
         )
-        selection = _select(
-            graph,
-            matches,
-            fast=True,
-        )
+        selection = _select(graph, matches, fast=True)
+        selection = _set_packings(graph, matches, selection, weights)
         if request.depth == "high":
             report("Exploring algebraic fusion alternatives")
             all_matches = _match(graph, kernels, inference, algebraic=True)
-            matches = replace(
-                all_matches,
-                candidates={
-                    operator: tuple(
-                        candidate
-                        for candidate in candidates
-                        if candidate.kernel.backend == request.backend
-                    )
-                    for operator, candidates in all_matches.candidates.items()
-                },
-            )
         report("Writing model weights")
-        selection = _set_packings(graph, matches, selection, weights)
         representations = None
         if request.depth != "none":
             formats = {
@@ -124,9 +109,8 @@ def _compile_model(
                 _WeightRequest(logical, dtype, packing, f"{logical}@{dtype}@{packing}")
                 for logical, dtype, packing in sorted(formats)
             ]
-        manifest = _write_weights(
-            _resolve_payloads(weights, representations), temporary / "weights.bin"
-        )
+        bundle = temporary / "weights.bin"
+        manifest = _write_weights(_resolve_payloads(weights, representations), bundle)
         if request.depth != "none":
             report("Benchmarking representative kernel workloads")
         tuning = _tune(
@@ -135,7 +119,7 @@ def _compile_model(
             inference,
             weights,
             manifest,
-            temporary / "weights.bin",
+            bundle,
             request,
             selection,
             structural,
@@ -148,7 +132,6 @@ def _compile_model(
                 f"({tuning.propagated} propagated to equivalent regions)"
             )
         report("Scheduling selected kernels")
-        selection = _set_packings(graph, matches, selection, weights)
         selected_inference = _selected_loop_inference(inference, selection)
         _schedule(graph, selected_inference, selection)
         report("Allocating intermediate and cache memory")
@@ -160,6 +143,18 @@ def _compile_model(
             manifest,
             transfer_kernel=matches.transfers.get(request.backend),
         )
+        used = [
+            buffer
+            for buffer in layout.buffers.values()
+            if buffer.storage == "weight" and buffer.first <= buffer.last
+        ]
+        names = {buffer.source for buffer in used if buffer.source is not None}
+        if names != manifest.entries.keys():
+            report("Removing unused weight representations")
+            manifest = _compact_weights(bundle, manifest, names)
+            for buffer in used:
+                assert buffer.source is not None
+                buffer.offset = manifest.entries[buffer.source].offset
         report("Writing and verifying executable manifest")
         executable = _emit(graph, layout, selection, request, temporary)
         workload = next(

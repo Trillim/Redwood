@@ -80,7 +80,7 @@ class _Tuning:
 
 @dataclass(frozen=True, slots=True)
 class _TuningRegion:
-    original: _KernelMatch
+    original: tuple[_KernelMatch, ...]
     choices: dict[Hashable, tuple[_KernelMatch, ...]]
 
 

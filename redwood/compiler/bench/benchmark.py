@@ -201,7 +201,9 @@ def _worker(
                     metadata.shape,
                 )
                 if actual.dtype.kind in "biu":
-                    correct = correct and bool(np.array_equal(actual, reference))
+                    if not np.array_equal(actual, reference):
+                        correct = False
+                        maximum_error = normalized_error = float("inf")
                 else:
                     actual_values = actual.astype(np.float64)
                     reference_values = reference.astype(np.float64)
@@ -295,7 +297,16 @@ def _benchmark(
     try:
         if not parent.poll(timeout):
             raise TimeoutError(f"kernel benchmark exceeded {timeout:g} seconds")
-        result = parent.recv()
+        try:
+            result = parent.recv()
+        except EOFError as error:
+            process.join(0.2)
+            message = (
+                f"benchmark worker for {invocation.kernel} exited without a result"
+            )
+            if process.exitcode is not None:
+                message += f" (exit code {process.exitcode})"
+            raise RuntimeError(message) from error
         if not isinstance(result, (_BenchmarkResult, _BenchmarkFailure)):
             raise TypeError("invalid native benchmark result")
         if isinstance(result, _BenchmarkFailure):
