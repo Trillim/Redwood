@@ -68,8 +68,9 @@ kernel void relative_attention(
         score = simd_sum(score) * p.scale;
         score = select(float4(-INFINITY), score, first + uint4(0, 1, 2, 3) < p.length);
         float next = max(peak, max(max(score.x, score.y), max(score.z, score.w)));
-        float correction = exp(peak - next);
-        float4 weights = exp(score - next);
+        float pivot = next == -INFINITY ? 0 : next;
+        float correction = exp(peak - pivot);
+        float4 weights = exp(score - pivot);
         total = total * correction + dot(weights, float4(1));
         result *= correction;
         peak = next;

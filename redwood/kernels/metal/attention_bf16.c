@@ -73,7 +73,8 @@ kernel void attend(
         }
         score = simd_sum(score) * p.scale;
         float next = max(high, score);
-        float previous = fast::exp2(high - next), weight = fast::exp2(score - next);
+        float pivot = next == -INFINITY ? 0 : next;
+        float previous = fast::exp2(high - pivot), weight = fast::exp2(score - pivot);
         high = next;
         mass = fma(mass, previous, weight);
         for (uint i = 0; i < 4; ++i) {
@@ -121,7 +122,7 @@ static inline void decode(
     }
     // Renormalize once per four keys, excluding the tail from the softmax.
     for (uint token = begin; token < end; token += batch * blocks) {
-        float scores[rows][batch], next[rows];
+        float scores[rows][batch], next[rows], pivot[rows];
         #pragma unroll
         for (uint h = 0; h < rows; ++h) next[h] = high[h];
         #pragma unroll
@@ -144,7 +145,8 @@ static inline void decode(
         }
         #pragma unroll
         for (uint h = 0; h < rows; ++h) {
-            float previous = fast::exp2(high[h] - next[h]);
+            pivot[h] = next[h] == -INFINITY ? 0 : next[h];
+            float previous = fast::exp2(high[h] - pivot[h]);
             high[h] = next[h];
             mass[h] *= previous;
             #pragma unroll
@@ -158,7 +160,7 @@ static inline void decode(
             for (uint i = 0; i < vectors; ++i) values[i] = read_four(v, value + i * 128, dtype ? dtype : p.v_dtype);
             #pragma unroll
             for (uint h = 0; h < rows; ++h) {
-                float weight = fast::exp2(scores[h][j] - high[h]);
+                float weight = fast::exp2(scores[h][j] - pivot[h]);
                 mass[h] += weight;
                 #pragma unroll
                 for (uint i = 0; i < vectors; ++i) acc[h][i] = fma(values[i], weight, acc[h][i]);
@@ -222,6 +224,7 @@ kernel void merge(
     if (!lane) maxima[simd] = high;
     threadgroup_barrier(mem_flags::mem_threadgroup);
     high = simd_max(maxima[lane & 15]);
+    if (high == -INFINITY) high = 0;
     float acc = 0, mass = 0;
     for (uint i = simd; i < blocks; i += 16) {
         float weight = fast::exp2(partial[i * stride + width] - high);
@@ -239,7 +242,7 @@ kernel void merge(
         mass += masses[i];
         acc += sums[i][lane];
     }
-    write_value(out, row * width + column, p.output_dtype, acc / mass);
+    write_value(out, row * width + column, p.output_dtype, mass > 0 ? acc / mass : 0);
 }
 
 // BF16 tiles are staged as raw bits in half matrices.
