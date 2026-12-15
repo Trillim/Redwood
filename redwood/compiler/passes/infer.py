@@ -76,6 +76,13 @@ def _expression(op: _ShapeOperation, *args: _ShapeExpression) -> _ShapeExpressio
             return left
         for smaller, larger in ((left, right), (right, left)):
             if (
+                smaller.op == "sub"
+                and smaller.args[0] == larger
+                and smaller.args[1].minimum is not None
+                and smaller.args[1].minimum >= 0
+            ):
+                return smaller if op == "min" else larger
+            if (
                 smaller.maximum is not None
                 and larger.minimum is not None
                 and smaller.maximum <= larger.minimum
@@ -117,12 +124,22 @@ def _expression(op: _ShapeOperation, *args: _ShapeExpression) -> _ShapeExpressio
         return left
     if op == "add" and left.op == "const" and left.value == 0:
         return right
+    if op in {"add", "sub"} and right.op == "const" and left.op in {"add", "sub"}:
+        base, offset = left.args
+        if left.op == "add" and base.op == "const":
+            base, offset = offset, base
+        if offset.op == "const":
+            if left.op == "sub":
+                offset = _expression("sub", _constant_expression(0), offset)
+            return _expression("add", base, _expression(op, offset, right))
     if op == "add":
         for number, other in ((left, right), (right, left)):
             if number.op == "const" and number.value is not None and number.value < 0:
                 return _expression("sub", other, _constant_expression(-number.value))
     if op == "sub" and left == right:
         return _constant_expression(0)
+    if op == "sub" and right.op == "sub" and right.args[0] == left:
+        return right.args[1]
     if op == "sub" and right.op in {"min", "max"}:
         for difference, zero in (right.args, tuple(reversed(right.args))):
             if (

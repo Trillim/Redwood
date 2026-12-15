@@ -13,6 +13,7 @@ from ...rdl.core.core_pydantic_models import (
 )
 from ...rdl.core.graph import Graph
 from ...rdl.core.operator import _Operator
+from ...rdl.core.tensor import Tensor
 from ..artifacts.artifact_dataclasses import _Layout
 from ..artifacts.expressions import _byte_size
 from ..artifacts.parameters import _can_alias, _requirements
@@ -26,11 +27,13 @@ from ..kernels.bindings import (
 )
 from ..kernels.kernel_dataclasses import _KernelBindingContext
 from .infer import _constant_expression, _expression
-from .passes_dataclasses import _Selection
+from .passes_dataclasses import _KernelMatch
 from .walk import _walk
 
 
-def _bind_caches(graph: Graph, layout: _Layout, selection: _Selection) -> None:
+def _bind_caches(
+    graph: Graph, layout: _Layout, writers: dict[Tensor, _KernelMatch]
+) -> None:
     """Use persistent storage directly only when snapshot and alias safety are proved."""
     if graph._region is None:
         raise ValueError("graph is not complete")
@@ -155,8 +158,7 @@ def _bind_caches(graph: Graph, layout: _Layout, selection: _Selection) -> None:
         while buffer.storage == "alias" and buffer.source is not None:
             buffer = by_name[buffer.source]
         output = tensors_by_name[buffer.name]
-        producer = output._producer
-        call = selection.calls.get(producer) if producer is not None else None
+        call = writers.get(output)
         if (
             call is None
             or buffer.last > layout.positions[operator][0]

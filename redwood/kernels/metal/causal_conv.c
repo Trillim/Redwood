@@ -175,21 +175,21 @@ REDWOOD_KERNEL RedwoodStatus redwood_metal_causal_conv(
 REDWOOD_KERNEL const char *redwood_metal_causal_conv_rdl(void) {
     return "from redwood.rdl import Cast, Concat, Conv, DType, Mul, Permute, Sigmoid, Slice, Tensor\n"
            "from redwood.compiler.kernels.bindings import _contiguous_strides, _DTYPE_IDS\n"
-           "def pattern(x: Tensor, weight: Tensor, previous: Tensor, *, kernel: int, groups: int,\n"
-           "            silu_dtype: DType | None = None) -> tuple[Tensor, ...]:\n"
-           "    if kernel < 2:\n"
+           "def pattern(x: Tensor, weight: Tensor, previous: Tensor, *, kernel: tuple, groups: int,\n"
+           "            dtype: DType | None = None) -> tuple[Tensor, ...]:\n"
+           "    if len(kernel) != 1 or kernel[0] < 2:\n"
            "        raise ValueError('causal convolution requires history')\n"
            "    sequence = Concat((previous, Permute(x, (1, 0))), axis=1, rank=2)\n"
-           "    result = Conv(sequence, weight, kernel=(kernel,), groups=groups)\n"
-           "    if silu_dtype:\n"
-           "        gate = Cast(Permute(result, (1, 0)), silu_dtype)\n"
+           "    result = Conv(sequence, weight, kernel=kernel, groups=groups)\n"
+           "    if dtype:\n"
+           "        gate = Cast(Permute(result, (1, 0)), dtype)\n"
            "        result = Mul(Cast(gate, 'fp32'), Sigmoid(gate))\n"
-           "    tail = Slice(sequence, axis=1, start=-(kernel - 1), rank=2)\n"
+           "    tail = Slice(sequence, axis=1, start=-(kernel[0] - 1), rank=2)\n"
            "    return result, tail\n"
            "def bind(c):\n"
            "    x, w, previous = (c.inputs[k] for k in ('x', 'weight', 'previous'))\n"
            "    result, tail = c.outputs\n"
-           "    groups, taps = c.attrs['groups'], c.attrs['kernel']\n"
+           "    groups, taps = c.attrs['groups'], c.attrs['kernel'][0]\n"
            "    if (len(x.shape) != 2 or x.shape[1].value != groups or\n"
            "        tuple(d.value for d in w.shape) != (groups, 1, taps) or\n"
            "        tuple(d.value for d in previous.shape) != (groups, taps - 1)):\n"
@@ -204,7 +204,7 @@ REDWOOD_KERNEL const char *redwood_metal_causal_conv_rdl(void) {
            "                channel_stride=xs[1], weight_stride=ws[0], tap_stride=ws[2],\n"
            "                input_dtype=_DTYPE_IDS[x.dtype], weight_dtype=_DTYPE_IDS[w.dtype],\n"
            "                state_dtype=_DTYPE_IDS[previous.dtype], output_dtype=_DTYPE_IDS[result.dtype],\n"
-           "                silu_dtype=_DTYPE_IDS.get(c.attrs.get('silu_dtype'), 0))\n";
+           "                silu_dtype=_DTYPE_IDS.get(c.attrs.get('dtype'), 0))\n";
 }
 
 REDWOOD_KERNEL const RedwoodParameterSchema *redwood_metal_causal_conv_parameters(void) {

@@ -92,6 +92,7 @@ def _program(
             continue
         args = operator.args
         owned = call.covered if call else (operator,)
+        outputs = call.outputs if call else operator.outputs
         before: list[_JSON] = []
         after: list[_JSON] = []
         for owner in owned:
@@ -106,9 +107,7 @@ def _program(
                 dependencies = _references(constraint.left) | _references(
                     constraint.right
                 )
-                (after if dependencies & set(operator.outputs) else before).append(
-                    check
-                )
+                (after if dependencies & set(outputs) else before).append(check)
         result.extend(before)
         if call is not None:
             for length, capacity in layout.cache_guards.get(operator, ()):

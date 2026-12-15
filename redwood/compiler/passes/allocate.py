@@ -40,7 +40,7 @@ from ..weights.weights_dataclasses import _WeightIndex
 from ..weights.weights_pydantic_models import _WeightManifest
 from .cache import _bind_caches
 from .infer import _constant_expression
-from .passes_dataclasses import _Selection
+from .passes_dataclasses import _KernelMatch, _Selection
 from .reuse import _bind_loops, _inplace, _reuse_loops
 from .walk import _walk
 
@@ -67,6 +67,7 @@ def _schedule(
         call = selection.calls.get(operator)
         if operator in selection.covered and call is None:
             continue
+        outputs = call.outputs if call else operator.outputs
         start = clock[0]
         clock[0] += 1
         touch(call.bindings.values() if call else operator.inputs, start)
@@ -89,9 +90,9 @@ def _schedule(
                 )
                 touch(
                     references,
-                    stop if references & set(operator.outputs) else start,
+                    stop if references & set(outputs) else start,
                 )
-        touch(operator.outputs, start)
+        touch(outputs, start)
         if (
             operator.regions
             and call is None
@@ -149,9 +150,11 @@ def _arena(items: list[_Buffer | _Workspace]) -> int:
     return _align(size, 64)
 
 
-def _views(region: _Region, selection: _Selection, layout: _Layout) -> None:
+def _views(
+    region: _Region, writers: dict[Tensor, _KernelMatch], layout: _Layout
+) -> None:
     for _, operator in _walk(region):
-        if operator in selection.calls:
+        if any(tensor in writers for tensor in operator.outputs):
             continue
         args = operator.args
         source: Tensor | None = None
@@ -363,15 +366,18 @@ def _allocate(
                 payload = _encode(np.asarray(args.value), info.dtype)[0].tobytes()
                 buffer.size = len(payload)
                 constants.extend(payload)
-    _views(graph._region, selection, layout)
+    writers = {
+        value: call for call in selection.calls.values() for value in call.outputs
+    }
+    _views(graph._region, writers, layout)
     live: set[Tensor] = set()
     _schedule(graph._region, selection, layout, live, [0])
     _lifetimes(layout, live)
-    _bind_caches(graph, layout, selection)
-    _views(graph._region, selection, layout)
+    _bind_caches(graph, layout, writers)
+    _views(graph._region, writers, layout)
     _lifetimes(layout, live)
     _bind_loops(graph._region, layout, selection)
-    _views(graph._region, selection, layout)
+    _views(graph._region, writers, layout)
     _lifetimes(layout, live)
     for operator, call in selection.calls.items():
         context = _KernelBindingContext(
@@ -419,7 +425,7 @@ def _allocate(
             stop,
         )
     _lifetimes(layout, live)
-    _reuse_loops(graph._region, layout, selection)
+    _reuse_loops(graph._region, layout, selection, writers)
     if transfer_kernel is not None:
         for _, operator in _walk(graph._region):
             if (
