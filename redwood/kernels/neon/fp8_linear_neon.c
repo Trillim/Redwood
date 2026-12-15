@@ -4,12 +4,6 @@
 
 #define SCALE_BLOCK 128
 #define DIRECT_COLUMNS 32
-#define BLAS_COLUMNS 64
-#define SINGLE_COLUMNS 512
-#define BLAS_DEPTH 512
-#define BLAS_ROWS 256
-#define BLAS_LANES 32
-#define BLAS_WORKSPACE (BLAS_ROWS * BLAS_DEPTH + BLAS_COLUMNS * BLAS_DEPTH + BLAS_ROWS * BLAS_COLUMNS)
 
 typedef struct {
     size_t tokens;
@@ -27,24 +21,11 @@ typedef struct {
     const Parameters *p;
     const RedwoodKernelContext *context;
     size_t scale_columns;
-    float *scratch;
-    size_t lanes;
 } Task;
 
 static size_t ceil_div(size_t count, size_t block) {
     return count / block + (count % block != 0);
 }
-
-#if defined(__APPLE__)
-static bool blas_shape(const Parameters *p) {
-    return p->tokens >= 16 && p->width >= 128 && p->width <= INT32_MAX &&
-        p->outputs >= BLAS_COLUMNS && p->outputs <= INT32_MAX;
-}
-
-static size_t blas_tiles(const Parameters *p, size_t columns) {
-    return ceil_div(p->tokens, BLAS_ROWS) * ceil_div(p->outputs, columns);
-}
-#endif
 
 static RedwoodStatus requirements(const void *parameters, size_t *inputs,
                                   size_t *outputs, size_t *scratch) {
@@ -65,13 +46,6 @@ static RedwoodStatus requirements(const void *parameters, size_t *inputs,
     }
     inputs[0] = p->tokens * p->width * input_size;
     outputs[0] = p->tokens * p->outputs * output_size;
-#if defined(__APPLE__)
-    if (blas_shape(p)) {
-        size_t tiles = blas_tiles(p, BLAS_COLUMNS);
-        size_t lanes = tiles < BLAS_LANES ? tiles : BLAS_LANES;
-        *scratch = lanes * BLAS_WORKSPACE * sizeof(float);
-    }
-#endif
     return REDWOOD_OK;
 }
 
@@ -224,122 +198,11 @@ static RedwoodStatus direct(void *opaque, size_t tile, size_t worker) {
     }
 }
 
-#if defined(__APPLE__)
-static void pack_weights(const Task *task, size_t first_column, size_t columns,
-                         size_t first_depth, size_t depth, float *target) {
-    const Parameters *p = task->p;
-    for (size_t column = 0; column < columns; ++column) {
-        size_t output = first_column + column;
-        const uint8_t *weights = task->weight + output * p->width + first_depth;
-        float *row = target + column * depth;
-        size_t k = 0;
-        while (k < depth) {
-            float scale = weight_scale(task, output, first_depth + k);
-            size_t end = depth - k < SCALE_BLOCK ? depth : k + SCALE_BLOCK;
-            size_t vector_end = fabsf(scale) <= FLT_MAX / 256.0f ? end : k;
-            float32x4_t vector_scale = vdupq_n_f32(scale * 256.0f);
-            for (; vector_end - k >= 16; k += 16) {
-                Values16 w = load_weight(weights + k, vector_scale);
-                vst1q_f32(row + k, w.v0);
-                vst1q_f32(row + k + 4, w.v1);
-                vst1q_f32(row + k + 8, w.v2);
-                vst1q_f32(row + k + 12, w.v3);
-            }
-            for (; k < end; ++k) {
-                row[k] = redwood_fp8_e4m3(weights[k]) * scale;
-            }
-        }
-    }
-}
-
-static void pack_activations(const Task *task, size_t first_row, size_t rows,
-                             size_t first_depth, size_t depth, float *target) {
-    const Parameters *p = task->p;
-    for (size_t row = 0; row < rows; ++row) {
-        size_t input = (first_row + row) * p->width + first_depth;
-        float *values = target + row * depth;
-        size_t k = 0;
-        for (; depth - k >= 16; k += 16) {
-            Values16 x = load_activation(task->input, input + k, p->input_dtype);
-            vst1q_f32(values + k, x.v0);
-            vst1q_f32(values + k + 4, x.v1);
-            vst1q_f32(values + k + 8, x.v2);
-            vst1q_f32(values + k + 12, x.v3);
-        }
-        for (; k < depth; ++k) {
-            values[k] = redwood_load(task->input, input + k, p->input_dtype).f;
-        }
-    }
-}
-
-static RedwoodStatus project_blas(const Task *task, size_t lane) {
-    const RedwoodBlas *blas = redwood_blas(task->context);
-    const Parameters *p = task->p;
-    /* A single worker can reuse the other lanes' scratch for wider tiles. */
-    size_t block = task->lanes == 1 && p->outputs >= SINGLE_COLUMNS ? SINGLE_COLUMNS : BLAS_COLUMNS;
-    size_t tiles = blas_tiles(p, block);
-    size_t column_tiles = ceil_div(p->outputs, block);
-    float *a_pack = task->scratch + lane * BLAS_WORKSPACE;
-    float *b_pack = a_pack + BLAS_ROWS * BLAS_DEPTH;
-    float *c_pack = b_pack + block * BLAS_DEPTH;
-    for (size_t tile = lane; tile < tiles; tile += task->lanes) {
-        size_t row = tile / column_tiles * BLAS_ROWS;
-        size_t column = tile % column_tiles * block;
-        size_t rows = p->tokens - row < BLAS_ROWS ? p->tokens - row : BLAS_ROWS;
-        size_t columns = p->outputs - column < block ? p->outputs - column : block;
-        size_t output = row * p->outputs + column;
-        bool direct_output = p->output_dtype == REDWOOD_FP32;
-        float *c = direct_output ? (float *)task->output + output : c_pack;
-        int ldc = direct_output ? (int)p->outputs : (int)columns;
-        for (size_t k = 0; k < p->width; k += BLAS_DEPTH) {
-            if (cancelled(task)) {
-                return REDWOOD_CANCELLED;
-            }
-            size_t depth = p->width - k < BLAS_DEPTH ? p->width - k : BLAS_DEPTH;
-            const float *a = a_pack;
-            int lda = (int)depth;
-            if (p->input_dtype == REDWOOD_FP32) {
-                a = (const float *)task->input + row * p->width + k;
-                lda = (int)p->width;
-            } else {
-                pack_activations(task, row, rows, k, depth, a_pack);
-            }
-            pack_weights(task, column, columns, k, depth, b_pack);
-            blas->sgemm(101, 111, 112, (int)rows, (int)columns, (int)depth, 1.0f,
-                        a, lda, b_pack, (int)depth, k == 0 ? 0.0f : 1.0f, c, ldc);
-        }
-        if (!direct_output) {
-            for (size_t r = 0; r < rows; ++r) {
-                for (size_t col = 0; col < columns; ++col) {
-                    store_output(task->output, output + r * p->outputs + col, p->output_dtype,
-                                 c_pack[r * columns + col]);
-                }
-            }
-        }
-    }
-    return cancelled(task) ? REDWOOD_CANCELLED : REDWOOD_OK;
-}
-
-static RedwoodStatus blas_task(void *opaque, size_t lane, size_t worker) {
-    (void)worker;
-    const Task *task = opaque;
-    const RedwoodBlas *blas = redwood_blas(task->context);
-    unsigned previous = blas->get_threading();
-    if (previous != 1 && blas->set_threading(1) != 0) {
-        return REDWOOD_ERROR;
-    }
-    RedwoodStatus status = project_blas(task, lane);
-    if (previous != 1) {
-        (void)blas->set_threading(previous);
-    }
-    return status;
-}
-#endif
-
 REDWOOD_KERNEL RedwoodStatus redwood_neon_fp8_linear(
     void *const *outputs, const void *const *inputs, void *scratch,
     const void *parameters, const RedwoodKernelContext *context
 ) {
+    (void)scratch;
     const Parameters *p = parameters;
     if (context->is_cancelled(context->cancellation_context)) {
         return REDWOOD_CANCELLED;
@@ -353,20 +216,8 @@ REDWOOD_KERNEL RedwoodStatus redwood_neon_fp8_linear(
     }
     const uint8_t *weight = inputs[1];
     Task task = {inputs[0], weight, weight + p->outputs * p->width, outputs[0], p,
-                 context, ceil_div(p->width, SCALE_BLOCK), scratch, 0};
+                 context, ceil_div(p->width, SCALE_BLOCK)};
     const RedwoodThreadPool *pool = context->thread_pool;
-#if defined(__APPLE__)
-    const RedwoodBlas *blas = redwood_blas(context);
-    if (blas_shape(p) && blas->get_threading && blas->set_threading) {
-        if (pool->worker_count == 1) {
-            task.lanes = 1;
-            return blas_task(&task, 0, 0);
-        }
-        size_t tiles = blas_tiles(p, BLAS_COLUMNS);
-        task.lanes = tiles < BLAS_LANES ? tiles : BLAS_LANES;
-        return pool->run(pool->context, task.lanes, blas_task, &task);
-    }
-#endif
     size_t count = p->tokens * ceil_div(p->outputs, DIRECT_COLUMNS);
     return count == 1 ? direct(&task, 0, 0) : pool->run(pool->context, count, direct, &task);
 }
@@ -412,14 +263,8 @@ REDWOOD_KERNEL const RedwoodParameterSchema *redwood_neon_fp8_linear_parameters(
 }
 
 REDWOOD_KERNEL const RedwoodCapabilities *redwood_neon_fp8_linear_capabilities(void) {
-#ifdef __APPLE__
-    static const RedwoodCapabilities capabilities = {
-        REDWOOD_KERNEL_ABI_VERSION, REDWOOD_CAP_NEON | REDWOOD_CAP_LIBM | REDWOOD_CAP_ACCELERATE
-    };
-#else
     static const RedwoodCapabilities capabilities = {
         REDWOOD_KERNEL_ABI_VERSION, REDWOOD_CAP_NEON | REDWOOD_CAP_LIBM
     };
-#endif
     return &capabilities;
 }
