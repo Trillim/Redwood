@@ -540,6 +540,31 @@ SIMD static inline __attribute__((always_inline)) RedwoodStatus score_rows(
 ) {
     const RedwoodAttentionParameters *p = task->parameters;
     size_t stride = p->k_strides[1];
+    if (tile->rows == 2 && p->queries == 1) {
+        for (size_t key = tile->first_key; key < tile->last_key; ++key) {
+            if (((key - tile->first_key) & 63) == 0 && task->context->is_cancelled(task->context->cancellation_context))
+                return REDWOOD_CANCELLED;
+            if (tile->last_key - key > 16) {
+                for (size_t c = 0; c < width; c += 32)
+                    _mm_prefetch((const char *)(keys + (key + 16) * stride + c), _MM_HINT_T0);
+            }
+            __m256 x[4] = {0}, y[4] = {0};
+            for (size_t c = 0; c < width; c += 32) {
+                for (size_t i = 0; i < 4; ++i) {
+                    __m256 k = load8(keys, key * stride + c + i * 8);
+                    x[i] = _mm256_fmadd_ps(_mm256_loadu_ps(tile->query[0] + c + i * 8), k, x[i]);
+                    y[i] = _mm256_fmadd_ps(_mm256_loadu_ps(tile->query[1] + c + i * 8), k, y[i]);
+                }
+            }
+            __m128 a = fold(_mm256_add_ps(x[0], x[1]), _mm256_add_ps(x[2], x[3]));
+            __m128 b = fold(_mm256_add_ps(y[0], y[1]), _mm256_add_ps(y[2], y[3]));
+            __m128 sums = _mm_hadd_ps(a, b);
+            sums = _mm_mul_ps(_mm_hadd_ps(sums, sums), _mm_set1_ps(scale));
+            tile->scores[0][key] = _mm_cvtss_f32(sums);
+            tile->scores[1][key] = _mm_cvtss_f32(_mm_shuffle_ps(sums, sums, 0x55));
+        }
+        return REDWOOD_OK;
+    }
     if (tile->rows == 1) {
         for (size_t key = tile->first_key; key < tile->last_key; ++key) {
             if (((key - tile->first_key) & 63) == 0 && task->context->is_cancelled(task->context->cancellation_context)) {
@@ -660,6 +685,25 @@ SIMD static RedwoodStatus apply_values(const RedwoodAttentionTask *task, const Q
                     acc[i] = _mm256_fmadd_ps(w, load8(values, base + i * 8), acc[i]);
             }
             memcpy(result[0] + first_channel / 8, acc, sizeof(acc));
+        } else if (tile->rows == 2 && p->queries == 1) {
+            for (size_t channel = first_channel; channel < last_channel; channel += 32) {
+                __m256 x[4], y[4];
+                memcpy(x, result[0] + channel / 8, sizeof(x));
+                memcpy(y, result[1] + channel / 8, sizeof(y));
+                for (size_t key = first; key < end; ++key) {
+                    if (tile->last_key - key > 16)
+                        _mm_prefetch((const char *)(values + (key + 16) * stride + channel), _MM_HINT_T0);
+                    __m256 a = _mm256_set1_ps(tile->scores[0][key]);
+                    __m256 b = _mm256_set1_ps(tile->scores[1][key]);
+                    for (size_t i = 0; i < 4; ++i) {
+                        __m256 v = load8(values, key * stride + channel + i * 8);
+                        x[i] = _mm256_fmadd_ps(a, v, x[i]);
+                        y[i] = _mm256_fmadd_ps(b, v, y[i]);
+                    }
+                }
+                memcpy(result[0] + channel / 8, x, sizeof(x));
+                memcpy(result[1] + channel / 8, y, sizeof(y));
+            }
         } else if (tile->rows == 4 && first == begin && end == limit) {
             for (size_t channel = first_channel; channel < last_channel; channel += 16) {
                 size_t i = channel / 8;
@@ -741,7 +785,7 @@ SIMD static RedwoodStatus attend_tile(const RedwoodAttentionTask *task, size_t i
     const uint16_t *keys = (const uint16_t *)task->keys + kv_head * p->k_strides[0];
     RedwoodStatus status;
     if (tile.rows == 1 || (!p->causal && !p->windowed && p->queries >= 4) ||
-        (p->queries == 1 && tile.last_key - tile.first_key <= 128)) {
+        (p->queries == 1 && (tile.rows == 2 || tile.last_key - tile.first_key <= 128))) {
         status = fast_scores(task, &tile, keys, scale);
     } else {
         status = compute_scores(task, &tile, keys, scale);
@@ -783,7 +827,7 @@ SIMD static RedwoodStatus decode_scores(void *opaque, size_t index, size_t worke
     float scale = p->default_scale ? 1.0f / sqrtf((float)p->key_dim) : p->scale;
     size_t kv_head = group / decode->tiles;
     const uint16_t *keys = (const uint16_t *)task->keys + kv_head * p->k_strides[0];
-    return tile.rows == 1 ? fast_scores(task, &tile, keys, scale) : compute_scores(task, &tile, keys, scale);
+    return tile.rows <= 2 ? fast_scores(task, &tile, keys, scale) : compute_scores(task, &tile, keys, scale);
 }
 
 SIMD static RedwoodStatus decode_normalize(void *opaque, size_t group, size_t worker) {

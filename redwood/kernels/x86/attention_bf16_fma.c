@@ -758,6 +758,108 @@ static RedwoodStatus attend(void *opaque, size_t index, size_t worker) {
     return REDWOOD_OK;
 }
 
+enum { DECODE_BLOCK = 64, MIN_DECODE_CHUNK = 256 };
+
+typedef struct {
+    float query[128], result[128], scores[DECODE_BLOCK];
+    float peak, sum;
+} DecodeRow;
+
+_Static_assert(2 * sizeof(DecodeRow) <= QUERY_TILE * MIN_DECODE_CHUNK * sizeof(float), "decode scratch bound");
+
+typedef struct {
+    RedwoodAttentionTask task;
+    size_t lanes, visible;
+} PairedDecode;
+
+// Partition by token so each worker streams contiguous KV heads and owns a partial softmax.
+SIMD static RedwoodStatus decode_pairs(void *opaque, size_t lane, size_t worker) {
+    (void)worker;
+    const PairedDecode *job = opaque;
+    const RedwoodAttentionTask *task = &job->task;
+    const RedwoodAttentionParameters *p = task->parameters;
+    size_t width = p->key_dim;
+    size_t start = p->length - job->visible;
+    size_t chunk = job->visible / job->lanes;
+    size_t first = start + chunk * lane;
+    size_t end = lane + 1 == job->lanes ? p->length : first + chunk;
+    DecodeRow *rows = (DecodeRow *)task->scratch + lane * p->heads;
+    float scale = p->default_scale ? 1.0f / sqrtf((float)width) : p->scale;
+    for (size_t h = 0; h < p->heads; ++h) {
+        for (size_t i = 0; i < width; i += 8) {
+            _mm256_storeu_ps(rows[h].query + i, load8(task->query, h * p->q_strides[0] + i));
+            _mm256_storeu_ps(rows[h].result + i, _mm256_setzero_ps());
+        }
+        rows[h].peak = -INFINITY;
+        rows[h].sum = 0;
+    }
+    for (size_t block = first; block < end; block += DECODE_BLOCK) {
+        if (task->context->is_cancelled(task->context->cancellation_context)) return REDWOOD_CANCELLED;
+        size_t count = end - block < DECODE_BLOCK ? end - block : DECODE_BLOCK;
+        for (size_t j = 0; j < count; ++j) {
+            size_t pos = (block + j) * p->k_strides[1];
+            for (size_t kv = 0; kv < p->kv_heads; ++kv) {
+                DecodeRow *r = rows + 2 * kv;
+                size_t key = pos + kv * p->k_strides[0];
+                __m256 a = _mm256_setzero_ps(), b = a, c = a, d = a;
+                for (size_t i = 0; i < width; i += 16) {
+                    __m256 lo = load8(task->keys, key + i), hi = load8(task->keys, key + i + 8);
+                    a = _mm256_fmadd_ps(lo, _mm256_loadu_ps(r[0].query + i), a);
+                    b = _mm256_fmadd_ps(hi, _mm256_loadu_ps(r[0].query + i + 8), b);
+                    c = _mm256_fmadd_ps(lo, _mm256_loadu_ps(r[1].query + i), c);
+                    d = _mm256_fmadd_ps(hi, _mm256_loadu_ps(r[1].query + i + 8), d);
+                }
+                __m128 partial = _mm_hadd_ps(fold(a, b), fold(c, d));
+                __m128 pair = _mm_hadd_ps(partial, partial);
+                r[0].scores[j] = _mm_cvtss_f32(pair);
+                r[1].scores[j] = _mm_cvtss_f32(_mm_shuffle_ps(pair, pair, 0x55));
+            }
+        }
+        for (size_t h = 0; h < p->heads; ++h) {
+            DecodeRow *r = rows + h;
+            update_weights(r->scores, count, scale, &r->peak, &r->sum, r->result, width);
+        }
+        if (task->context->is_cancelled(task->context->cancellation_context)) return REDWOOD_CANCELLED;
+        for (size_t j = 0; j < count; ++j) {
+            size_t pos = (block + j) * p->v_strides[1];
+            for (size_t kv = 0; kv < p->kv_heads; ++kv) {
+                DecodeRow *r = rows + 2 * kv;
+                size_t value = pos + kv * p->v_strides[0];
+                __m256 x = _mm256_set1_ps(r[0].scores[j]), y = _mm256_set1_ps(r[1].scores[j]);
+                for (size_t i = 0; i < width; i += 8) {
+                    __m256 v = load8(task->values, value + i);
+                    _mm256_storeu_ps(r[0].result + i, _mm256_fmadd_ps(v, x, _mm256_loadu_ps(r[0].result + i)));
+                    _mm256_storeu_ps(r[1].result + i, _mm256_fmadd_ps(v, y, _mm256_loadu_ps(r[1].result + i)));
+                }
+            }
+        }
+    }
+    return REDWOOD_OK;
+}
+
+SIMD static RedwoodStatus finish_pairs(const PairedDecode *job) {
+    const RedwoodAttentionTask *task = &job->task;
+    const RedwoodAttentionParameters *p = task->parameters;
+    const DecodeRow *rows = (const DecodeRow *)task->scratch;
+    for (size_t h = 0; h < p->heads; ++h) {
+        if (task->context->is_cancelled(task->context->cancellation_context)) return REDWOOD_CANCELLED;
+        float peak = -INFINITY, sum = 0.0f, output[128] = {0};
+        for (size_t lane = 0; lane < job->lanes; ++lane)
+            peak = fmaxf(peak, rows[lane * p->heads + h].peak);
+        if (peak == -INFINITY) peak = 0.0f;
+        for (size_t lane = 0; lane < job->lanes; ++lane) {
+            const DecodeRow *r = rows + lane * p->heads + h;
+            float factor = expf(r->peak - peak);
+            sum += factor * r->sum;
+            for (size_t c = 0; c < p->key_dim; ++c) output[c] += factor * r->result[c];
+        }
+        __m256 inverse = _mm256_set1_ps(sum > 0 ? 1.0f / sum : 1.0f);
+        for (size_t c = 0; c < p->key_dim; c += 8)
+            store8(task->output, h * p->key_dim + c, p->output_dtype, _mm256_mul_ps(_mm256_loadu_ps(output + c), inverse));
+    }
+    return REDWOOD_OK;
+}
+
 REDWOOD_KERNEL RedwoodStatus redwood_x86_attention_bf16_fma(void *const *outputs, const void *const *inputs,
                                                             void *scratch, const void *parameters,
                                                             const RedwoodKernelContext *context) {
@@ -774,6 +876,15 @@ REDWOOD_KERNEL RedwoodStatus redwood_x86_attention_bf16_fma(void *const *outputs
         return pool->run(pool->context, lanes, prefill, &task);
     }
     size_t visible = p->windowed && p->window < p->length ? p->window : p->length;
+    if (p->queries == 1 && p->heads / p->kv_heads == 2 && p->heads <= MAX_TASKS && visible >= 1024 &&
+        p->k_strides[0] == p->key_dim && p->v_strides[0] == p->value_dim && pool->worker_count) {
+        size_t lanes = pool->worker_count < MAX_TASKS ? pool->worker_count : MAX_TASKS;
+        // Each lane reuses the score workspace for at least 256 tokens per head pair.
+        if (lanes > visible / MIN_DECODE_CHUNK) lanes = visible / MIN_DECODE_CHUNK;
+        PairedDecode job = {task, lanes, visible};
+        RedwoodStatus status = pool->run(pool->context, lanes, decode_pairs, &job);
+        return status == REDWOOD_OK ? finish_pairs(&job) : status;
+    }
     if (p->queries == 1 && visible >= 2 * DECODE_KEY_TILE && work == tasks && work <= pool->worker_count / 2) {
         size_t parts = pool->worker_count / work;
         size_t blocks = visible / DECODE_KEY_TILE + (visible % DECODE_KEY_TILE != 0);
