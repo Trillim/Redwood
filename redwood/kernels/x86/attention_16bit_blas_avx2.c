@@ -434,6 +434,12 @@ SIMD static inline __attribute__((always_inline)) bool group_block(
     __m256i largest = _mm256_setzero_si256();
     for (size_t key = 0; key < count; ++key) {
         const uint16_t *k = keys + key * p->k_strides[1];
+        if (count - key > 4 && p->k_strides[1] > p->key_dim) {
+            const uint16_t *next = keys + (key + 4) * p->k_strides[1];
+            for (size_t c = 0; c < p->key_dim; c += 32) {
+                _mm_prefetch((const char *)(next + c), _MM_HINT_T0);
+            }
+        }
         __m256 lo[GROUP], hi[GROUP];
         for (size_t h = 0; h < heads; ++h) lo[h] = hi[h] = _mm256_setzero_ps();
         for (size_t c = 0; c < p->key_dim; c += 16) {
@@ -460,6 +466,12 @@ SIMD static inline __attribute__((always_inline)) bool group_block(
     }
     for (size_t key = 0; key < count; ++key) {
         const uint16_t *v = values + key * p->v_strides[1];
+        if (count - key > 4 && p->v_strides[1] > p->value_dim) {
+            const uint16_t *next = values + (key + 4) * p->v_strides[1];
+            for (size_t c = 0; c < p->value_dim; c += 32) {
+                _mm_prefetch((const char *)(next + c), _MM_HINT_T0);
+            }
+        }
         __m256 weight[GROUP];
         for (size_t h = 0; h < heads; ++h) weight[h] = _mm256_set1_ps(scores[h][key]);
         for (size_t c = 0; c < p->value_dim; c += 8) {

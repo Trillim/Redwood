@@ -127,6 +127,126 @@ FAST static RedwoodStatus project(void *opaque, size_t tile, size_t worker) {
     return project_rows(t, row, rows, first, end, p->a_dtype, p->b_dtype);
 }
 
+FAST static RedwoodStatus decode(void *opaque, size_t tile, size_t worker) {
+    (void)worker;
+    const Task *t = opaque;
+    const RedwoodMatmulParameters *p = t->p;
+    size_t first = tile * 32, end = p->n - first < 32 ? p->n : first + 32;
+    for (size_t col = first; col < end; col += 8) {
+        __m256 sums[8] = {0};
+        for (size_t block = 0; block < p->k; block += 1024) {
+            if (t->context->is_cancelled(t->context->cancellation_context)) {
+                return REDWOOD_CANCELLED;
+            }
+            size_t last = p->k - block < 1024 ? p->k : block + 1024;
+            for (size_t k = block; k < last; k += 8) {
+                __m256 x = load8(t->input, k, p->a_dtype);
+                for (size_t i = 0; i < 8; ++i) {
+                    size_t index = (col + i) * p->b_col_stride + k;
+                    sums[i] = _mm256_fmadd_ps(x, load8(t->weight, index, REDWOOD_FP16), sums[i]);
+                }
+            }
+        }
+        for (size_t i = 0; i < 8; ++i) {
+            store(t, 0, col + i, sum8(sums[i]));
+        }
+    }
+    return REDWOOD_OK;
+}
+
+enum { MR = 6, NR = 16, ROWS = 96, COLS = 128, DEPTH = 64 };
+
+static bool use_packed(const RedwoodMatmulParameters *p) {
+    return p->m >= 32 && p->n >= 64 && p->n % NR == 0 && p->k >= 128 && p->k % 8 == 0 &&
+           p->b_dtype == REDWOOD_FP16 && (p->a_dtype == REDWOOD_BF16 || p->a_dtype == REDWOOD_FP32) &&
+           p->out_dtype == REDWOOD_FP32;
+}
+
+FAST static inline void pack_weights8(const uint16_t *w, size_t stride, float *b) {
+    __m256 a[8], t[8];
+    for (size_t i = 0; i < 8; ++i) a[i] = _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *)(w + i * stride)));
+    for (size_t i = 0; i < 8; i += 2) {
+        t[i] = _mm256_unpacklo_ps(a[i], a[i + 1]);
+        t[i + 1] = _mm256_unpackhi_ps(a[i], a[i + 1]);
+    }
+    for (size_t i = 0; i < 8; i += 4) {
+        a[i] = _mm256_shuffle_ps(t[i], t[i + 2], 0x44);
+        a[i + 1] = _mm256_shuffle_ps(t[i], t[i + 2], 0xee);
+        a[i + 2] = _mm256_shuffle_ps(t[i + 1], t[i + 3], 0x44);
+        a[i + 3] = _mm256_shuffle_ps(t[i + 1], t[i + 3], 0xee);
+    }
+    for (size_t i = 0; i < 4; ++i) {
+        _mm256_storeu_ps(b + i * 16, _mm256_permute2f128_ps(a[i], a[i + 4], 0x20));
+        _mm256_storeu_ps(b + (i + 4) * 16, _mm256_permute2f128_ps(a[i], a[i + 4], 0x31));
+    }
+}
+
+// Twelve accumulators keep a 6x16 tile in registers across the reduction.
+FAST static inline __attribute__((always_inline)) void multiply_tile(
+    const float *restrict a, const float *restrict b, float *restrict c, size_t n, size_t k, bool first
+) {
+    __m256 acc[MR][NR / 8];
+    for (size_t i = 0; i < MR; ++i) {
+        for (size_t j = 0; j < NR / 8; ++j) {
+            acc[i][j] = first ? _mm256_setzero_ps() : _mm256_loadu_ps(c + i * n + j * 8);
+        }
+    }
+    for (size_t t = 0; t < k; ++t) {
+        __m256 y[NR / 8];
+        for (size_t j = 0; j < NR / 8; ++j) {
+            y[j] = _mm256_loadu_ps(b + t * NR + j * 8);
+        }
+        for (size_t i = 0; i < MR; ++i) {
+            __m256 x = _mm256_broadcast_ss(a + i * k + t);
+            for (size_t j = 0; j < NR / 8; ++j) {
+                acc[i][j] = _mm256_fmadd_ps(x, y[j], acc[i][j]);
+            }
+        }
+    }
+    for (size_t i = 0; i < MR; ++i) {
+        for (size_t j = 0; j < NR / 8; ++j) {
+            _mm256_storeu_ps(c + i * n + j * 8, acc[i][j]);
+        }
+    }
+}
+
+FAST static RedwoodStatus packed(void *opaque, size_t tile, size_t worker) {
+    (void)worker;
+    const Task *t = opaque;
+    const RedwoodMatmulParameters *p = t->p;
+    size_t tiles = (p->n + COLS - 1) / COLS;
+    size_t row = tile / tiles * ROWS, col = tile % tiles * COLS;
+    size_t m = p->m - row < ROWS ? p->m - row : ROWS;
+    size_t n = p->n - col < COLS ? p->n - col : COLS;
+    float a[ROWS * DEPTH], b[NR * DEPTH], c[ROWS * COLS];
+    for (size_t start = 0; start < p->k; start += DEPTH) {
+        if (t->context->is_cancelled(t->context->cancellation_context)) return REDWOOD_CANCELLED;
+        size_t k = p->k - start < DEPTH ? p->k - start : DEPTH;
+        for (size_t i = 0; i < m; ++i) {
+            for (size_t d = 0; d < k; d += 8) {
+                __m256 x = load8(t->input, (row + i) * p->a_row_stride + start + d, p->a_dtype);
+                _mm256_storeu_ps(a + i * k + d, x);
+            }
+        }
+        for (size_t i = m; i % MR; ++i) memset(a + i * k, 0, k * sizeof(float));
+        for (size_t j = 0; j < n; j += NR) {
+            const uint16_t *w = (const uint16_t *)t->weight + (col + j) * p->b_col_stride + start;
+            for (size_t d = 0; d < k; d += 8) {
+                pack_weights8(w + d, p->b_col_stride, b + d * NR);
+                pack_weights8(w + 8 * p->b_col_stride + d, p->b_col_stride, b + d * NR + 8);
+            }
+            for (size_t i = 0; i < m; i += MR) {
+                multiply_tile(a + i * k, b, c + i * n + j, n, k, start == 0);
+            }
+        }
+    }
+    for (size_t i = 0; i < m; ++i) {
+        size_t index = (row + i) * p->n + col;
+        memcpy((float *)t->output + index, c + i * n, n * sizeof(float));
+    }
+    return REDWOOD_OK;
+}
+
 REDWOOD_KERNEL RedwoodStatus redwood_x86_dense_avx2_f16c(void *const *outputs, const void *const *inputs, void *scratch,
                                                     const void *parameters, const RedwoodKernelContext *context) {
     const RedwoodMatmulParameters *p = parameters;
@@ -134,6 +254,13 @@ REDWOOD_KERNEL RedwoodStatus redwood_x86_dense_avx2_f16c(void *const *outputs, c
     if (!p->m || !p->n) return REDWOOD_OK;
     (void)scratch;
     Task task = {outputs[0], inputs[0], inputs[1], p, context};
+    if (p->m == 1 && p->b_dtype == REDWOOD_FP16 && p->k % 8 == 0 && p->n % 8 == 0) {
+        return context->thread_pool->run(context->thread_pool->context, (p->n + 31) / 32, decode, &task);
+    }
+    if (use_packed(p)) {
+        size_t count = ((p->m + ROWS - 1) / ROWS) * ((p->n + COLS - 1) / COLS);
+        return context->thread_pool->run(context->thread_pool->context, count, packed, &task);
+    }
     size_t rows = p->m / 4 + (p->m % 4 != 0), tiles = p->n / 64 + (p->n % 64 != 0);
     return context->thread_pool->run(context->thread_pool->context, rows * tiles, project, &task);
 }

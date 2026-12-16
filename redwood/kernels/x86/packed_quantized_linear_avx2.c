@@ -7,6 +7,9 @@
 enum {
     PACKED_ROWS = 4,
     PACKED_PREFILL_ROWS = 8,
+    INT6_ROWS = 16,
+    INTERLEAVED_ROWS = 32,
+    INTERLEAVED_BYTES = 32 + sizeof(int32_t),
     PACKED_COLUMNS = 16,
     PACKED_SUM_MAX_BYTES = 2 * 1024 * 1024,
 };
@@ -43,14 +46,17 @@ static bool centered_codes(uint32_t dtype) {
     return dtype == REDWOOD_GRP_INT4 || dtype == REDWOOD_GRP_INT5;
 }
 
-static size_t activation_sum_space(size_t tokens, size_t groups, uint32_t dtype) {
-    if (!centered_codes(dtype)) {
+static size_t int6_group_bytes(size_t tokens) {
+    return 16 * sizeof(int16_t) + (tokens >= INT6_ROWS ? 256 : 0);
+}
+
+static size_t activation_space(size_t tokens, size_t groups, uint32_t dtype) {
+    if (!tokens || (!centered_codes(dtype) && dtype != REDWOOD_DUBGRP_INT6)) {
         return 0;
     }
-    if (groups > PACKED_SUM_MAX_BYTES / sizeof(int16_t)) {
-        return tokens == 0 ? 0 : PACKED_SUM_MAX_BYTES;
-    }
-    size_t row_bytes = groups * sizeof(int16_t);
+    size_t bytes = dtype == REDWOOD_DUBGRP_INT6 ? int6_group_bytes(tokens) : INTERLEAVED_BYTES;
+    if (groups > PACKED_SUM_MAX_BYTES / bytes) return PACKED_SUM_MAX_BYTES;
+    size_t row_bytes = groups * bytes;
     return tokens > PACKED_SUM_MAX_BYTES / row_bytes ? PACKED_SUM_MAX_BYTES : tokens * row_bytes;
 }
 
@@ -85,7 +91,7 @@ static RedwoodStatus requirements(const void *parameters, size_t *inputs, size_t
     inputs[1] = p->outputs * groups * record;
     inputs[2] = p->tokens * sizeof(float);
     outputs[0] = p->tokens * p->outputs * bytes;
-    *scratch = activation_sum_space(p->tokens, groups, p->weight_dtype);
+    *scratch = activation_space(p->tokens, groups, p->weight_dtype);
     return REDWOOD_OK;
 }
 
@@ -125,11 +131,57 @@ static PACKED_TARGET int32_t sum_lanes(__m256i value) {
     return _mm_cvtsi128_si32(sum);
 }
 
+static bool interleaved_decode(const Task *task) {
+    return task->activation_sums && centered_codes(task->p->weight_dtype) && task->p->tokens == 1 && task->groups >= 8 &&
+           task->groups <= PACKED_SUM_MAX_BYTES / INTERLEAVED_BYTES;
+}
+
+static PACKED_TARGET RedwoodStatus prepare_int6(const Task *task, const int8_t *input, size_t row) {
+    // Negate each 16-element sum so adding the correction centers unsigned INT6 codes.
+    int16_t *sums = task->activation_sums + row * task->groups * 16;
+    if (task->p->width % 256 != 0) {
+        memset(sums + (task->groups - 1) * 16, 0, 16 * sizeof(int16_t));
+    }
+    for (size_t k = 0; k < task->p->width; k += 32) {
+        if ((k & 1023) == 0 && task->context->is_cancelled(task->context->cancellation_context)) {
+            return REDWOOD_CANCELLED;
+        }
+        __m256i x = _mm256_loadu_si256((const __m256i *)(input + k));
+        __m256i pairs = _mm256_maddubs_epi16(_mm256_set1_epi8(1), x);
+        __m256i sum = _mm256_madd_epi16(pairs, _mm256_set1_epi16(-1));
+        sum = _mm256_hadd_epi32(sum, sum);
+        sum = _mm256_hadd_epi32(sum, sum);
+        sums[k / 16] = (int16_t)_mm256_extract_epi32(sum, 0);
+        sums[k / 16 + 1] = (int16_t)_mm256_extract_epi32(sum, 4);
+    }
+    size_t first = row - row % INT6_ROWS;
+    if (row % 2 == 0 && task->p->tokens - first >= INT6_ROWS) {
+        size_t width = task->p->width;
+        int8_t *packed = (int8_t *)(task->activation_sums + task->p->tokens * task->groups * 16);
+        // Interleave row pairs in 8-byte chunks within each 16-element subgroup.
+        packed += first * width + (row - first) * 32;
+        for (size_t k = 0; k < width; k += 32) {
+            if ((k & 1023) == 0 && task->context->is_cancelled(task->context->cancellation_context)) {
+                return REDWOOD_CANCELLED;
+            }
+            __m256i a = _mm256_loadu_si256((const __m256i *)(input + k));
+            __m256i b = _mm256_loadu_si256((const __m256i *)(input + k + width));
+            _mm256_storeu_si256((__m256i *)(packed + k * INT6_ROWS), _mm256_unpacklo_epi64(a, b));
+            _mm256_storeu_si256((__m256i *)(packed + k * INT6_ROWS + 32), _mm256_unpackhi_epi64(a, b));
+        }
+    }
+    return REDWOOD_OK;
+}
+
 static PACKED_TARGET RedwoodStatus sum_activation(void *opaque, size_t row, size_t worker) {
     (void)worker;
     const Task *task = opaque;
     const int8_t *input = task->input + row * task->p->width;
+    if (task->p->weight_dtype == REDWOOD_DUBGRP_INT6) {
+        return prepare_int6(task, input, row);
+    }
     int16_t *sums = task->activation_sums + row * task->groups;
+    size_t lane = row % INTERLEAVED_ROWS;
     const __m256i bytes = _mm256_set1_epi8(1);
     const __m256i words = _mm256_set1_epi16(1);
     for (size_t g = 0; g < task->groups; ++g) {
@@ -138,7 +190,26 @@ static PACKED_TARGET RedwoodStatus sum_activation(void *opaque, size_t row, size
         }
         __m256i x = _mm256_loadu_si256((const __m256i *)(input + g * 32));
         __m256i pairs = _mm256_maddubs_epi16(bytes, x);
-        sums[g] = (int16_t)sum_lanes(_mm256_madd_epi16(pairs, words));
+        int32_t sum = sum_lanes(_mm256_madd_epi16(pairs, words));
+        if (task->rows_per_tile == INTERLEAVED_ROWS) {
+            // Each vector holds four consecutive activations from each of eight rows.
+            size_t base = (row - lane) * task->groups + g * INTERLEAVED_ROWS;
+            int8_t *panel = (int8_t *)task->activation_sums + base * INTERLEAVED_BYTES;
+            for (size_t k = 0; k < 8; ++k) {
+                memcpy(panel + (k * INTERLEAVED_ROWS + lane) * 4, input + g * 32 + k * 4, 4);
+            }
+            int32_t offset = sum * (task->p->weight_dtype == REDWOOD_GRP_INT4 ? 8 : 16);
+            memcpy(panel + INTERLEAVED_ROWS * 32 + lane * sizeof(offset), &offset, sizeof(offset));
+        } else {
+            sums[g] = (int16_t)sum;
+            if (interleaved_decode(task) && g < task->groups / 8 * 8) {
+                // Pair adjacent groups so both low halves and both high halves are contiguous.
+                int8_t *reordered = (int8_t *)(sums + task->groups);
+                size_t i = (g / 2) * 64 + (g % 2) * 16;
+                memcpy(reordered + i, input + g * 32, 16);
+                memcpy(reordered + i + 32, input + g * 32 + 16, 16);
+            }
+        }
     }
     return REDWOOD_OK;
 }
@@ -245,6 +316,202 @@ static PACKED_TARGET bool packed_dot(const Block *block, const int8_t *input, si
     return true;
 }
 
+static inline __attribute__((always_inline)) PACKED_TARGET RedwoodStatus centered_prefill(
+    const Task *task, size_t row, size_t first, size_t end, uint32_t dtype
+) {
+    const Parameters *p = task->p;
+    enum { n = INTERLEAVED_ROWS / 8 };
+    const int8_t *x = (int8_t *)task->activation_sums + row * task->groups * INTERLEAVED_BYTES;
+    for (size_t column = first; column < end; ++column) {
+        __m256 total[n] = {0};
+        for (size_t g = 0; g < task->groups; ++g) {
+            if ((g & 31) == 0 && task->context->is_cancelled(task->context->cancellation_context)) {
+                return REDWOOD_CANCELLED;
+            }
+            size_t i = column * task->groups + g;
+            Block block = {task->values + i * 16, task->high + i * (dtype == REDWOOD_GRP_INT4 ? 0 : 4), NULL, dtype};
+            __m256i w = unpack_q4_q5(&block);
+            const __m256i *panel = (const __m256i *)(x + g * INTERLEAVED_ROWS * INTERLEAVED_BYTES);
+            // Each int16 lane holds at most eight products, even for Q5 and -128.
+            __m256i sums[n] = {0};
+            for (size_t h = 0; h < 2; ++h) {
+                __m256i pair[n] = {0};
+                for (size_t k = h * 4; k < h * 4 + 4; ++k) {
+                    __m256i weight = _mm256_permutevar8x32_epi32(w, _mm256_set1_epi32(k));
+                    for (size_t r = 0; r < n; ++r) {
+                        __m256i a = _mm256_loadu_si256(panel + k * n + r);
+                        pair[r] = _mm256_add_epi16(pair[r], _mm256_maddubs_epi16(weight, a));
+                    }
+                }
+                for (size_t r = 0; r < n; ++r) {
+                    sums[r] = _mm256_add_epi32(sums[r], _mm256_madd_epi16(pair[r], _mm256_set1_epi16(1)));
+                }
+            }
+            __m256 scale = _mm256_set1_ps(weight_scale(task, i));
+            for (size_t r = 0; r < n; ++r) {
+                __m256i offset = _mm256_loadu_si256(panel + 8 * n + r);
+                __m256 dot = _mm256_cvtepi32_ps(_mm256_sub_epi32(sums[r], offset));
+                total[r] = _mm256_add_ps(total[r], _mm256_mul_ps(scale, dot));
+            }
+        }
+        for (size_t r = 0; r < n; ++r) {
+            float result[8];
+            _mm256_storeu_ps(result, _mm256_div_ps(total[r], _mm256_loadu_ps(task->activation_scales + row + 8 * r)));
+            for (size_t j = 0; j < 8; ++j) {
+                redwood_store(task->output, (row + r * 8 + j) * p->outputs + column, p->output_dtype, (RedwoodValue){.f = result[j]});
+            }
+        }
+    }
+    return REDWOOD_OK;
+}
+
+static PACKED_TARGET __m256i fifth_bits(__m256i high, __m256i indices) {
+    __m128i bits = _mm_setr_epi8(1, 2, 4, 8, 16, 32, 64, -128, 1, 2, 4, 8, 16, 32, 64, -128);
+    __m256i mask = _mm256_broadcastsi128_si256(bits);
+    __m256i spread = _mm256_shuffle_epi8(high, indices);
+    return _mm256_and_si256(_mm256_cmpeq_epi8(_mm256_and_si256(spread, mask), mask), _mm256_set1_epi8(16));
+}
+
+static inline __attribute__((always_inline)) PACKED_TARGET RedwoodStatus centered_decode(
+    const Task *task, size_t first, size_t end, uint32_t dtype
+) {
+    const Parameters *p = task->p;
+    const int16_t *sums = task->activation_sums;
+    const int8_t *x = (const int8_t *)(sums + task->groups);
+    for (size_t column = first; column < end; ++column) {
+        float total = 0;
+        size_t g = 0;
+        while (g + 8 <= task->groups) {
+            if (task->context->is_cancelled(task->context->cancellation_context)) {
+                return REDWOOD_CANCELLED;
+            }
+            size_t limit = task->groups - g > 128 ? g + 128 : task->groups;
+            for (; g + 8 <= limit; g += 8) {
+                size_t i = column * task->groups + g;
+                __m256i pairs[4];
+                const __m256i mask = _mm256_set1_epi8(15);
+                for (size_t r = 0; r < 4; ++r) {
+                    __m256i packed = _mm256_loadu_si256((const __m256i *)(task->values + i * 16 + r * 32));
+                    __m256i lo = _mm256_and_si256(packed, mask);
+                    __m256i hi = _mm256_and_si256(_mm256_srli_epi16(packed, 4), mask);
+                    if (dtype == REDWOOD_GRP_INT5) {
+                        __m256i high = _mm256_broadcastq_epi64(
+                            _mm_loadl_epi64((const __m128i *)(task->high + i * 4 + r * 8)));
+                        const __m256i indices = _mm256_setr_epi8(
+                            0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1,
+                            4, 4, 4, 4, 4, 4, 4, 4, 5, 5, 5, 5, 5, 5, 5, 5);
+                        lo = _mm256_or_si256(lo, fifth_bits(high, indices));
+                        hi = _mm256_or_si256(hi, fifth_bits(high, _mm256_add_epi8(indices, _mm256_set1_epi8(2))));
+                    }
+                    const int8_t *a = x + g * 32 + r * 64;
+                    __m256i a0 = _mm256_loadu_si256((const __m256i *)a);
+                    __m256i a1 = _mm256_loadu_si256((const __m256i *)(a + 32));
+                    pairs[r] = _mm256_add_epi16(_mm256_maddubs_epi16(lo, a0), _mm256_maddubs_epi16(hi, a1));
+                }
+                // Widen after eight products to keep even 31 * -128 exact.
+                __m256i ab = _mm256_hadd_epi16(pairs[0], pairs[1]);
+                __m256i cd = _mm256_hadd_epi16(pairs[2], pairs[3]);
+                __m256i ones = _mm256_set1_epi16(1);
+                __m256i raw = _mm256_hadd_epi32(_mm256_madd_epi16(ab, ones), _mm256_madd_epi16(cd, ones));
+                __m256i dot = _mm256_permutevar8x32_epi32(raw, _mm256_setr_epi32(0, 4, 1, 5, 2, 6, 3, 7));
+                __m256i sum = _mm256_cvtepi16_epi32(_mm_loadu_si128((const __m128i *)(sums + g)));
+                __m256i offset = _mm256_slli_epi32(sum, dtype == REDWOOD_GRP_INT4 ? 3 : 4);
+                __m256i scale = _mm256_cvtepu16_epi32(_mm_loadu_si128((const __m128i *)(task->scales + i * 2)));
+                __m256 f = _mm256_castsi256_ps(_mm256_slli_epi32(scale, 16));
+                // Preserve scalar accumulation order across independently scaled groups.
+                float products[8];
+                _mm256_storeu_ps(products, _mm256_mul_ps(f, _mm256_cvtepi32_ps(_mm256_sub_epi32(dot, offset))));
+                for (size_t r = 0; r < 8; ++r) {
+                    total += products[r];
+                }
+            }
+        }
+        for (; g < task->groups; ++g) {
+            if ((g & 31) == 0 && task->context->is_cancelled(task->context->cancellation_context)) {
+                return REDWOOD_CANCELLED;
+            }
+            size_t i = column * task->groups + g;
+            Block block = {task->values + i * 16, task->high + i * (dtype == REDWOOD_GRP_INT4 ? 0 : 4), NULL, dtype};
+            int32_t dot;
+            packed_centered_dot(&block, task->input + g * 32, p->width, sums + g, task->groups, 1, &dot);
+            total += (float)dot * weight_scale(task, i);
+        }
+        RedwoodValue result = {.f = total / task->activation_scales[0]};
+        redwood_store(task->output, column, p->output_dtype, result);
+    }
+    return REDWOOD_OK;
+}
+
+static PACKED_TARGET inline void int6_dot(
+    const Block *block, const int8_t *input, size_t stride, size_t groups, size_t count,
+    size_t rows, const int16_t *activation_sums, int32_t *sums
+) {
+    __m256i acc[INT6_ROWS] = {0};
+    __m256i subscales = _mm256_cvtepi8_epi16(_mm_loadu_si128((const __m128i *)block->subscales));
+    __m256i correction = _mm256_slli_epi16(subscales, 5);
+    for (size_t r = 0; r < rows; ++r) {
+        __m256i act = _mm256_loadu_si256((const __m256i *)(activation_sums + r * groups * 16));
+        acc[r] = _mm256_madd_epi16(act, correction);
+    }
+    if (rows == INT6_ROWS) {
+        for (size_t i = 0; i < INT6_ROWS / 2; ++i) {
+            acc[i] = _mm256_hadd_epi32(acc[i * 2], acc[i * 2 + 1]);
+        }
+    }
+    const __m256i nibble = _mm256_set1_epi8(15);
+    const __m256i upper = _mm256_set1_epi8(48);
+    for (size_t half = 0; half * 128 < count; ++half) {
+        __m256i sub = half ? _mm256_permute2x128_si256(subscales, subscales, 0x11)
+                           : _mm256_permute2x128_si256(subscales, subscales, 0x00);
+        __m256i a = _mm256_loadu_si256((const __m256i *)(block->values + half * 64));
+        __m256i b = _mm256_loadu_si256((const __m256i *)(block->values + half * 64 + 32));
+        __m256i hi = _mm256_loadu_si256((const __m256i *)(block->high + half * 32));
+        __m256i weights[4] = {
+            _mm256_or_si256(_mm256_and_si256(a, nibble), _mm256_and_si256(_mm256_slli_epi16(hi, 4), upper)),
+            _mm256_or_si256(_mm256_and_si256(_mm256_srli_epi16(a, 4), nibble), _mm256_and_si256(_mm256_slli_epi16(hi, 2), upper)),
+            _mm256_or_si256(_mm256_and_si256(b, nibble), _mm256_and_si256(hi, upper)),
+            _mm256_or_si256(_mm256_and_si256(_mm256_srli_epi16(b, 4), nibble), _mm256_and_si256(_mm256_srli_epi16(hi, 2), upper)),
+        };
+        for (size_t lane = 0; lane < 4 && half * 128 + lane * 32 < count; ++lane) {
+            __m256i indices = _mm256_set_m128i(_mm_set1_epi16(0x0302), _mm_set1_epi16(0x0100));
+            __m256i mask = _mm256_add_epi8(indices, _mm256_set1_epi8((char)(lane * 4)));
+            __m256i scale = _mm256_shuffle_epi8(sub, mask);
+            size_t k = half * 128 + lane * 32;
+            if (rows == INT6_ROWS) {
+                const int8_t *x = input + k * INT6_ROWS;
+                __m256i lo = _mm256_unpacklo_epi64(weights[lane], weights[lane]);
+                __m256i hi = _mm256_unpackhi_epi64(weights[lane], weights[lane]);
+                for (size_t i = 0; i < INT6_ROWS / 2; ++i) {
+                    __m256i a = _mm256_maddubs_epi16(lo, _mm256_loadu_si256((const __m256i *)(x + i * 64)));
+                    __m256i b = _mm256_maddubs_epi16(hi, _mm256_loadu_si256((const __m256i *)(x + i * 64 + 32)));
+                    // Four products still fit in int16, even at 4 * 63 * -128.
+                    __m256i products = _mm256_add_epi16(a, b);
+                    acc[i] = _mm256_add_epi32(acc[i], _mm256_madd_epi16(products, scale));
+                }
+            } else {
+                for (size_t r = 0; r < rows; ++r) {
+                    __m256i codes = _mm256_loadu_si256((const __m256i *)(input + k + r * stride));
+                    __m256i pairs = _mm256_maddubs_epi16(weights[lane], codes);
+                    acc[r] = _mm256_add_epi32(acc[r], _mm256_madd_epi16(pairs, scale));
+                }
+            }
+        }
+    }
+    if (rows == INT6_ROWS) {
+        for (size_t i = 0; i < INT6_ROWS / 2; i += 4) {
+            __m256i a = _mm256_hadd_epi32(acc[i], acc[i + 1]);
+            __m256i b = _mm256_hadd_epi32(acc[i + 2], acc[i + 3]);
+            __m256i lo = _mm256_permute2x128_si256(a, b, 0x20);
+            __m256i hi = _mm256_permute2x128_si256(a, b, 0x31);
+            _mm256_storeu_si256((__m256i *)(sums + i * 2), _mm256_add_epi32(lo, hi));
+        }
+        return;
+    }
+    for (size_t r = 0; r < rows; ++r) {
+        sums[r] = sum_lanes(acc[r]);
+    }
+}
+
 static PACKED_TARGET RedwoodStatus project(void *opaque, size_t tile, size_t worker) {
     (void)worker;
     const Task *task = opaque;
@@ -254,6 +521,16 @@ static PACKED_TARGET RedwoodStatus project(void *opaque, size_t tile, size_t wor
     size_t rows = p->tokens - row < task->rows_per_tile ? p->tokens - row : task->rows_per_tile;
     size_t first = tile % task->column_tiles * task->columns;
     size_t end = p->outputs - first < task->columns ? p->outputs : first + task->columns;
+    if (rows == INTERLEAVED_ROWS) {
+        return p->weight_dtype == REDWOOD_GRP_INT4
+            ? centered_prefill(task, row, first, end, REDWOOD_GRP_INT4)
+            : centered_prefill(task, row, first, end, REDWOOD_GRP_INT5);
+    }
+    if (interleaved_decode(task)) {
+        return p->weight_dtype == REDWOOD_GRP_INT4
+            ? centered_decode(task, first, end, REDWOOD_GRP_INT4)
+            : centered_decode(task, first, end, REDWOOD_GRP_INT5);
+    }
     int8_t tail[PACKED_ROWS * 32];
     size_t remainder = p->width % 32;
     if (remainder != 0) {
@@ -263,7 +540,7 @@ static PACKED_TARGET RedwoodStatus project(void *opaque, size_t tile, size_t wor
         }
     }
     for (size_t column = first; column < end; ++column) {
-        float totals[PACKED_PREFILL_ROWS] = {0};
+        float totals[INT6_ROWS] = {0};
         for (size_t g = 0; g < task->groups; ++g) {
             size_t k = g * layout->width;
             if ((k & 1023) == 0 && task->context->is_cancelled(task->context->cancellation_context)) {
@@ -277,9 +554,23 @@ static PACKED_TARGET RedwoodStatus project(void *opaque, size_t tile, size_t wor
                 task->subscales + index * layout->subscales,
                 p->weight_dtype,
             };
-            int32_t sums[PACKED_PREFILL_ROWS];
+            int32_t sums[INT6_ROWS];
             const int8_t *input = task->input + row * p->width + k;
-            if (task->activation_sums != NULL) {
+            if (task->activation_sums && p->weight_dtype == REDWOOD_DUBGRP_INT6) {
+                const int16_t *act = task->activation_sums + (row * task->groups + g) * 16;
+                if (rows == INT6_ROWS) {
+                    const int8_t *packed = (const int8_t *)(task->activation_sums + p->tokens * task->groups * 16);
+                    int6_dot(&block, packed + row * p->width + k * INT6_ROWS, p->width, task->groups, count, INT6_ROWS, act, sums);
+                } else if (rows == 1) {
+                    if (count == 256) {
+                        int6_dot(&block, input, p->width, task->groups, 256, 1, act, sums);
+                    } else {
+                        int6_dot(&block, input, p->width, task->groups, count, 1, act, sums);
+                    }
+                } else {
+                    int6_dot(&block, input, p->width, task->groups, count, rows, act, sums);
+                }
+            } else if (task->activation_sums != NULL) {
                 packed_centered_dot(&block, input, p->width, task->activation_sums + row * task->groups + g,
                     task->groups, rows, sums);
             } else if (!packed_dot(&block, input, p->width, rows, count, tail, sums)) {
@@ -333,8 +624,17 @@ REDWOOD_KERNEL RedwoodStatus redwood_x86_packed_quantized_linear_avx2(
     size_t tiles = p->outputs / columns + (p->outputs % columns != 0);
     size_t capacity = p->tokens;
     size_t rows_per_tile = PACKED_ROWS;
-    size_t sum_space = activation_sum_space(p->tokens, groups, p->weight_dtype);
-    if (scratch != NULL && p->width % 32 == 0 && groups <= sum_space / sizeof(int16_t) && p->outputs >= PACKED_COLUMNS) {
+    size_t sum_space = activation_space(p->tokens, groups, p->weight_dtype);
+    if (p->weight_dtype == REDWOOD_DUBGRP_INT6) {
+        size_t bytes = int6_group_bytes(p->tokens);
+        if (scratch && p->width % 32 == 0 && groups <= sum_space / bytes) {
+            capacity = sum_space / bytes / groups;
+            if (capacity >= INT6_ROWS) capacity -= capacity % INT6_ROWS;
+            rows_per_tile = INT6_ROWS;
+        } else {
+            scratch = NULL;
+        }
+    } else if (scratch != NULL && p->width % 32 == 0 && groups <= sum_space / sizeof(int16_t) && p->outputs >= PACKED_COLUMNS) {
         capacity = sum_space / sizeof(int16_t) / groups;
         if (p->weight_dtype == REDWOOD_GRP_INT5 && p->tokens >= PACKED_PREFILL_ROWS && tiles >= workers) {
             rows_per_tile = PACKED_PREFILL_ROWS;
@@ -347,11 +647,21 @@ REDWOOD_KERNEL RedwoodStatus redwood_x86_packed_quantized_linear_avx2(
     for (size_t first = 0; first < p->tokens;) {
         Parameters panel = *p;
         panel.tokens = p->tokens - first < capacity ? p->tokens - first : capacity;
+        size_t packed_rows = sum_space / groups / INTERLEAVED_BYTES;
+        size_t rows = rows_per_tile;
+        if (scratch && centered_codes(p->weight_dtype) && panel.tokens >= INTERLEAVED_ROWS &&
+            packed_rows >= INTERLEAVED_ROWS && tiles >= workers) {
+            if (panel.tokens > packed_rows) {
+                panel.tokens = packed_rows;
+            }
+            panel.tokens -= panel.tokens % INTERLEAVED_ROWS;
+            rows = INTERLEAVED_ROWS;
+        }
         Task task = {
             (uint8_t *)outputs[0] + first * p->outputs * itemsize,
             (const int8_t *)inputs[0] + first * p->width,
             values, scales, high, subscales, (const float *)inputs[2] + first,
-            scratch, &panel, layout, groups, columns, tiles, rows_per_tile, context,
+            scratch, &panel, layout, groups, columns, tiles, rows, context,
         };
         if (scratch != NULL) {
             RedwoodStatus status = panel.tokens == 1 ? sum_activation(&task, 0, 0)
@@ -360,7 +670,7 @@ REDWOOD_KERNEL RedwoodStatus redwood_x86_packed_quantized_linear_avx2(
                 return status;
             }
         }
-        size_t jobs = (panel.tokens / rows_per_tile + (panel.tokens % rows_per_tile != 0)) * tiles;
+        size_t jobs = (panel.tokens / rows + (panel.tokens % rows != 0)) * tiles;
         RedwoodStatus status = jobs == 1 ? project(&task, 0, 0) : pool->run(pool->context, jobs, project, &task);
         if (status != REDWOOD_OK) {
             return status;
