@@ -139,15 +139,8 @@ SIMD static RedwoodStatus decode(void *opaque, size_t tile, size_t worker) {
         acc1 = _mm256_fmadd_ps(product(magnitude, x, w1), scale1, acc1);                                               \
     } while (0)
 
-SIMD static RedwoodStatus prefill4(void *opaque, size_t tile, size_t worker) {
-    (void)worker;
-    const Task local = *(const Task *)opaque;
-    const Task *task = &local;
+SIMD static RedwoodStatus prefill4(const Task *task, size_t row, size_t rows, size_t first, size_t end) {
     const Parameters *p = &task->p;
-    size_t tiles = p->outputs / 64 + (p->outputs % 64 != 0);
-    size_t row = tile / tiles * 4, first = tile % tiles * 64;
-    size_t rows = p->tokens - row < 4 ? p->tokens - row : 4;
-    size_t end = p->outputs - first < 64 ? p->outputs : first + 64;
     for (size_t column = first; column < end; column += 2) {
         if (task->context->is_cancelled(task->context->cancellation_context)) return REDWOOD_CANCELLED;
         size_t second = column + 1 < end ? column + 1 : column;
@@ -187,58 +180,62 @@ SIMD static RedwoodStatus prefill4(void *opaque, size_t tile, size_t worker) {
     }
     return REDWOOD_OK;
 }
+#undef ACCUMULATE
+
 SIMD static RedwoodStatus prefill(void *opaque, size_t tile, size_t worker) {
+    (void)worker;
     const Task local = *(const Task *)opaque;
     const Task *task = &local;
     const Parameters *p = &task->p;
     size_t tiles = p->outputs / 64 + (p->outputs % 64 != 0);
-    size_t row = tile / tiles * 8, first = tile % tiles * 64;
-    size_t count = p->tokens - row;
+    size_t row = tile / tiles * 10, first = tile % tiles * 64;
+    size_t count = p->tokens - row < 10 ? p->tokens - row : 10;
     size_t end = p->outputs - first < 64 ? p->outputs : first + 64;
-    if (count < 8 || (end - first) % 2) {
-        size_t base = tile / tiles * 2 * tiles + tile % tiles;
-        RedwoodStatus status = prefill4(opaque, base, worker);
-        if (status != REDWOOD_OK || count <= 4) return status;
-        return prefill4(opaque, base + tiles, worker);
+    // Reuse the absolute weight across rows. VPSIGNB cannot negate an activation of -128.
+    bool full = count == 10 && (end - first) % 2 == 0;
+    if (full) {
+        const int8_t *x = task->input + row * p->width;
+        __m256i minimum = _mm256_setzero_si256();
+        for (size_t k = 0; k < 10 * p->width; k += 64) {
+            if ((k & 32767) == 0 && task->context->is_cancelled(task->context->cancellation_context))
+                return REDWOOD_CANCELLED;
+            for (size_t i = 0; i < 64; i += 32)
+                minimum = _mm256_min_epi8(minimum, _mm256_loadu_si256((const __m256i *)(x + k + i)));
+        }
+        full = !_mm256_movemask_epi8(_mm256_cmpeq_epi8(minimum, _mm256_set1_epi8(-128)));
+    }
+    if (!full) {
+        for (size_t i = 0; i < count; i += 4) {
+            RedwoodStatus status = prefill4(task, row + i, count - i < 4 ? count - i : 4, first, end);
+            if (status != REDWOOD_OK) return status;
+        }
+        return REDWOOD_OK;
     }
     for (size_t column = first; column < end; column += 2) {
         if (task->context->is_cancelled(task->context->cancellation_context)) return REDWOOD_CANCELLED;
-        __m256 a0 = _mm256_setzero_ps(), b0 = a0;
-        __m256 a1 = _mm256_setzero_ps(), b1 = a1;
-        __m256 a2 = _mm256_setzero_ps(), b2 = a2;
-        __m256 a3 = _mm256_setzero_ps(), b3 = a3;
-        __m256 a4 = _mm256_setzero_ps(), b4 = a4;
-        __m256 a5 = _mm256_setzero_ps(), b5 = a5;
-        __m256 a6 = _mm256_setzero_ps(), b6 = a6;
-        __m256 a7 = _mm256_setzero_ps(), b7 = a7;
-        for (size_t k = 0; k < p->width; k += 32) {
-            if (p->width > 32768 && (k & 1023) == 0 && task->context->is_cancelled(task->context->cancellation_context))
-                return REDWOOD_CANCELLED;
-            __m256i w0 = _mm256_loadu_si256((const __m256i *)(task->weight + column * p->width + k));
-            __m256i w1 = _mm256_loadu_si256((const __m256i *)(task->weight + (column + 1) * p->width + k));
-            __m256 scale0 = _mm256_set1_ps(weight_scale(task, column, k / 32));
-            __m256 scale1 = _mm256_set1_ps(weight_scale(task, column + 1, k / 32));
-            ACCUMULATE(0, a0, b0);
-            ACCUMULATE(1, a1, b1);
-            ACCUMULATE(2, a2, b2);
-            ACCUMULATE(3, a3, b3);
-            ACCUMULATE(4, a4, b4);
-            ACCUMULATE(5, a5, b5);
-            ACCUMULATE(6, a6, b6);
-            ACCUMULATE(7, a7, b7);
+        __m256 pair[2][10];
+        for (size_t j = 0; j < 2; ++j) {
+            __m256 acc[10] = {0};
+            for (size_t k = 0; k < p->width; k += 32) {
+                if (p->width > 32768 && (k & 1023) == 0 &&
+                    task->context->is_cancelled(task->context->cancellation_context))
+                    return REDWOOD_CANCELLED;
+                __m256i w = _mm256_loadu_si256((const __m256i *)(task->weight + (column + j) * p->width + k));
+                __m256 scale = _mm256_set1_ps(weight_scale(task, column + j, k / 32));
+                __m256i magnitude = _mm256_abs_epi8(w);
+#pragma GCC unroll 10
+                for (size_t i = 0; i < 10; ++i) {
+                    __m256i x = _mm256_loadu_si256((const __m256i *)(task->input + (row + i) * p->width + k));
+                    acc[i] = _mm256_fmadd_ps(product(magnitude, w, x), scale, acc[i]);
+                }
+            }
+            memcpy(pair[j], acc, sizeof(acc));
         }
-        store_pair(task, row + 0, column, a0, b0);
-        store_pair(task, row + 1, column, a1, b1);
-        store_pair(task, row + 2, column, a2, b2);
-        store_pair(task, row + 3, column, a3, b3);
-        store_pair(task, row + 4, column, a4, b4);
-        store_pair(task, row + 5, column, a5, b5);
-        store_pair(task, row + 6, column, a6, b6);
-        store_pair(task, row + 7, column, a7, b7);
+        for (size_t i = 0; i < 10; ++i)
+            store_pair(task, row + i, column, pair[0][i], pair[1][i]);
     }
     return REDWOOD_OK;
 }
-#undef ACCUMULATE
 
 REDWOOD_KERNEL RedwoodStatus redwood_x86_group_int8_avx2(void *const *outputs, const void *const *inputs, void *scratch,
                                                          const void *parameters, const RedwoodKernelContext *context) {
@@ -254,7 +251,7 @@ REDWOOD_KERNEL RedwoodStatus redwood_x86_group_int8_avx2(void *const *outputs, c
     if (p->tokens == 1)
         return context->thread_pool->run(context->thread_pool->context,
                                          p->outputs / columns + (p->outputs % columns != 0), decode, &task);
-    size_t rows = p->tokens / 8 + (p->tokens % 8 != 0), tiles = p->outputs / 64 + (p->outputs % 64 != 0);
+    size_t rows = p->tokens / 10 + (p->tokens % 10 != 0), tiles = p->outputs / 64 + (p->outputs % 64 != 0);
     return context->thread_pool->run(context->thread_pool->context, rows * tiles, prefill, &task);
 }
 
