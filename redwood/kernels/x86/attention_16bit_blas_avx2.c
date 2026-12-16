@@ -414,7 +414,7 @@ static RedwoodStatus prefill(void *opaque, size_t lane, size_t worker) {
 enum { GROUP = 4, BLOCK = 128 };
 
 typedef struct {
-    float output[GROUP][MAX_CHANNELS];
+    _Alignas(64) float output[GROUP][MAX_CHANNELS];
     float peak[GROUP], sum[GROUP];
     bool retry;
 } DecodePart;
@@ -569,10 +569,12 @@ REDWOOD_KERNEL RedwoodStatus redwood_x86_attention_16bit_blas_avx2(
             size_t parts = 1;
             while (parts < MAX_TASKS / groups && groups * parts < 2 * workers &&
                    visible / (parts + 1) >= 512 && (groups * parts) % workers) ++parts;
-            GroupedDecode decode = {&task, width, parts, visible, scratch};
+            size_t offset = -(uintptr_t)scratch % REDWOOD_ALIGNOF(DecodePart);
             size_t jobs = groups * parts;
             /* Decode can reuse the prefill workspace without increasing the scratch bound. */
-            if (jobs * sizeof(DecodePart) <= workspace_size(p, short_tile)) {
+            if (offset + jobs * sizeof(DecodePart) <= workspace_size(p, short_tile)) {
+                DecodePart *results = (DecodePart *)((char *)scratch + offset);
+                GroupedDecode decode = {&task, width, parts, visible, results};
                 RedwoodStatus status = context->thread_pool->run(
                     context->thread_pool->context, jobs, decode_group, &decode);
                 if (status != REDWOOD_OK) return status;

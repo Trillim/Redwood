@@ -184,7 +184,36 @@ static PACKED_TARGET RedwoodStatus sum_activation(void *opaque, size_t row, size
     size_t lane = row % INTERLEAVED_ROWS;
     const __m256i bytes = _mm256_set1_epi8(1);
     const __m256i words = _mm256_set1_epi16(1);
-    for (size_t g = 0; g < task->groups; ++g) {
+    size_t g = 0;
+    if (interleaved_decode(task)) {
+        // Pair adjacent groups by nibble position and sum each group for the zero-point correction.
+        int8_t *reordered = (int8_t *)(sums + task->groups);
+        for (; g + 8 <= task->groups; g += 8) {
+            if ((g & 31) == 0 && task->context->is_cancelled(task->context->cancellation_context)) {
+                return REDWOOD_CANCELLED;
+            }
+            __m256i pairs[4];
+            for (size_t j = 0; j < 4; ++j) {
+                const int8_t *in = input + g * 32 + j * 64;
+                int8_t *out = reordered + g * 32 + j * 64;
+                __m256i a = _mm256_loadu_si256((const __m256i *)in);
+                __m256i b = _mm256_loadu_si256((const __m256i *)(in + 32));
+                __m256i lo = _mm256_permute2x128_si256(a, b, 0x20);
+                __m256i hi = _mm256_permute2x128_si256(a, b, 0x31);
+                _mm256_storeu_si256((__m256i *)out, lo);
+                _mm256_storeu_si256((__m256i *)(out + 32), hi);
+                pairs[j] = _mm256_add_epi16(_mm256_maddubs_epi16(bytes, lo), _mm256_maddubs_epi16(bytes, hi));
+            }
+            __m256i ab = _mm256_hadd_epi16(pairs[0], pairs[1]);
+            __m256i cd = _mm256_hadd_epi16(pairs[2], pairs[3]);
+            __m256i sum = _mm256_madd_epi16(_mm256_hadd_epi16(ab, cd), words);
+            __m128i lo = _mm256_castsi256_si128(sum);
+            __m128i hi = _mm256_extracti128_si256(sum, 1);
+            __m128i packed = _mm_packs_epi32(_mm_unpacklo_epi32(lo, hi), _mm_unpackhi_epi32(lo, hi));
+            _mm_storeu_si128((__m128i *)(sums + g), packed);
+        }
+    }
+    for (; g < task->groups; ++g) {
         if ((g & 31) == 0 && task->context->is_cancelled(task->context->cancellation_context)) {
             return REDWOOD_CANCELLED;
         }
@@ -202,13 +231,6 @@ static PACKED_TARGET RedwoodStatus sum_activation(void *opaque, size_t row, size
             memcpy(panel + INTERLEAVED_ROWS * 32 + lane * sizeof(offset), &offset, sizeof(offset));
         } else {
             sums[g] = (int16_t)sum;
-            if (interleaved_decode(task) && g < task->groups / 8 * 8) {
-                // Pair adjacent groups so both low halves and both high halves are contiguous.
-                int8_t *reordered = (int8_t *)(sums + task->groups);
-                size_t i = (g / 2) * 64 + (g % 2) * 16;
-                memcpy(reordered + i, input + g * 32, 16);
-                memcpy(reordered + i + 32, input + g * 32 + 16, 16);
-            }
         }
     }
     return REDWOOD_OK;
