@@ -112,6 +112,11 @@ AVX2 static inline __m256i dot(const int8_t *x, __m256i a, __m256i b, __m256i c,
     return _mm256_madd_epi16(sum, _mm256_set1_epi16(1));
 }
 
+AVX2 static inline __m128i reduce_four(__m256i p0, __m256i p1, __m256i p2, __m256i p3) {
+    __m256i pairs = _mm256_hadd_epi32(_mm256_hadd_epi32(p0, p1), _mm256_hadd_epi32(p2, p3));
+    return _mm_add_epi32(_mm256_castsi256_si128(pairs), _mm256_extracti128_si256(pairs, 1));
+}
+
 AVX2 static RedwoodStatus prepare_row(void *opaque, size_t row, size_t worker) {
     (void)worker;
     Task *task = opaque;
@@ -213,8 +218,7 @@ AVX2 static inline __attribute__((always_inline)) RedwoodStatus project_groups(
             __m256i p1 = dot(x + p->width, a, b, c, d);
             __m256i p2 = dot(x + 2 * p->width, a, b, c, d);
             __m256i p3 = dot(x + 3 * p->width, a, b, c, d);
-            __m256i pairs = _mm256_hadd_epi32(_mm256_hadd_epi32(p0, p1), _mm256_hadd_epi32(p2, p3));
-            __m128i sums = _mm_add_epi32(_mm256_castsi256_si128(pairs), _mm256_extracti128_si256(pairs, 1));
+            __m128i sums = reduce_four(p0, p1, p2, p3);
             sums = _mm_sub_epi32(sums, _mm_cvtepi16_epi32(_mm_loadl_epi64((const __m128i *)correction)));
             __m128 scale = _mm_set1_ps(redwood_bf16(bits));
             _mm_storeu_ps(totals, _mm_fmadd_ps(_mm_cvtepi32_ps(sums), scale, _mm_loadu_ps(totals)));
@@ -224,6 +228,47 @@ AVX2 static inline __attribute__((always_inline)) RedwoodStatus project_groups(
                 totals[r] = fmaf((float)sum, redwood_bf16(bits), totals[r]);
             }
         }
+    }
+    return REDWOOD_OK;
+}
+
+AVX2 static inline __m256i packed_dot(const int8_t *x, const uint8_t *weight, __m256i *invalid) {
+    __m256i packed = _mm256_loadu_si256((const __m256i *)weight);
+    *invalid = _mm256_or_si256(*invalid, _mm256_and_si256(packed, _mm256_srli_epi16(packed, 1)));
+    __m256i mask = _mm256_set1_epi8(3);
+    return dot(x, _mm256_and_si256(_mm256_srli_epi16(packed, 6), mask),
+        _mm256_and_si256(_mm256_srli_epi16(packed, 4), mask),
+        _mm256_and_si256(_mm256_srli_epi16(packed, 2), mask), _mm256_and_si256(packed, mask));
+}
+
+AVX2 static RedwoodStatus project_columns(
+    const Task *task, size_t row, size_t column, size_t groups, float totals[][4],
+    size_t start, size_t count, int16_t sums[][4]
+) {
+    const uint8_t *scales = task->weight + task->p->outputs * groups * LOWBIT_BYTES;
+    __m128 acc = _mm_setr_ps(totals[0][0], totals[1][0], totals[2][0], totals[3][0]);
+    __m256i invalid[4] = {0};
+    for (size_t g = start; g < start + count; ++g) {
+        if ((g & 15) == 0 && task->context->is_cancelled(task->context->cancellation_context)) {
+            return REDWOOD_CANCELLED;
+        }
+        size_t block = column * groups + g;
+        const int8_t *x = task->codes + row * task->p->width + g * LOWBIT_WIDTH;
+        __m256i products[4];
+        uint16_t bits[4];
+        for (size_t j = 0; j < 4; ++j) {
+            products[j] = packed_dot(x, task->weight + (block + j * groups) * LOWBIT_BYTES, &invalid[j]);
+            memcpy(&bits[j], scales + (block + j * groups) * 2, sizeof(uint16_t));
+        }
+        __m128i dots = reduce_four(products[0], products[1], products[2], products[3]);
+        dots = _mm_sub_epi32(dots, _mm_set1_epi32(sums[g - start][0]));
+        __m128 scale = _mm_castsi128_ps(_mm_unpacklo_epi16(_mm_setzero_si128(), _mm_loadl_epi64((const __m128i *)bits)));
+        acc = _mm_fmadd_ps(_mm_cvtepi32_ps(dots), scale, acc);
+    }
+    float result[4];
+    _mm_storeu_ps(result, acc);
+    for (size_t j = 0; j < 4; ++j) {
+        totals[j][0] = _mm256_testz_si256(invalid[j], _mm256_set1_epi8(0x55)) ? result[j] : NAN;
     }
     return REDWOOD_OK;
 }
@@ -255,12 +300,20 @@ AVX2 static RedwoodStatus project(void *opaque, size_t index, size_t worker) {
                     sums[g][r] = (int16_t)sum_products(dot(x, one, one, one, one));
                 }
             }
-            for (size_t column = first; column < end; ++column) {
+            size_t column = first;
+            if (rows == 1) {
+                // Share one activation group across four columns, keeping each column's FMA order.
+                for (; end - column >= 4; column += 4) {
+                    RedwoodStatus status = project_columns(task, row, column, groups, &tile[column - first], start, count, sums);
+                    if (status != REDWOOD_OK) {
+                        return status;
+                    }
+                }
+            }
+            for (; column < end; ++column) {
                 float *totals = tile[column - first];
                 RedwoodStatus status;
-                if (rows == 1) {
-                    status = project_groups(task, row, 1, column, groups, totals, start, count, sums);
-                } else if (rows == 4) {
+                if (rows == 4) {
                     status = project_groups(task, row, 4, column, groups, totals, start, count, sums);
                 } else {
                     status = project_groups(task, row, rows, column, groups, totals, start, count, sums);

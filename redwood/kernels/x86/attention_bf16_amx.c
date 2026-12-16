@@ -42,6 +42,7 @@ typedef struct {
     float *scratch;
     const RedwoodAttentionParameters *parameters;
     const RedwoodKernelContext *context;
+    bool ordered_scores;
 } RedwoodAttentionTask;
 
 static inline bool redwood_attention_span(const size_t *shape, const size_t *strides, size_t rows, size_t columns) {
@@ -88,10 +89,10 @@ typedef struct {
     bool retry[MAX_TASKS];
 } Prefill;
 
-// AMX flushes denormals and evaluates even masked products. Keep 256-term scaled dot
-// products finite by bounding each of the three factors below 2^39 (3 * 39 + 8 < 128).
-SIMD static bool ordinary(const uint16_t *data, size_t count) {
-    const int bias = 0x8000 - ((127 + 39) << 7);
+// AMX flushes subnormals and reorders products. Keep each Q*K term below
+// 2^24 to limit loss of small terms during cancellation.
+SIMD static bool ordinary(const uint16_t *data, size_t count, int exponent_limit) {
+    const int bias = 0x8000 - ((127 + exponent_limit) << 7);
     __m256i rejected = _mm256_setzero_si256();
     for (size_t i = 0; i < count; i += 16) {
         __m256i x = _mm256_loadu_si256((const __m256i *)(data + i));
@@ -298,7 +299,7 @@ AMX static RedwoodStatus prefill(void *opaque, size_t lane, size_t worker) {
             const uint16_t *q = (const uint16_t *)task->query + head * p->q_strides[0] + qi * p->q_strides[1];
             memcpy(panel->query + row * width, q, width * sizeof(uint16_t));
         }
-        if (!ordinary(panel->query, rows * width)) {
+        if (!ordinary(panel->query, rows * width, 12)) {
             job->retry[lane] = true;
             return REDWOOD_OK;
         }
@@ -312,7 +313,7 @@ AMX static RedwoodStatus prefill(void *opaque, size_t lane, size_t worker) {
             const uint16_t *k = (const uint16_t *)task->keys + kv * p->k_strides[0] + first * p->k_strides[1];
             const uint16_t *v = (const uint16_t *)task->values + kv * p->v_strides[0] + first * p->v_strides[1];
             pack(panel, k, v, p, count, n);
-            if (!ordinary(panel->values, n * width) || !ordinary(panel->keys, n * width)) {
+            if (!ordinary(panel->values, n * width, 39) || !ordinary(panel->keys, n * width, 12)) {
                 job->retry[lane] = true;
                 return REDWOOD_OK;
             }
@@ -784,8 +785,9 @@ SIMD static RedwoodStatus attend_tile(const RedwoodAttentionTask *task, size_t i
     float scale = p->default_scale ? 1.0f / sqrtf((float)p->key_dim) : p->scale;
     const uint16_t *keys = (const uint16_t *)task->keys + kv_head * p->k_strides[0];
     RedwoodStatus status;
-    if (tile.rows == 1 || (!p->causal && !p->windowed && p->queries >= 4) ||
-        (p->queries == 1 && (tile.rows == 2 || tile.last_key - tile.first_key <= 128))) {
+    bool fast = tile.rows == 1 || (!p->causal && !p->windowed && p->queries >= 4) ||
+                (p->queries == 1 && (tile.rows == 2 || tile.last_key - tile.first_key <= 128));
+    if (fast && !task->ordered_scores) {
         status = fast_scores(task, &tile, keys, scale);
     } else {
         status = compute_scores(task, &tile, keys, scale);
@@ -886,7 +888,7 @@ REDWOOD_KERNEL RedwoodStatus redwood_x86_attention_bf16_amx(void *const *outputs
     if (!p->heads || !p->queries) return REDWOOD_OK;
     size_t work = p->kv_heads * query_tiles(p);
     size_t tasks = task_count(work, context->thread_pool);
-    RedwoodAttentionTask task = {outputs[0], inputs[0], inputs[1], inputs[2], scratch, p, context};
+    RedwoodAttentionTask task = {outputs[0], inputs[0], inputs[1], inputs[2], scratch, p, context, false};
     const RedwoodThreadPool *pool = context->thread_pool;
     size_t per_head = (p->heads / p->kv_heads) * p->queries;
     if (p->queries >= TILE / 2 && per_head >= TILE && (p->default_scale || fabsf(p->scale) < 0x1p39f) &&
@@ -902,8 +904,12 @@ REDWOOD_KERNEL RedwoodStatus redwood_x86_attention_bf16_amx(void *const *outputs
         Prefill job = {&task, rows, tiles, lanes, {false}};
         RedwoodStatus status = pool->run(pool->context, lanes, prefill, &job);
         if (status != REDWOOD_OK) return status;
-        for (size_t lane = 0; lane < lanes; ++lane)
-            if (job.retry[lane]) return pool->run(pool->context, tasks, attend, &task);
+        for (size_t lane = 0; lane < lanes; ++lane) {
+            if (job.retry[lane]) {
+                task.ordered_scores = true;
+                return pool->run(pool->context, tasks, attend, &task);
+            }
+        }
         return REDWOOD_OK;
     }
     size_t visible = p->windowed && p->window < p->length ? p->window : p->length;

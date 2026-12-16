@@ -54,7 +54,7 @@ static RedwoodStatus requirements(const void *parameters, size_t *inputs,
     return REDWOOD_OK;
 }
 
-#define AVX2 __attribute__((target("avx2")))
+#define AVX2 __attribute__((target("avx2,fma")))
 
 AVX2 static inline __m256 load8(const void *data, size_t index, uint32_t dtype) {
     if (dtype == REDWOOD_FP32) {
@@ -123,25 +123,85 @@ AVX2 static RedwoodStatus prepare_row(void *opaque, size_t row, size_t worker) {
             }
             task->codes[row * p->width + k] = (int8_t)(x < 0.0f ? -code : code);
         }
+        if ((group & 3) == 3 && end - first == ACTIVATION_GROUP) {
+            // Transpose 16 x 8 codes into four vectors, matching the weight bit planes.
+            int8_t *codes = task->codes + row * p->width + end - WEIGHT_GROUP;
+            int8_t packed[WEIGHT_GROUP];
+            for (size_t i = 0; i < 16; ++i) {
+                for (size_t bit = 0; bit < 8; ++bit) {
+                    packed[(bit % 4) * 32 + (bit / 4) * 16 + i] = -codes[i * 8 + bit];
+                }
+            }
+            memcpy(codes, packed, sizeof(packed));
+        }
     }
     return REDWOOD_OK;
 }
 
-AVX2 static inline int32_t sum_products(__m256i products) {
-    __m128i sum = _mm_add_epi32(_mm256_castsi256_si128(products), _mm256_extracti128_si256(products, 1));
-    sum = _mm_hadd_epi32(sum, sum);
-    return _mm_cvtsi128_si32(_mm_hadd_epi32(sum, sum));
+/* Each lane sums four bytes from the same Q8 block. The two halves cover
+   bits 7..4 and 3..0 respectively, in the byte order of the packed weights. */
+AVX2 static inline __m128 dot(const int8_t *x, __m256i a, __m256i b, __m256i c, __m256i d) {
+    const __m256i ones = _mm256_set1_epi8(1);
+    __m256i p0 = _mm256_maddubs_epi16(ones, _mm256_sign_epi8(_mm256_loadu_si256((const __m256i *)x), a));
+    __m256i p1 = _mm256_maddubs_epi16(ones, _mm256_sign_epi8(_mm256_loadu_si256((const __m256i *)(x + 32)), b));
+    __m256i p2 = _mm256_maddubs_epi16(ones, _mm256_sign_epi8(_mm256_loadu_si256((const __m256i *)(x + 64)), c));
+    __m256i p3 = _mm256_maddubs_epi16(ones, _mm256_sign_epi8(_mm256_loadu_si256((const __m256i *)(x + 96)), d));
+    __m256i pairs = _mm256_add_epi16(_mm256_add_epi16(p0, p1), _mm256_add_epi16(p2, p3));
+    __m256i sums = _mm256_madd_epi16(pairs, _mm256_set1_epi16(1));
+    return _mm_cvtepi32_ps(_mm_add_epi32(_mm256_castsi256_si128(sums), _mm256_extracti128_si256(sums, 1)));
 }
 
-AVX2 static inline __m256i binary_signs(const uint8_t *packed) {
-    uint32_t bytes;
-    memcpy(&bytes, packed, sizeof(bytes));
-    __m256i broadcast = _mm256_set1_epi32((int32_t)bytes);
-    __m256i indices = _mm256_setr_epi64x(0, 0x0101010101010101, 0x0202020202020202, 0x0303030303030303);
-    __m256i mask = _mm256_set1_epi64x(0x0102040810204080);
-    __m256i expanded = _mm256_shuffle_epi8(broadcast, indices);
-    return _mm256_or_si256(_mm256_cmpeq_epi8(_mm256_and_si256(expanded, mask), _mm256_setzero_si256()),
-                           _mm256_set1_epi8(1));
+AVX2 static inline __attribute__((always_inline)) RedwoodStatus project_groups(
+    const Task *task, size_t row, size_t rows, size_t column, size_t groups, float *totals
+) {
+    const Parameters *p = task->p;
+    for (size_t g = 0; g < p->width / WEIGHT_GROUP; ++g) {
+        if ((g & 15) == 0 && task->context->is_cancelled(task->context->cancellation_context)) {
+            return REDWOOD_CANCELLED;
+        }
+        size_t block = column * groups + g;
+        __m128i packed = _mm_loadu_si128((const __m128i *)(task->weight + block * 16));
+        __m256i bits = _mm256_set_m128i(_mm_slli_epi16(packed, 4), packed);
+        // Force nonzero sign operands. The codes were negated during packing.
+        __m256i ones = _mm256_set1_epi8(1);
+        __m256i a = _mm256_or_si256(bits, ones);
+        __m256i b = _mm256_or_si256(_mm256_slli_epi16(bits, 1), ones);
+        __m256i c = _mm256_or_si256(_mm256_slli_epi16(bits, 2), ones);
+        __m256i d = _mm256_or_si256(_mm256_slli_epi16(bits, 3), ones);
+        const int8_t *x = task->codes + row * p->width + g * WEIGHT_GROUP;
+        const float *s = task->scales + row * task->activation_groups + g * 4;
+        uint16_t scale;
+        memcpy(&scale, task->weight + p->outputs * groups * 16 + block * 2, sizeof(scale));
+        if (rows == ROWS) {
+            __m128 v0 = dot(x, a, b, c, d);
+            __m128 v1 = dot(x + p->width, a, b, c, d);
+            __m128 v2 = dot(x + 2 * p->width, a, b, c, d);
+            __m128 v3 = dot(x + 3 * p->width, a, b, c, d);
+            _MM_TRANSPOSE4_PS(v0, v1, v2, v3);
+            __m128 s0 = _mm_loadu_ps(s);
+            __m128 s1 = _mm_loadu_ps(s + task->activation_groups);
+            __m128 s2 = _mm_loadu_ps(s + 2 * task->activation_groups);
+            __m128 s3 = _mm_loadu_ps(s + 3 * task->activation_groups);
+            _MM_TRANSPOSE4_PS(s0, s1, s2, s3);
+            __m128 partial = _mm_mul_ps(v0, s0);
+            partial = _mm_fmadd_ps(v1, s1, partial);
+            partial = _mm_fmadd_ps(v2, s2, partial);
+            partial = _mm_fmadd_ps(v3, s3, partial);
+            __m128 w = _mm_set1_ps(redwood_bf16(scale));
+            _mm_storeu_ps(totals, _mm_fmadd_ps(partial, w, _mm_loadu_ps(totals)));
+        } else {
+            for (size_t r = 0; r < rows; ++r) {
+                float sums[4];
+                _mm_storeu_ps(sums, dot(x + r * p->width, a, b, c, d));
+                float partial = 0.0f;
+                for (size_t i = 0; i < 4; ++i) {
+                    partial = fmaf(sums[i], s[r * task->activation_groups + i], partial);
+                }
+                totals[r] = fmaf(partial, redwood_bf16(scale), totals[r]);
+            }
+        }
+    }
+    return REDWOOD_OK;
 }
 
 AVX2 static RedwoodStatus project(void *opaque, size_t index, size_t worker) {
@@ -157,7 +217,17 @@ AVX2 static RedwoodStatus project(void *opaque, size_t index, size_t worker) {
     for (size_t column = first; column < end; ++column) {
         float totals[ROWS] = {0};
         if (ordinary) {
-            for (size_t g = 0; g < groups; ++g) {
+            RedwoodStatus status;
+            if (rows == ROWS) {
+                status = project_groups(task, row, ROWS, column, groups, totals);
+            } else {
+                status = project_groups(task, row, rows, column, groups, totals);
+            }
+            if (status != REDWOOD_OK) {
+                return status;
+            }
+            if (p->width % WEIGHT_GROUP) {
+                size_t g = groups - 1;
                 if (task->context->is_cancelled(task->context->cancellation_context)) {
                     return REDWOOD_CANCELLED;
                 }
@@ -172,21 +242,10 @@ AVX2 static RedwoodStatus project(void *opaque, size_t index, size_t worker) {
                     size_t last = p->width - begin < ACTIVATION_GROUP ? p->width : begin + ACTIVATION_GROUP;
                     int32_t sums[ROWS] = {0};
                     const uint8_t *bits = task->weight + (column * groups + g) * 16 + (begin % WEIGHT_GROUP) / 8;
-                    if (last - begin == ACTIVATION_GROUP) {
-                        __m256i signs = binary_signs(bits);
+                    for (size_t k = 0; k < last - begin; ++k) {
+                        int32_t sign = (bits[k / 8] >> (7 - k % 8)) & 1 ? 1 : -1;
                         for (size_t r = 0; r < rows; ++r) {
-                            const int8_t *source = task->codes + (row + r) * p->width + begin;
-                            __m256i x = _mm256_loadu_si256((const __m256i *)source);
-                            __m256i signed_x = _mm256_sign_epi8(x, signs);
-                            __m256i pairs = _mm256_maddubs_epi16(_mm256_set1_epi8(1), signed_x);
-                            sums[r] = sum_products(_mm256_madd_epi16(pairs, _mm256_set1_epi16(1)));
-                        }
-                    } else {
-                        for (size_t k = 0; k < last - begin; ++k) {
-                            int32_t sign = (bits[k / 8] >> (7 - k % 8)) & 1 ? 1 : -1;
-                            for (size_t r = 0; r < rows; ++r) {
-                                sums[r] += sign * task->codes[(row + r) * p->width + begin + k];
-                            }
+                            sums[r] += sign * task->codes[(row + r) * p->width + begin + k];
                         }
                     }
                     for (size_t r = 0; r < rows; ++r) {
@@ -290,6 +349,6 @@ REDWOOD_KERNEL const RedwoodParameterSchema *redwood_x86_auto_binary_linear_para
 }
 
 REDWOOD_KERNEL const RedwoodCapabilities *redwood_x86_auto_binary_linear_capabilities(void) {
-    static const RedwoodCapabilities caps = {REDWOOD_KERNEL_ABI_VERSION, REDWOOD_CAP_LIBM | REDWOOD_CAP_X86_AVX2};
+    static const RedwoodCapabilities caps = {REDWOOD_KERNEL_ABI_VERSION, REDWOOD_CAP_LIBM | REDWOOD_CAP_X86_AVX2 | REDWOOD_CAP_X86_FMA};
     return &caps;
 }

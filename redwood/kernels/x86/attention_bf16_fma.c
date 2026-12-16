@@ -858,10 +858,8 @@ SIMD static inline __attribute__((always_inline)) RedwoodStatus decode_tile(
         }
     }
     // Extreme or nonfinite inputs need the original channel-ordered reduction.
-    if (group > 2) {
-        __m256i limit = _mm256_set1_epi16(redwood_to_bf16(0x1p32f));
-        job->retry[lane] = _mm256_movemask_epi8(_mm256_cmpgt_epi16(limit, largest)) != -1;
-    }
+    __m256i limit = _mm256_set1_epi16(redwood_to_bf16(0x1p32f));
+    job->retry[lane] = _mm256_movemask_epi8(_mm256_cmpgt_epi16(limit, largest)) != -1;
     return REDWOOD_OK;
 }
 
@@ -922,7 +920,7 @@ REDWOOD_KERNEL RedwoodStatus redwood_x86_attention_bf16_fma(void *const *outputs
     size_t visible = p->windowed && p->window < p->length ? p->window : p->length;
     size_t group = p->heads / p->kv_heads;
     if (p->queries == 1 && group >= 2 && group <= 8 && p->heads <= MAX_TASKS && visible >= 1024 &&
-        (group == 2 || p->default_scale || fabsf(p->scale) <= 1.0f) &&
+        (p->default_scale || fabsf(p->scale) <= 1.0f) &&
         p->k_strides[0] == p->key_dim && p->v_strides[0] == p->value_dim && pool->worker_count) {
         size_t lanes = pool->worker_count < MAX_TASKS ? pool->worker_count : MAX_TASKS;
         // Each head has at least one float per key in the score workspace.
