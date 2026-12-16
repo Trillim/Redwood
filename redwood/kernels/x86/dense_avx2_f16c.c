@@ -133,6 +133,7 @@ FAST static RedwoodStatus decode(void *opaque, size_t tile, size_t worker) {
     const RedwoodMatmulParameters *p = t->p;
     size_t first = tile * 32, end = p->n - first < 32 ? p->n : first + 32;
     for (size_t col = first; col < end; col += 8) {
+        bool prefetch = t->context->thread_pool->worker_count == 1 && p->n - col >= 16;
         __m256 sums[8] = {0};
         for (size_t block = 0; block < p->k; block += 1024) {
             if (t->context->is_cancelled(t->context->cancellation_context)) {
@@ -140,6 +141,12 @@ FAST static RedwoodStatus decode(void *opaque, size_t tile, size_t worker) {
             }
             size_t last = p->k - block < 1024 ? p->k : block + 1024;
             for (size_t k = block; k < last; k += 8) {
+                if (prefetch && (k & 31) == 0) {
+                    for (size_t i = 0; i < 8; ++i) {
+                        size_t index = (col + i + 8) * p->b_col_stride + k;
+                        _mm_prefetch((const char *)((const uint16_t *)t->weight + index), _MM_HINT_T2);
+                    }
+                }
                 __m256 x = load8(t->input, k, p->a_dtype);
                 for (size_t i = 0; i < 8; ++i) {
                     size_t index = (col + i) * p->b_col_stride + k;

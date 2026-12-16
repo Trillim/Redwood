@@ -332,6 +332,51 @@ static bool can_alias(const void *parameters, size_t output, size_t input) {
     return output == 0 && input == 0;
 }
 
+static bool use_decode(const Projection *p) {
+    return p->m == 1 && p->b_dtype == REDWOOD_FP16 && p->n % 8 == 0 && p->k % 8 == 0;
+}
+
+DENSE_FAST static RedwoodStatus decode(void *opaque, size_t tile, size_t worker) {
+    (void)worker;
+    const Task *t = opaque;
+    const Projection *p = t->p;
+    size_t first = tile * 32, end = p->n - first < 32 ? p->n : first + 32;
+    for (size_t col = first; col < end; col += 8) {
+        float values[2][8] = {0};
+        for (size_t pass = 0; pass < (t->third ? 2u : 1u); ++pass) {
+            const void *weight = pass ? t->third : t->weight;
+            bool prefetch = t->context->thread_pool->worker_count == 1 && p->n - col >= 16;
+            __m256 sums[8] = {0};
+            for (size_t block = 0; block < p->k; block += 1024) {
+                if (t->context->is_cancelled(t->context->cancellation_context)) {
+                    return REDWOOD_CANCELLED;
+                }
+                size_t last = p->k - block < 1024 ? p->k : block + 1024;
+                for (size_t k = block; k < last; k += 8) {
+                    if (prefetch && (k & 31) == 0) {
+                        for (size_t i = 0; i < 8; ++i) {
+                            size_t index = (col + i + 8) * p->b_col_stride + k;
+                            _mm_prefetch((const char *)((const uint16_t *)weight + index), _MM_HINT_T2);
+                        }
+                    }
+                    __m256 x = fast_load8(t->input, k, p->a_dtype);
+                    for (size_t i = 0; i < 8; ++i) {
+                        size_t index = (col + i) * p->b_col_stride + k;
+                        sums[i] = _mm256_fmadd_ps(x, fast_load8(weight, index, REDWOOD_FP16), sums[i]);
+                    }
+                }
+            }
+            for (size_t i = 0; i < 8; ++i) {
+                values[pass][i] = sum8(sums[i]);
+            }
+        }
+        for (size_t i = 0; i < 8; ++i) {
+            store(t, col + i, col + i, values[0][i], values[1][i]);
+        }
+    }
+    return REDWOOD_OK;
+}
+
 enum { MR = 6, NR = 16, ROWS = 96, COLS = 128, DEPTH = 64 };
 
 static bool use_packed(const Projection *p) {
@@ -450,7 +495,7 @@ REDWOOD_KERNEL RedwoodStatus redwood_x86_dense_ffn_fma_f16c(void *const *outputs
     Task gate_task = {scratch, inputs[0], inputs[1], inputs[2], &gate, context};
     size_t row_tiles = p->rows / 2 + (p->rows % 2 != 0);
     size_t column_tiles = p->hidden_width / 32 + (p->hidden_width % 32 != 0);
-    RedwoodTask gate_project = fast_glu_project;
+    RedwoodTask gate_project = use_decode(&gate) ? decode : fast_glu_project;
     if (use_packed(&gate)) {
         row_tiles = (gate.m + ROWS - 1) / ROWS;
         column_tiles = (gate.n + COLS - 1) / COLS;
@@ -471,7 +516,8 @@ REDWOOD_KERNEL RedwoodStatus redwood_x86_dense_ffn_fma_f16c(void *const *outputs
     }
     row_tiles = p->rows / 4 + (p->rows % 4 != 0);
     column_tiles = p->output_width / 32 + (p->output_width % 32 != 0);
-    return context->thread_pool->run(context->thread_pool->context, row_tiles * column_tiles, fast_dense_project, &down_task);
+    RedwoodTask down_project = use_decode(&down) ? decode : fast_dense_project;
+    return context->thread_pool->run(context->thread_pool->context, row_tiles * column_tiles, down_project, &down_task);
 }
 REDWOOD_KERNEL const char *redwood_x86_dense_ffn_fma_f16c_rdl(void) {
     return "from redwood.rdl import *\n"

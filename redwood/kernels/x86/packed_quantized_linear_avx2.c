@@ -512,6 +512,31 @@ static PACKED_TARGET inline void int6_dot(
     }
 }
 
+static PACKED_TARGET RedwoodStatus int6_decode(const Task *task, size_t first, size_t end) {
+    const Parameters *p = task->p;
+    for (size_t column = first; column < end; ++column) {
+        float total = 0;
+        for (size_t start = 0; start < task->groups; start += 16) {
+            if (task->context->is_cancelled(task->context->cancellation_context)) {
+                return REDWOOD_CANCELLED;
+            }
+            size_t limit = task->groups - start < 16 ? task->groups : start + 16;
+            for (size_t g = start; g < limit; ++g) {
+                size_t i = column * task->groups + g;
+                Block block = {task->values + i * 128, task->high + i * 64, task->subscales + i * 16, REDWOOD_DUBGRP_INT6};
+                int32_t dot;
+                int6_dot(&block, task->input + g * 256, 0, 0, 256, 1, task->activation_sums + g * 16, &dot);
+                uint16_t scale;
+                memcpy(&scale, task->scales + i * 2, sizeof(scale));
+                total += (float)dot * redwood_bf16(scale);
+            }
+        }
+        RedwoodValue result = {.f = total / task->activation_scales[0]};
+        redwood_store(task->output, column, p->output_dtype, result);
+    }
+    return REDWOOD_OK;
+}
+
 static PACKED_TARGET RedwoodStatus project(void *opaque, size_t tile, size_t worker) {
     (void)worker;
     const Task *task = opaque;
@@ -525,6 +550,9 @@ static PACKED_TARGET RedwoodStatus project(void *opaque, size_t tile, size_t wor
         return p->weight_dtype == REDWOOD_GRP_INT4
             ? centered_prefill(task, row, first, end, REDWOOD_GRP_INT4)
             : centered_prefill(task, row, first, end, REDWOOD_GRP_INT5);
+    }
+    if (task->activation_sums && p->weight_dtype == REDWOOD_DUBGRP_INT6 && p->tokens == 1 && p->width % 256 == 0) {
+        return int6_decode(task, first, end);
     }
     if (interleaved_decode(task)) {
         return p->weight_dtype == REDWOOD_GRP_INT4

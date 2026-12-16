@@ -214,6 +214,9 @@ __attribute__((target("avx2,fma,f16c")))
 static RedwoodStatus decode_tile(void *opaque, size_t tile, size_t worker) {
     (void)worker;
     const Task *task = opaque;
+    if (task->p->b_dtype == REDWOOD_FP16) {
+        return decode_block(task, tile, REDWOOD_FP16);
+    }
     return task->p->b_dtype == REDWOOD_BF16 ? decode_block(task, tile, REDWOOD_BF16)
                                            : decode_block(task, tile, REDWOOD_FP32);
 }
@@ -540,7 +543,8 @@ REDWOOD_KERNEL RedwoodStatus redwood_x86_dense_bias_fma_f16c(void *const *output
     };
     if (p->batches == 1 && !p->rank && p->m == 1 && p->n % 8 == 0 && p->k % 8 == 0 &&
         p->k >= 64 && p->a_col_stride == 1 && p->b_row_stride == 1 && p->b_col_stride == p->k &&
-        ((p->b_dtype == REDWOOD_BF16 && p->a_dtype == REDWOOD_BF16) ||
+        ((p->b_dtype == REDWOOD_FP16 && p->a_dtype == REDWOOD_BF16) ||
+         (p->b_dtype == REDWOOD_BF16 && p->a_dtype == REDWOOD_BF16) ||
          (p->b_dtype == REDWOOD_FP32 && (p->a_dtype == REDWOOD_BF16 || p->a_dtype == REDWOOD_FP32)))) {
         return context->thread_pool->run(context->thread_pool->context, count, decode_tile, &task);
     }
