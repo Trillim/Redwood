@@ -361,9 +361,12 @@ REDWOOD_KERNEL RedwoodStatus redwood_x86_attention_sinks_bf16_fma(
     if (context->is_cancelled(context->cancellation_context)) return REDWOOD_CANCELLED;
     if (!p->heads || !p->queries) return REDWOOD_OK;
     if (!p->length) {
-        for (size_t i = 0; i < p->heads * p->queries; ++i) {
+        size_t bytes = p->heads * p->queries * p->value_dim * sizeof(uint16_t);
+        for (size_t offset = 0; offset < bytes;) {
             if (context->is_cancelled(context->cancellation_context)) return REDWOOD_CANCELLED;
-            memset((uint16_t *)outputs[0] + i * p->value_dim, 0, p->value_dim * sizeof(uint16_t));
+            size_t count = bytes - offset < 65536 ? bytes - offset : 65536;
+            memset((uint8_t *)outputs[0] + offset, 0, count);
+            offset += count;
         }
         return REDWOOD_OK;
     }

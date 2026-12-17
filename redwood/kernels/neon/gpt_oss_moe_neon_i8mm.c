@@ -160,7 +160,7 @@ static size_t tile_rows(const DenseBiasParameters *p, size_t workers) {
 
 static size_t tile_columns(const DenseBiasParameters *p, size_t workers) {
     if (p->m == 1 && precise(p) && p->a_col_stride == 1 && p->b_row_stride == 1 &&
-        p->k >= 256 && p->n >= 256 && p->batches * (p->n / 64) < workers) {
+        p->k >= 256 && p->n >= 32 && p->batches * (p->n / 64) < workers) {
         return p->batches * (p->n / 32) >= workers ? 32 : 16;
     }
     return 64;
@@ -1237,73 +1237,37 @@ static const RedwoodParameterSchema *dense_bias_schema(void) {
 
 /* Expert selection. */
 
-enum { EXPERTS = 32, TOPK4_ROUTES = 4 };
+enum { ROUTES = 4 };
 
-typedef struct {
-    size_t rows;
-} Topk4Parameters;
-
-static RedwoodStatus topk4_requirements(const void *parameters, size_t *inputs,
-                                  size_t *outputs, size_t *scratch) {
-    const Topk4Parameters *p = parameters;
-    inputs[0] = outputs[0] = outputs[1] = *scratch = 0;
-    if (p->rows > SIZE_MAX / (EXPERTS * sizeof(uint16_t))) {
-        return REDWOOD_ERROR;
-    }
-    inputs[0] = p->rows * EXPERTS * sizeof(uint16_t);
-    outputs[0] = p->rows * TOPK4_ROUTES * sizeof(uint16_t);
-    outputs[1] = p->rows * TOPK4_ROUTES * sizeof(int64_t);
-    return REDWOOD_OK;
-}
-
-static RedwoodStatus topk4_run(
-    void *const *outputs, const void *const *inputs, void *scratch,
-    const void *parameters, const RedwoodKernelContext *context
+static RedwoodStatus select_experts(
+    const uint16_t *logits, uint16_t *scores, int64_t *indices,
+    size_t rows, size_t experts, const RedwoodKernelContext *context
 ) {
-    (void)scratch;
-    const Topk4Parameters *p = parameters;
-    if (context->is_cancelled(context->cancellation_context)) {
-        return REDWOOD_CANCELLED;
-    }
-    for (size_t row = 0; row < p->rows; ++row) {
-        if (context->is_cancelled(context->cancellation_context)) {
-            return REDWOOD_CANCELLED;
-        }
-        size_t source = row * EXPERTS;
-        size_t target = row * TOPK4_ROUTES;
-        uint32_t available = UINT32_MAX;
-        for (size_t route = 0; route < TOPK4_ROUTES; ++route) {
-            size_t selected = EXPERTS;
+    for (size_t row = 0; row < rows; ++row) {
+        size_t chosen[ROUTES] = {experts, experts, experts, experts};
+        for (size_t route = 0; route < ROUTES; ++route) {
+            size_t selected = experts;
             float best = 0;
-            for (size_t expert = 0; expert < EXPERTS; ++expert) {
-                if (!(available & (UINT32_C(1) << expert))) {
+            for (size_t expert = 0; expert < experts; ++expert) {
+                if ((expert & 1023) == 0 && context->is_cancelled(context->cancellation_context)) {
+                    return REDWOOD_CANCELLED;
+                }
+                if (expert == chosen[0] || expert == chosen[1] || expert == chosen[2]) {
                     continue;
                 }
-                float value = redwood_load(inputs[0], source + expert, REDWOOD_BF16).f;
-                /* Follow the existing masked Argmax's ordered ties and NaN behavior. */
-                if (selected == EXPERTS || !(best >= value)) {
+                float value = redwood_bf16(logits[row * experts + expert]);
+                /* Follow the masked Argmax's ordered ties and NaN behavior. */
+                if (selected == experts || !(best >= value)) {
                     best = value;
                     selected = expert;
                 }
             }
-            available &= ~(UINT32_C(1) << selected);
-            redwood_store(outputs[0], target + route, REDWOOD_BF16, (RedwoodValue){.f = best});
-            redwood_store(outputs[1], target + route, REDWOOD_INT64, (RedwoodValue){.i = (int64_t)selected});
+            chosen[route] = selected;
+            scores[row * ROUTES + route] = redwood_to_bf16(best);
+            indices[row * ROUTES + route] = (int64_t)selected;
         }
     }
     return REDWOOD_OK;
-}
-
-static const RedwoodParameterSchema *topk4_schema(void) {
-    static const RedwoodParameter fields[] = {
-        {"rows", "size_t", offsetof(Topk4Parameters, rows), NULL},
-    };
-    static const size_t inputs[] = {1}, outputs[] = {1, 1};
-    static const RedwoodParameterSchema schema = {
-        sizeof(Topk4Parameters), REDWOOD_ALIGNOF(Topk4Parameters), 1, fields,
-        1, 2, topk4_requirements, NULL, inputs, outputs, 1
-    };
-    return &schema;
 }
 
 /* Expert score normalization. */
@@ -1572,7 +1536,6 @@ typedef struct {
     const size_t *slots;
     size_t columns, column_tiles;
     const RoutedQ8 *quantized;
-    bool doubled_columns;
 } RoutedMatmulTask;
 
 static RedwoodStatus routed_matmul_requirements(const void *parameters, size_t *inputs, size_t *outputs, size_t *scratch) {
@@ -1844,12 +1807,6 @@ static inline int32x4_t routed_dot(int32x4_t sum, int8x16_t a, int8x16_t b) {
     return sum;
 }
 
-static inline bool routed_matmul_default_fpcr(void) {
-    uint64_t fpcr;
-    __asm__ volatile("mrs %0, fpcr" : "=r"(fpcr));
-    return fpcr == 0;
-}
-
 static inline int8x16_t quantize_16(float32x4x4_t x, float inverse) {
     int32x4_t q0 = vcvtnq_s32_f32(vmulq_n_f32(x.val[0], inverse));
     int32x4_t q1 = vcvtnq_s32_f32(vmulq_n_f32(x.val[1], inverse));
@@ -2070,7 +2027,7 @@ static RedwoodStatus routed_matmul_project(void *opaque, size_t tile, size_t wor
         return status;
     }
 
-    if (!bounded && task->doubled_columns && routed_matmul_default_fpcr()) {
+    if (!bounded && task->quantized && p->tokens == 1) {
         /* An exceptional scale only disables Q8 for its original narrower tile. */
         size_t columns = task->columns / 2;
         for (size_t column = first; column < end; column += columns) {
@@ -2090,8 +2047,8 @@ static RedwoodStatus routed_matmul_project(void *opaque, size_t tile, size_t wor
         }
         return REDWOOD_OK;
     }
-    if (task->quantized != NULL && bounded && routed_matmul_default_fpcr()) {
-        if (p->tokens == 1 && count == 1 && p->n % 4 == 0) {
+    if (task->quantized != NULL && bounded) {
+        if (p->tokens == 1) {
             return project_int8_decode(task, expert, first, end, slots[0]);
         }
         if (count == 1) {
@@ -2233,9 +2190,8 @@ static RedwoodStatus routed_matmul_prefill(void *opaque, size_t tile, size_t wor
         return status;
     }
 
-    bool quantized = routed_matmul_default_fpcr();
     /* Keep exceptional scales on the same fallback tiles as the narrow path. */
-    bool split = quantized && !bounded && task->doubled_columns && end - first > task->columns / 2;
+    bool split = !bounded && end - first > task->columns / 2;
     size_t columns = split ? task->columns / 2 : end - first;
     for (size_t column = first; column < end; column += columns) {
         size_t limit = end - column < columns ? end : column + columns;
@@ -2245,13 +2201,12 @@ static RedwoodStatus routed_matmul_prefill(void *opaque, size_t tile, size_t wor
                 return status;
             }
         }
-        bool use_q8 = quantized && bounded;
-        size_t step = use_q8 ? Q8_ROUTES_PER_TILE : ROUTES_PER_TILE;
+        size_t step = bounded ? Q8_ROUTES_PER_TILE : ROUTES_PER_TILE;
         for (size_t row = offset; row < end_slot; row += step) {
             size_t count = end_slot - row < step ? end_slot - row : step;
             const size_t *slots = task->slots + row;
-            status = use_q8 ? project_prefill_int8(task, expert, column, limit, slots, count)
-                            : project_routed_fp32(task, expert, column, limit, slots, count);
+            status = bounded ? project_prefill_int8(task, expert, column, limit, slots, count)
+                             : project_routed_fp32(task, expert, column, limit, slots, count);
             if (status != REDWOOD_OK) {
                 return status;
             }
@@ -2260,57 +2215,30 @@ static RedwoodStatus routed_matmul_prefill(void *opaque, size_t tile, size_t wor
     return REDWOOD_OK;
 }
 
-static __attribute__((noinline)) RedwoodStatus try_routed_int8(
-    RoutedMatmulTask *task, RoutedQ8 *quantized, bool *handled
-) {
+static RedwoodStatus quantize_routes(RoutedMatmulTask *task, RoutedQ8 *quantized) {
     const RoutedMatmulParameters *p = task->p;
     size_t groups = p->k / Q8_GROUP;
     size_t token_rows = p->a_token_stride == 0 ? 1 : p->tokens;
     size_t route_rows = p->a_route_stride == 0 ? 1 : p->routes;
     size_t a_size = redwood_itemsize(p->a_dtype);
-    RedwoodStatus status = REDWOOD_OK;
-    bool valid = true;
-    for (size_t t = 0; t < token_rows && valid; ++t) {
-        for (size_t r = 0; r < route_rows && valid; ++r) {
+    for (size_t t = 0; t < token_rows; ++t) {
+        for (size_t r = 0; r < route_rows; ++r) {
             size_t start = t * p->a_token_stride + r * p->a_route_stride;
             const uint8_t *activation = task->activation + start * a_size;
             RoutedQ8 *row = quantized + (t * route_rows + r) * groups;
             for (size_t g = 0; g < groups; ++g) {
                 if ((g & 31) == 0 && cancelled(task->context)) {
-                    status = REDWOOD_CANCELLED;
-                    valid = false;
-                    break;
+                    return REDWOOD_CANCELLED;
                 }
                 if (!quantize_q8_group(activation, g * Q8_GROUP, p->a_dtype, row + g)) {
-                    valid = false;
-                    break;
+                    /* Leave the whole projection on FP32 if any group cannot use Q8. */
+                    return REDWOOD_OK;
                 }
             }
         }
     }
-    if (valid) {
-        const RedwoodThreadPool *pool = task->context->thread_pool;
-        bool prefill = p->tokens >= 32;
-        if (prefill) {
-            for (size_t expert = 0; expert < p->experts; ++expert) {
-                size_t routes = task->offsets[expert + 1] - task->offsets[expert];
-                task->tiles[expert + 1] = task->tiles[expert] +
-                    routes / PREFILL_ROUTES_PER_TASK + (routes % PREFILL_ROUTES_PER_TASK != 0);
-            }
-        }
-        bool decode = p->tokens == 1 && p->routes == 4 && task->tiles[p->experts] == p->routes;
-        if (p->n % 4 == 0 && (decode || prefill)) {
-            task->doubled_columns = true;
-            task->columns *= 2;
-            task->column_tiles = p->n / task->columns + (p->n % task->columns != 0);
-        }
-        task->quantized = quantized;
-        *handled = true;
-        RedwoodTask project = prefill ? routed_matmul_prefill : routed_matmul_project;
-        status = pool->run(pool->context, task->tiles[p->experts] * task->column_tiles, project, task);
-        task->quantized = NULL;
-    }
-    return status;
+    task->quantized = quantized;
+    return REDWOOD_OK;
 }
 
 static RedwoodStatus routed_matmul_run(
@@ -2339,18 +2267,30 @@ static RedwoodStatus routed_matmul_run(
     if (columns < 16) {
         columns = 16;
     }
-    size_t column_tiles = p->n / columns + (p->n % columns != 0);
     const uint8_t *codes = inputs[1];
     const uint8_t *scales = codes + p->experts * p->n * (p->k / 32) * 16;
-    RoutedMatmulTask task = {outputs[0], inputs[0], codes, scales, p, context, offsets, tiles, slots, columns, column_tiles, NULL, false};
-    if (p->n >= 16 && p->k <= Q8_MAX_WIDTH && routed_matmul_default_fpcr()) {
-        bool handled = false;
-        status = try_routed_int8(&task, (RoutedQ8 *)(slots + p->tokens * p->routes), &handled);
-        if (status != REDWOOD_OK || handled) {
-            return status;
+    RoutedMatmulTask task = {outputs[0], inputs[0], codes, scales, p, context, offsets, tiles, slots, columns, 0, NULL};
+    status = quantize_routes(&task, (RoutedQ8 *)(slots + p->tokens * p->routes));
+    if (status != REDWOOD_OK) {
+        return status;
+    }
+    bool prefill = task.quantized && p->tokens >= 32;
+    if (prefill) {
+        for (size_t expert = 0; expert < p->experts; ++expert) {
+            if ((expert & 255) == 0 && cancelled(context)) {
+                return REDWOOD_CANCELLED;
+            }
+            size_t routes = offsets[expert + 1] - offsets[expert];
+            tiles[expert + 1] = tiles[expert] +
+                routes / PREFILL_ROUTES_PER_TASK + (routes % PREFILL_ROUTES_PER_TASK != 0);
         }
     }
-    return context->thread_pool->run(context->thread_pool->context, tiles[p->experts] * column_tiles, routed_matmul_project, &task);
+    if (prefill || (task.quantized && p->tokens == 1)) {
+        task.columns *= 2;
+    }
+    task.column_tiles = p->n / task.columns + (p->n % task.columns != 0);
+    RedwoodTask project = prefill ? routed_matmul_prefill : routed_matmul_project;
+    return context->thread_pool->run(context->thread_pool->context, tiles[p->experts] * task.column_tiles, project, &task);
 }
 
 static const RedwoodParameterSchema *routed_matmul_schema(void) {
@@ -2490,12 +2430,6 @@ static RedwoodStatus apply(void *opaque, size_t row, size_t worker) {
     return REDWOOD_OK;
 }
 
-static inline bool interleaved_clipped_swiglu_default_fpcr(void) {
-    uint64_t fpcr;
-    __asm__ volatile("mrs %0, fpcr" : "=r"(fpcr));
-    return fpcr == 0;
-}
-
 static RedwoodStatus interleaved_clipped_swiglu_run(
     void *const *outputs, const void *const *inputs, void *scratch,
     const void *parameters, const RedwoodKernelContext *context
@@ -2510,7 +2444,7 @@ static RedwoodStatus interleaved_clipped_swiglu_run(
     }
     InterleavedClippedSwigluTask task = {outputs[0], inputs[0], p, context};
     bool decode_parallel = p->rows == 4 && p->width >= 2048 &&
-        context->thread_pool->worker_count >= 4 && interleaved_clipped_swiglu_default_fpcr();
+        context->thread_pool->worker_count >= 4;
     if (decode_parallel || (p->rows > 4 && p->rows > 16384 / p->width)) {
         return context->thread_pool->run(context->thread_pool->context, p->rows, apply, &task);
     }
@@ -2536,11 +2470,20 @@ static const RedwoodParameterSchema *interleaved_clipped_swiglu_schema(void) {
     return &schema;
 }
 
-enum { ROUTES = 4, PANEL_ROWS = 192 };
-
 typedef struct {
     size_t rows, width, hidden, experts;
 } Parameters;
+
+static size_t panel_rows(const Parameters *p) {
+    /* Aim for three full I8MM tiles per expert while bounding the scratch footprint. */
+    size_t rows = p->experts * (3 * Q8_ROUTES_PER_TILE / ROUTES);
+    if (rows < 192) {
+        rows = 192;
+    } else if (rows > 768) {
+        rows = 768;
+    }
+    return p->rows < rows ? p->rows : rows;
+}
 
 static size_t quantized_groups(const Parameters *p, size_t rows) {
     size_t up = rows * (p->width / Q8_GROUP);
@@ -2553,8 +2496,9 @@ static RedwoodStatus requirements(const void *parameters, size_t *inputs,
     const Parameters *p = parameters;
     memset(inputs, 0, 7 * sizeof(*inputs));
     outputs[0] = *scratch = 0;
-    if (p->rows > 65536 || p->experts != 32 || p->width == 0 || p->hidden == 0 ||
-        p->width > 8192 || p->hidden > 8192 || p->width % 32 || p->hidden % 32) {
+    if (p->rows > 65536 || p->experts < ROUTES || p->experts > UINT32_MAX ||
+        !p->width || !p->hidden || p->width > Q8_MAX_WIDTH || p->hidden > Q8_MAX_WIDTH ||
+        p->width % 32 || p->hidden % 32) {
         return REDWOOD_ERROR;
     }
     inputs[0] = p->rows * p->width * sizeof(uint16_t);
@@ -2566,7 +2510,7 @@ static RedwoodStatus requirements(const void *parameters, size_t *inputs,
     inputs[6] = p->experts * p->width * sizeof(uint16_t);
     outputs[0] = p->rows * p->width * sizeof(float);
     if (p->rows != 0) {
-        size_t rows = p->rows < PANEL_ROWS ? p->rows : PANEL_ROWS;
+        size_t rows = panel_rows(p);
         size_t slots = rows * ROUTES;
         size_t projection_width = p->width > p->hidden * 2 ? p->width : p->hidden * 2;
         *scratch = slots * (projection_width + p->hidden) * sizeof(float) +
@@ -2590,10 +2534,6 @@ typedef struct {
     size_t a_token_stride, a_route_stride, index_token_stride, index_route_stride;
     uint32_t a_dtype;
 } ProjectionParameters;
-
-typedef struct {
-    size_t rows;
-} TopKParameters;
 
 typedef struct {
     size_t rows, width;
@@ -2697,11 +2637,7 @@ static RedwoodStatus panel(
         NULL, &router, context
     );
     if (status != REDWOOD_OK) return status;
-    TopKParameters topk = {rows};
-    status = topk4_run(
-        (void *[]){workspace->scores, workspace->indices}, (const void *[]){workspace->logits},
-        NULL, &topk, context
-    );
+    status = select_experts(workspace->logits, workspace->scores, workspace->indices, rows, experts, context);
     if (status != REDWOOD_OK) return status;
     SoftmaxParameters softmax = {rows, ROUTES, REDWOOD_BF16};
     status = softmax_run(
@@ -2764,13 +2700,12 @@ REDWOOD_KERNEL RedwoodStatus redwood_neon_gpt_oss_moe_i8mm(
     size_t spans[7], output_span, required;
     if (!scratch || requirements(p, spans, &output_span, &required) != REDWOOD_OK ||
         dense_bias_schema()->size != sizeof(RouterParameters) ||
-        topk4_schema()->size != sizeof(TopKParameters) ||
         softmax_schema()->size != sizeof(SoftmaxParameters) ||
         routed_matmul_schema()->size != sizeof(ProjectionParameters) ||
         interleaved_clipped_swiglu_schema()->size != sizeof(SwiGLUParameters)) {
         return REDWOOD_ERROR;
     }
-    size_t rows = p->rows < PANEL_ROWS ? p->rows : PANEL_ROWS;
+    size_t rows = panel_rows(p);
     size_t slots = rows * ROUTES;
     size_t projection_width = p->width > p->hidden * 2 ? p->width : p->hidden * 2;
     Workspace workspace;
