@@ -211,7 +211,15 @@ REDWOOD_KERNEL RedwoodStatus redwood_neon_fp8_linear(
         return REDWOOD_OK;
     }
     if (!p->width) {
-        memset(outputs[0], 0, p->tokens * p->outputs * redwood_itemsize(p->output_dtype));
+        size_t bytes = p->tokens * p->outputs * redwood_itemsize(p->output_dtype);
+        for (size_t offset = 0; offset < bytes;) {
+            if (context->is_cancelled(context->cancellation_context)) {
+                return REDWOOD_CANCELLED;
+            }
+            size_t count = bytes - offset < 65536 ? bytes - offset : 65536;
+            memset((uint8_t *)outputs[0] + offset, 0, count);
+            offset += count;
+        }
         return REDWOOD_OK;
     }
     const uint8_t *weight = inputs[1];

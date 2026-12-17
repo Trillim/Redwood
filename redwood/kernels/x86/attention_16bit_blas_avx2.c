@@ -48,7 +48,7 @@ typedef struct {
     float *scratch;
     const RedwoodAttentionParameters *parameters;
     const RedwoodKernelContext *context;
-    bool use_blas, decode_bf16;
+    bool decode_bf16;
     AttentionTile tile;
 } RedwoodAttentionTask;
 
@@ -112,7 +112,7 @@ static RedwoodStatus redwood_attention_requirements(const void *parameters, size
     }
     *scratch = workspace_size(p, short_tile);
     if (use_long_tile(p)) {
-        /* A shorter runtime shape or the non-BLAS path may still use the small tile. */
+        /* A shorter runtime shape may still use the small tile. */
         size_t bytes = workspace_size(p, long_tile);
         if (bytes > *scratch) {
             *scratch = bytes;
@@ -298,7 +298,7 @@ static RedwoodStatus prefill_tile(const RedwoodAttentionTask *task, size_t index
             bool direct = task->decode_bf16 && ordinary_query &&
                 decode_scores(scores, query, keys, count, p->key_dim, p->k_strides[1], scale);
             bool ordinary_key = !direct && pack_rows(kv, keys, count, p->key_dim, p->k_strides[1], p->k_dtype);
-            if (task->use_blas && ordinary_query && ordinary_key) {
+            if (!task->decode_bf16 && ordinary_query && ordinary_key) {
                 blas->sgemm(101, 111, 112, (int)rows, (int)count, (int)p->key_dim, scale,
                             query, (int)p->key_dim, kv, (int)p->key_dim, 0.0f, scores, (int)tile.keys);
             } else if (!direct) {
@@ -343,7 +343,7 @@ static RedwoodStatus prefill_tile(const RedwoodAttentionTask *task, size_t index
                     return REDWOOD_CANCELLED;
                 }
                 decode_values(accum, scores, values, count, p->value_dim, p->v_strides[1]);
-            } else if (task->use_blas && ordinary_query && ordinary_key && ordinary_value) {
+            } else if (!task->decode_bf16 && ordinary_query && ordinary_key && ordinary_value) {
                 if (context->is_cancelled(context->cancellation_context)) {
                     return REDWOOD_CANCELLED;
                 }
@@ -389,7 +389,7 @@ static RedwoodStatus prefill(void *opaque, size_t lane, size_t worker) {
     bool dynamic = jobs > MAX_TASKS && task->context->thread_pool->worker_count <= MAX_TASKS;
     size_t slot = dynamic ? worker : lane;
     const RedwoodBlas *blas = redwood_blas(task->context);
-    unsigned previous = task->use_blas && blas->get_threading != NULL ? blas->get_threading() : 1;
+    unsigned previous = !task->decode_bf16 && blas->get_threading != NULL ? blas->get_threading() : 1;
     bool restore = previous != 1 && blas->set_threading != NULL && blas->set_threading(1) == 0;
     RedwoodStatus status = REDWOOD_OK;
     for (size_t job = lane; job < jobs; job += dynamic ? jobs : MAX_TASKS) {
@@ -554,13 +554,11 @@ REDWOOD_KERNEL RedwoodStatus redwood_x86_attention_16bit_blas_avx2(
     if (context->is_cancelled(context->cancellation_context)) return REDWOOD_CANCELLED;
     const RedwoodAttentionParameters *p = parameters;
     if (!p->heads || !p->queries) return REDWOOD_OK;
-    bool standard = (_mm_getcsr() & 0xffc0) == 0x1f80;
-    bool single_query = standard && p->queries == 1 && p->key_dim % 16 == 0 && p->value_dim % 8 == 0;
+    bool single_query = p->queries == 1 && p->key_dim % 16 == 0 && p->value_dim % 8 == 0;
     bool decode_bf16 = single_query && p->q_dtype == REDWOOD_BF16;
-    bool use_blas = standard && !decode_bf16;
-    AttentionTile tile = use_blas && use_long_tile(p) ? long_tile : short_tile;
+    AttentionTile tile = use_long_tile(p) ? long_tile : short_tile;
     RedwoodAttentionTask task = {outputs[0], inputs[0], inputs[1], inputs[2], scratch, p, context,
-                                 use_blas, decode_bf16, tile};
+                                 decode_bf16, tile};
     size_t visible = p->windowed && p->window < p->length ? p->window : p->length;
     if (single_query && visible >= 1024 && (p->default_scale || fabsf(p->scale) <= 1.0f)) {
         size_t ratio = p->heads / p->kv_heads;

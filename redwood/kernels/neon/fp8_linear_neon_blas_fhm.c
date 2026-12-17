@@ -243,17 +243,11 @@ remainder:
     return REDWOOD_OK;
 }
 
-static bool default_fpcr(void) {
-    uint64_t fpcr;
-    __asm__ volatile("mrs %0, fpcr" : "=r"(fpcr));
-    return fpcr == 0;
-}
-
 FHM static RedwoodStatus project_fhm(void *opaque, size_t tile, size_t worker) {
     const Task *task = opaque;
     const Parameters *p = task->p;
     size_t first = tile * DIRECT_COLUMNS;
-    if (p->outputs - first < DIRECT_COLUMNS || !default_fpcr()) {
+    if (p->outputs - first < DIRECT_COLUMNS) {
         return direct(opaque, tile, worker);
     }
     for (size_t column = first; column < first + DIRECT_COLUMNS; column += 2) {
@@ -475,7 +469,7 @@ REDWOOD_KERNEL RedwoodStatus redwood_neon_fp8_linear_blas_fhm(
     }
     size_t count = p->tokens * ceil_div(p->outputs, DIRECT_COLUMNS);
     if (p->tokens == 1 && p->width <= MAX_FHM_WIDTH && p->width % SCALE_BLOCK == 0 &&
-        p->outputs >= DIRECT_COLUMNS && default_fpcr()) {
+        p->outputs >= DIRECT_COLUMNS) {
         return run_decode(&task, count);
     }
     return count == 1 ? direct(&task, 0, 0) : pool->run(pool->context, count, direct, &task);
