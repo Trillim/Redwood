@@ -32,11 +32,34 @@ redwood compile model.rdl base=/path/to/base adapter=/path/to/adapter
 
 The strings passed to `Model` supply the binding names. A reference such as `BASE["layer.weight"]` resolves `layer.weight` from the `base` binding.
 
-Paths must exist and be readable. Safetensors files and directories are supported, including sharded checkpoints. A binding can also supply tokenizer or feature-extractor assets.
+Paths must exist and be readable. You can bind a safetensors file, a sharded safetensors checkpoint, a GGUF file or a directory containing a checkpoint. A binding can also supply tokenizer or feature-extractor assets.
 
 Quantized checkpoints need a supported interpretation of their codes, scales and configuration.
 
 Express the adapter's computation in RDL and supply its checkpoint path during compilation.
+
+### GGUF weights
+
+Bind a single little-endian GGUF v2 or v3 file. For a directory with multiple GGUF files or a mix of formats, use the file path to select the GGUF checkpoint.
+
+```sh
+redwood compile model.rdl base=/path/to/model.gguf
+```
+
+Use the names stored in the file, for example `BASE["blk.0.attn_q.weight"]`. The compiler reads weights in chunks and skips embedded tokenizer data. Supply separate processing assets when your model needs them.
+
+Redwood accepts F32, F16, BF16, I8, I16, I32 and I64 tensors and these packed formats.
+
+| GGUF | Redwood |
+| --- | --- |
+| Q1_0 | `grp_binary` |
+| Q4_0 | `grp_int4` |
+| Q5_0 | `grp_int5` |
+| Q6_K | `dubgrp_int6` |
+| Q8_0 | `grp_int8` |
+| MXFP4 | `mxfp4` |
+
+The compiler preserves packed codes and rounds FP16 scales to BF16 for Redwood's grouped integer and binary formats. An explicit `fp32` weight override uses the original FP16 scales. MXFP4 keeps its original scales. An unsupported tensor type anywhere in the file stops compilation.
 
 ## Input bounds
 

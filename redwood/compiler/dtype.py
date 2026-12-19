@@ -335,9 +335,12 @@ def _encode_bf16(tensor: NDArray[np.generic]) -> _Encoded:
     return _pack("bf16", _bf16_bits(tensor.astype(np.float32, copy=False)))
 
 
-def _encode_row_int8(tensor: NDArray[np.generic]) -> _Encoded:
+def _encode_row_int8(
+    tensor: NDArray[np.generic], maximum: NDArray[np.float32] | None = None
+) -> _Encoded:
     source = tensor.astype(np.float32, copy=False)
-    maximum = np.maximum(np.max(np.abs(source), axis=1), np.float32(1e-05))
+    if maximum is None:
+        maximum = np.maximum(np.max(np.abs(source), axis=1), np.float32(1e-05))
     values = np.clip(np.rint(source * (127 / maximum[:, None])), -127, 127)
     scales = _bf16_bits((maximum / 127).astype(np.float32))
     return _pack("row_int8", values.astype(np.int8), scales)

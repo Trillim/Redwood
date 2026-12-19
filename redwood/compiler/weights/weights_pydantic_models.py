@@ -5,14 +5,14 @@ from typing import Annotated, Literal
 from pydantic import BaseModel, ConfigDict, Field
 
 from ...rdl.core.types import DType
-from .weights_dataclasses import _SourceDType
+from .weights_dataclasses import _ScalarDType, _SourceDType
 
 _Nonnegative = Annotated[int, Field(ge=0, strict=True)]
 
 
 class _TensorHeader(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True, frozen=True)
-    dtype: _SourceDType
+    dtype: _ScalarDType
     shape: list[_Nonnegative]
     data_offsets: list[_Nonnegative] = Field(min_length=2, max_length=2)
 
