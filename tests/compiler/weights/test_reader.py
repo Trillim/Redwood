@@ -102,3 +102,29 @@ def test_json_duplicate_and_source_mutation(tmp_path: Path) -> None:
         file.write(raw(source())[:1])
     with pytest.raises(ValueError, match="changed"):
         _read_bytes(tensor, 0, 1)
+
+
+def test_pytorch_shared_storage_and_strided_reads(tmp_path: Path) -> None:
+    # torch.save of a wrapped state_dict with three views into arange(30).reshape(6, 5).
+    path = tmp_path / "model.pth"
+    shutil.copyfile(FIXTURES / "views.pth", path)
+    tensors = _load_checkpoint("Model", tmp_path).tensors
+    weight = tensors["weight"]
+    assert weight.path == path.resolve()
+    assert weight.dtype == "BF16"
+    assert weight.shape == (2, 5)
+    assert weight.offset == tensors["bias"].offset + 10
+    assert _read_bytes(weight, 0, 4) == struct.pack("<HH", 0x40A0, 0x40C0)
+    transposed = tensors["transposed"]
+    assert transposed.shape == (3, 5)
+    assert transposed.offset == weight.offset
+    expected = b"".join(
+        struct.pack("<f", value)[2:]
+        for value in (5, 10, 15, 20, 25, 7, 12, 17, 22, 27, 9, 14, 19, 24, 29)
+    )
+    assert _read_bytes(transposed, 1, 24) == expected[1:25]
+
+
+def test_reject_pytorch_qint8() -> None:
+    with pytest.raises(ValueError, match="unsupported PyTorch quantization"):
+        _load_checkpoint("Model", FIXTURES / "quantized.pth")

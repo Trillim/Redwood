@@ -44,6 +44,21 @@ _SourceDType = (
         "PTQ1_0",
     ]
 )
+_SOURCE_DTYPES: dict[_SourceDType, str] = {
+    "BOOL": "?",
+    "I8": "i1",
+    "U8": "u1",
+    "I16": "<i2",
+    "U16": "<u2",
+    "I32": "<i4",
+    "U32": "<u4",
+    "I64": "<i8",
+    "U64": "<u8",
+    "F16": "<f2",
+    "BF16": "<u2",
+    "F32": "<f4",
+    "F8_E4M3": "u1",
+}
 _ImportMethod = Literal[
     "gguf",
     "native",
@@ -67,6 +82,7 @@ class _WeightSource:
     file_size: int
     modified_ns: int
     big_endian: bool = False
+    strides: tuple[int, ...] | None = None
 
 
 @dataclass(slots=True)

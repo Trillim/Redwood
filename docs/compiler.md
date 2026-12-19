@@ -32,9 +32,15 @@ redwood compile model.rdl base=/path/to/base adapter=/path/to/adapter
 
 The strings passed to `Model` supply the binding names. A reference such as `BASE["layer.weight"]` resolves `layer.weight` from the `base` binding.
 
-Paths must exist and be readable. You can bind a safetensors file, a GGUF file or a directory containing a checkpoint. Both formats support sharded checkpoints. A binding can also supply tokenizer or feature-extractor assets.
+Bind a safetensors file, a GGUF file, a PyTorch state dictionary (`.pth` or `.pt`), or a directory containing the weights. For sharded weights, pass the `.index.json` file. In a directory, Redwood looks for safetensors first and otherwise uses a single PyTorch file. A binding can also supply tokenizer or feature-extractor assets.
 
-Quantized checkpoints need a supported interpretation of their codes, scales and configuration.
+```sh
+redwood compile model.rdl checkpoint=/path/to/model.pth
+```
+
+Redwood reads tensors in chunks directly from little-endian ZIP checkpoints saved with `torch.save`. It accepts a state dictionary on its own or under `state_dict`, `model_state_dict`, or `model`. Saving an entire Python model object or using the legacy pickle-only format is unsupported. PyTorch is not required to compile the checkpoint.
+
+PyTorch and safetensors use the same quantization rules. Keep any required `config.json` beside the weights. Unsupported encodings, including PyTorch quantized tensors such as `qint8`, raise an error.
 
 Express the adapter's computation in RDL and supply its checkpoint path during compilation.
 

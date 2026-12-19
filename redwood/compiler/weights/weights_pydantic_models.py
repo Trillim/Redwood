@@ -17,7 +17,16 @@ class _TensorHeader(BaseModel):
     data_offsets: list[_Nonnegative] = Field(min_length=2, max_length=2)
 
 
-class _SafetensorsIndex(BaseModel):
+class _TorchTensor(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True, frozen=True)
+    storage: tuple[Literal["storage"], str, str, str, _Nonnegative]
+    offset: _Nonnegative
+    shape: tuple[_Nonnegative, ...]
+    stride: tuple[_Nonnegative, ...]
+    dtype: _ScalarDType
+
+
+class _CheckpointIndex(BaseModel):
     model_config = ConfigDict(extra="ignore", strict=True, frozen=True)
     weight_map: dict[str, str] = Field(min_length=1)
 

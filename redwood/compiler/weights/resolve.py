@@ -19,12 +19,12 @@ from .gguf import _GGUF_BLOCKS, _gguf_parts, _gguf_scales
 from .packing import _repack_row_int8, _validate_packing
 from .reader import (
     _CHUNK_BYTES,
-    _SOURCE_DTYPES,
     _load_checkpoint,
     _read_bytes,
     _unchanged,
 )
 from .weights_dataclasses import (
+    _SOURCE_DTYPES,
     _Checkpoint,
     _ResolvedWeight,
     _SourceDType,
