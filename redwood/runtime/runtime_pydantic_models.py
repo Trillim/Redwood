@@ -20,6 +20,7 @@ class _Output(BaseModel):
     dtype: DType
     shape: list[int]
     nbytes: int
+    offset: int | None = Field(default=None, ge=0)
 
 
 class _Response(BaseModel):
@@ -27,6 +28,7 @@ class _Response(BaseModel):
 
     ok: bool
     ready: bool = False
+    mapping_failed: bool = False
     error: str = ""
     cancelled: bool = False
     event: Literal["token", "result"] | None = None

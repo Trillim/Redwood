@@ -20,6 +20,8 @@
 #include <csignal>
 #include <fcntl.h>
 #include <poll.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
 #include <unistd.h>
 #endif
 
@@ -159,8 +161,52 @@ void abort_request(RedwoodBackend *backend) {
     }
 }
 
+// The mapping outlives the runtime, including any retained backend input bindings.
+Mapping transfer_mapping(const std::string &key) {
+    Mapping result;
+#ifdef _WIN32
+    const size_t bytes = std::stoull(key.substr(key.rfind('_') + 1));
+    HANDLE handle = OpenFileMappingA(FILE_MAP_WRITE, FALSE, key.c_str());
+    if (!handle) return result;
+    void *address = MapViewOfFile(handle, FILE_MAP_WRITE, 0, 0, bytes);
+    CloseHandle(handle);
+    if (!address) return result;
+#else
+    const int fd = std::stoi(key);
+    struct stat info {};
+    if (fstat(fd, &info) < 0 || info.st_size <= 0) {
+        close(fd);
+        return result;
+    }
+    const size_t bytes = static_cast<size_t>(info.st_size);
+    void *address = mmap(nullptr, bytes, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    close(fd);
+    if (address == MAP_FAILED) return result;
+#endif
+    result.data = static_cast<uint8_t *>(address);
+    result.size = bytes;
+    return result;
+}
+
+constexpr size_t transfer_alignment = 65536;
+
+struct Transfer {
+    const Mapping &memory;
+    size_t cursor = 0;
+
+    Allocation take(size_t bytes, size_t alignment) {
+        const size_t mask = alignment - 1;
+        if (bytes > SIZE_MAX - mask) throw std::overflow_error("transfer too large");
+        const size_t padded = (bytes + mask) & ~mask;
+        if (padded > memory.size - cursor) throw std::runtime_error("transfer exceeds shared memory");
+        auto *data = memory.data + cursor;
+        cursor += padded;
+        return Allocation(data, bytes);
+    }
+};
+
 void materialize(Runtime &runtime, const std::string &name, Allocation &output,
-                 Shape &shape, std::string &dtype) {
+                 Shape &shape, std::string &dtype, Transfer *transfer) {
     Allocation decoded;
     const View source = runtime.logical_view(name, decoded);
     shape = source.shape;
@@ -171,12 +217,22 @@ void materialize(Runtime &runtime, const std::string &name, Allocation &output,
     if (!width || count > SIZE_MAX / width) {
         throw std::runtime_error("logical output size exceeds address space");
     }
-    output = Allocation(count * width);
-    runtime.copy_view(View{output.data, shape, contiguous_strides(shape), source.dtype, output.size}, source);
+    const auto strides = contiguous_strides(shape);
+    const size_t bytes = count * width;
+    if (transfer && source.strides == strides && bytes <= source.span) {
+        // Contiguous views of the arena and inputs already have a location the parent can read.
+        const auto offset = reinterpret_cast<uintptr_t>(source.data) -
+                            reinterpret_cast<uintptr_t>(transfer->memory.data);
+        if (offset <= transfer->cursor && bytes <= transfer->cursor - offset) {
+            output = Allocation(source.data, bytes);
+            return;
+        }
+    }
+    output = transfer ? transfer->take(bytes, 64) : Allocation(bytes);
+    runtime.copy_view(View{output.data, shape, strides, source.dtype, output.size}, source);
 }
 
-int serve(Runtime &runtime) {
-    write_header(Json{{"ok", true}, {"ready", true}});
+int serve(Runtime &runtime, const Mapping &memory) {
     Json request;
     while (read_header(request)) {
         if (request.at("op") == "close") {
@@ -187,14 +243,22 @@ int serve(Runtime &runtime) {
         }
         bool response_incomplete = false;
         try {
+            const bool shared = request.value("shared", false);
+            if (shared && !memory.data) throw std::runtime_error("shared memory unavailable");
+            Transfer transfer{memory};
+            if (shared) transfer.take(runtime.arena.size, transfer_alignment);
             std::vector<Input> inputs;
             for (const auto &item : request.at("inputs")) {
                 const size_t bytes = item.at("nbytes").get<size_t>();
                 if (bytes > (uint64_t{1} << 40)) {
                     throw std::runtime_error("input payload exceeds runtime limit");
                 }
-                Input input{item.at("name").get<std::string>(), item.at("shape").get<Shape>(), Allocation(bytes, runtime.backend->alignment)};
-                read_exact(input.payload.data, bytes);
+                Input input{
+                    item.at("name").get<std::string>(), item.at("shape").get<Shape>(),
+                    shared ? transfer.take(bytes, transfer_alignment)
+                           : Allocation(bytes, runtime.backend->alignment)
+                };
+                if (!shared) read_exact(input.payload.data, bytes);
                 inputs.push_back(std::move(input));
             }
             runtime.probe_outputs.clear();
@@ -243,9 +307,14 @@ int serve(Runtime &runtime) {
                 Allocation output;
                 Shape shape;
                 std::string dtype;
-                materialize(runtime, tensor.get<std::string>(), output, shape, dtype);
-                descriptors.push_back(Json{{"name", name}, {"shape", shape}, {"dtype", dtype}, {"nbytes", output.size}});
-                outputs.push_back(std::move(output));
+                materialize(runtime, tensor.get<std::string>(), output, shape, dtype, shared ? &transfer : nullptr);
+                Json descriptor{{"name", name}, {"shape", shape}, {"dtype", dtype}, {"nbytes", output.size}};
+                if (shared) {
+                    descriptor["offset"] = static_cast<size_t>(output.data - memory.data);
+                } else {
+                    outputs.push_back(std::move(output));
+                }
+                descriptors.push_back(std::move(descriptor));
             }
             runtime.check_cancelled();
             const uint64_t finished = now_ns();
@@ -282,8 +351,16 @@ int serve(Runtime &runtime) {
             }
             response_incomplete = true;
             write_header(Json{{"ok", true}, {"outputs", descriptors}, {"stats", stats}}, &runtime);
-            for (const auto &output : outputs) {
-                write_exact(output.data, output.size, &runtime);
+            if (shared) {
+                // Keep cancellation active until the parent has consumed the shared outputs.
+                const int ack = std::fgetc(stdin);
+                runtime.check_cancelled();
+                if (ack != 1) throw std::runtime_error("missing shared output acknowledgement");
+                write_exact("\1", 1, &runtime);
+            } else {
+                for (const auto &output : outputs) {
+                    write_exact(output.data, output.size, &runtime);
+                }
             }
         } catch (const Cancelled &) {
             abort_request(runtime.backend);
@@ -315,12 +392,14 @@ int main(int argc, char **argv) {
     try {
         configure_pipes();
         std::filesystem::path directory;
+        std::string transfer;
         size_t threads = 0;
         for (int i = 1; i + 1 < argc; i += 2) {
             const auto key = std::filesystem::path(argv[i]).string();
             if (key == "--bundle") {
                 directory = argv[i + 1];
-
+            } else if (key == "--transfer") {
+                transfer = std::filesystem::path(argv[i + 1]).string();
             } else if (key == "--threads") {
                 threads = std::stoull(argv[i + 1]);
             } else {
@@ -330,6 +409,7 @@ int main(int argc, char **argv) {
         if (argc % 2 != 1 || directory.empty() || threads < 1 || threads > 65536) {
             throw std::runtime_error("expected --bundle DIR --threads N");
         }
+        auto memory = transfer.empty() ? Mapping{} : transfer_mapping(transfer);
         std::optional<Runtime> runtime;
         std::atomic<Runtime *> active_runtime{nullptr};
 #ifdef _WIN32
@@ -358,9 +438,12 @@ int main(int argc, char **argv) {
                 std::_Exit(130);
             }
         });
-        runtime.emplace(directory, threads);
+        runtime.emplace(directory, threads, RedwoodRange{memory.data, memory.size});
         active_runtime.store(&*runtime, std::memory_order_release);
-        return serve(*runtime);
+        Json ready{{"ok", true}, {"ready", true}};
+        if (!transfer.empty() && !memory.data) ready["mapping_failed"] = true;
+        write_header(ready);
+        return serve(*runtime, memory);
     } catch (const std::exception &error) {
         try {
             write_header(Json{{"ok", false}, {"error", error.what()}, {"cancelled", false}});

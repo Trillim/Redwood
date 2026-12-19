@@ -540,6 +540,7 @@ Allocation::Allocation(size_t bytes, size_t alignment) : size(bytes) {
 }
 
 Allocation::~Allocation() {
+    if (borrowed) return;
 #if defined(_WIN32)
     _aligned_free(data);
 #else
@@ -548,11 +549,12 @@ Allocation::~Allocation() {
 }
 
 Allocation::Allocation(Allocation &&other) noexcept
-    : data(std::exchange(other.data, nullptr)), size(std::exchange(other.size, 0)) {}
+    : data(std::exchange(other.data, nullptr)), size(std::exchange(other.size, 0)), borrowed(other.borrowed) {}
 
 Allocation &Allocation::operator=(Allocation &&other) noexcept {
     std::swap(data, other.data);
     std::swap(size, other.size);
+    std::swap(borrowed, other.borrowed);
     return *this;
 }
 
@@ -702,7 +704,7 @@ void Runtime::note_sample() {
 }
 
 Runtime::Runtime(
-    const std::filesystem::path &model_directory, size_t threads
+    const std::filesystem::path &model_directory, size_t threads, RedwoodRange shared_arena
 ) : directory(model_directory) {
     try {
         std::ifstream manifest(directory / "executable.json");
@@ -731,7 +733,12 @@ Runtime::Runtime(
         if ((base.at("backend") == "metal") != (backend->context.metal != nullptr)) {
             throw std::invalid_argument("model requires a different worker");
         }
-        arena = Allocation(integer<size_t>(base.at("arena_size")), backend->alignment);
+        const size_t arena_size = integer<size_t>(base.at("arena_size"));
+        if (shared_arena.data && arena_size > shared_arena.size) {
+            throw std::runtime_error("arena exceeds shared memory");
+        }
+        arena = shared_arena.data ? Allocation(static_cast<uint8_t *>(shared_arena.data), arena_size)
+                                  : Allocation(arena_size, backend->alignment);
         cache = Allocation(integer<size_t>(base.at("cache_size")), backend->alignment);
         std::memset(arena.data, 0, arena.size);
         std::memset(cache.data, 0, cache.size);
