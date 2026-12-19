@@ -54,6 +54,8 @@ Supply a mapping of input names to numerical arrays or supported JSON values. Re
 
 Use explicitly typed NumPy arrays when controlling dtype matters. Inputs must satisfy the compiled shape and value constraints. A missing input or incompatible value is an error.
 
+When opening a session, the runtime chooses how to transfer tensors using the model's combined maximum input and output size. Below 128 KiB it uses pipes. At 128 KiB or more it uses shared memory and falls back to pipes if either process cannot set up the mapping. The choice stays the same across calls, even when input shapes vary.
+
 Output arrays are independently owned. They remain valid across later calls, even as the backend reuses intermediate buffers.
 
 ### `cancel()` and `close()`

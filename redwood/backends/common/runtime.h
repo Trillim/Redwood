@@ -24,7 +24,9 @@ struct Cancelled : std::runtime_error {
 struct Allocation {
     uint8_t *data = nullptr;
     size_t size = 0;
+    bool borrowed = false;
     Allocation() = default;
+    Allocation(uint8_t *external, size_t bytes) : data(external), size(bytes), borrowed(true) {}
     explicit Allocation(size_t bytes, size_t alignment = 64);
     ~Allocation();
     Allocation(Allocation &&other) noexcept;
@@ -126,7 +128,7 @@ Allocation decode_packed(const uint8_t *payload, uint32_t dtype, size_t rows, si
 
 class Runtime {
 public:
-    Runtime(const std::filesystem::path &directory, size_t threads);
+    Runtime(const std::filesystem::path &directory, size_t threads, RedwoodRange shared_arena = {});
     ~Runtime();
     Runtime(const Runtime &) = delete;
     Runtime &operator=(const Runtime &) = delete;

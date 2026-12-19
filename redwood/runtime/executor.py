@@ -27,6 +27,7 @@ from ..compiler.toolchain import _require_backend
 from .errors import BusyError, CancelledError, ExecutionError
 from .runtime_dataclasses import TokenEvent
 from .runtime_pydantic_models import _Response
+from .transfer import _input_span, _Transfer, _transfer_memory
 
 _HEADER_LENGTH = struct.Struct("<Q")
 _MAX_HEADER_LENGTH = 64 * 1024**2
@@ -123,14 +124,18 @@ def _wait_for_worker(process: subprocess.Popen[bytes], timeout: float) -> None:
             process.wait()
 
 
-def _close_worker(process: subprocess.Popen[bytes]) -> None:
+def _close_worker(process: subprocess.Popen[bytes], transfer: _Transfer | None) -> None:
     assert process.stdin is not None and process.stdout is not None
     try:
         process.stdin.close()
         _wait_for_worker(process, _CLOSE_GRACE)
     finally:
-        process.stdout.close()
-        _unregister_signals(process)
+        try:
+            process.stdout.close()
+            _unregister_signals(process)
+        finally:
+            if transfer is not None:
+                transfer.close()
 
 
 class _Worker:
@@ -169,25 +174,31 @@ class _Worker:
         creation_flags = 0
         if sys.platform == "win32":
             creation_flags = subprocess.CREATE_NEW_PROCESS_GROUP
-        self._process = subprocess.Popen(
-            [
+        with _transfer_memory(
+            manifest, 8 if manifest.backend == "metal" else threads
+        ) as (self._shared, fds, key):
+            command = [
                 str(executable),
                 "--bundle",
                 str(directory),
                 "--threads",
                 str(threads),
-            ],
-            stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE,
-            bufsize=0,
-            start_new_session=os.name == "posix",
-            creationflags=creation_flags,
-        )
+            ]
+            if key:
+                command.extend(("--transfer", key))
+            self._process = subprocess.Popen(
+                command,
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                bufsize=0,
+                pass_fds=fds,
+                start_new_session=os.name == "posix",
+                creationflags=creation_flags,
+            )
         self._stdin = cast(FileIO, self._process.stdin)
         self._stdout = cast(FileIO, self._process.stdout)
-        self._finish = finalize(self, _close_worker, self._process)
+        self._finish = finalize(self, _close_worker, self._process, self._shared)
         self._await_ready()
-        _register_signals(self._process)
 
     def check_open(self) -> None:
         if not self._finish.alive:
@@ -243,6 +254,10 @@ class _Worker:
                 or response.outputs is not None
             ):
                 raise ExecutionError("expected readiness frame from C++ runtime")
+            if response.mapping_failed and self._shared is not None:
+                self._shared.close()
+                self._shared = None
+            _register_signals(self._process)
         except BaseException as error:
             self._process.kill()
             self._finish()
@@ -256,7 +271,7 @@ class _Worker:
             self._check_cancelled()
             try:
                 count = self._stdin.write(remaining)
-            except OSError as error:
+            except (OSError, ValueError) as error:
                 raise self._pipe_error("cannot write to worker") from error
             if not count:
                 raise self._pipe_error("C++ runtime did not accept request bytes")
@@ -355,7 +370,13 @@ class _Worker:
                     and np.any(array != np.trunc(array))
                 ):
                     raise ValueError(f"{name}: input values do not fit {record.dtype}")
-            encoded[name] = array.shape, _encode(array, record.dtype)[0]
+            if native is not None:
+                payload = (
+                    np.ascontiguousarray(array, dtype=native).reshape(-1).view(np.uint8)
+                )
+            else:
+                payload = _encode(array, record.dtype)[0]
+            encoded[name] = array.shape, payload
         self._inputs = encoded
 
     def execute(
@@ -383,9 +404,18 @@ class _Worker:
                 message["profile"] = True
             if self._probe_outputs:
                 message["probe_outputs"] = list(self._probe_outputs)
-            self._write_header(message)
-            for _, payload in self._inputs.values():
-                self._write(memoryview(payload))
+            transfer = self._shared
+            if transfer is None:
+                self._write_header(message)
+                for _, payload in self._inputs.values():
+                    self._write(memoryview(payload))
+            else:
+                offset = _input_span(self.manifest.arena_size)
+                for _, payload in self._inputs.values():
+                    self._check_cancelled()
+                    offset = transfer.send(offset, payload)
+                message["shared"] = True
+                self._write_header(message)
             with self._lifecycle:
                 self._sending = False
             response = self._read_response()
@@ -449,9 +479,7 @@ class _Worker:
             response = self._read_response()
         outputs = self._read_outputs(response)
         if not np.array_equal(outputs["tokens"], np.asarray(tokens, dtype=dtype)):
-            raise ExecutionError(
-                "worker token stream disagrees with the final output"
-            )
+            raise ExecutionError("worker token stream disagrees with the final output")
         return response, outputs
 
     def _read_outputs(self, response: _Response) -> dict[str, NDArray[np.generic]]:
@@ -465,6 +493,7 @@ class _Worker:
         ):
             raise ExecutionError("expected outputs from C++ runtime")
         outputs: dict[str, NDArray[np.generic]] = {}
+        transfer = self._shared
         for item in response.outputs:
             tensor = self.manifest.outputs.get(item.name)
             if tensor is None or item.name in outputs:
@@ -496,12 +525,28 @@ class _Worker:
                 raise ExecutionError(
                     f"invalid C++ runtime output size for {item.name!r}"
                 )
-            output = np.empty(shape, dtype=native)
-            raw = output.reshape(-1).view(np.uint8)
-            self._read_into(memoryview(raw))
+            if transfer is None:
+                if item.offset is not None:
+                    raise ExecutionError("unexpected shared output")
+                output = np.empty(shape, dtype=native)
+                self._read_into(memoryview(output.reshape(-1).view(np.uint8)))
+            else:
+                if (
+                    item.offset is None
+                    or item.nbytes > len(transfer.memory) - item.offset
+                ):
+                    raise ExecutionError("worker output exceeds shared memory")
+                output = np.empty(shape, dtype=native)
+                transfer.receive(item.offset, output.reshape(-1).view(np.uint8))
             outputs[item.name] = output
         if outputs.keys() != self.manifest.outputs.keys():
             raise ExecutionError("C++ runtime response is missing model outputs")
+        if transfer is not None:
+            self._write(b"\x01")
+            ack = bytearray(1)
+            self._read_into(ack)
+            if ack != b"\x01":
+                raise ExecutionError("invalid shared output acknowledgement")
         return {name: outputs[name] for name in self.manifest.outputs}
 
     def cancel(self) -> None:
@@ -528,4 +573,5 @@ class _Worker:
             self.cancel()
         finally:
             self._finish()
+            self._shared = None
             self._inputs.clear()
