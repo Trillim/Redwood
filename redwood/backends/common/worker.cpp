@@ -7,7 +7,6 @@
 #include <cstdlib>
 #include <cstring>
 #include <iostream>
-#include <limits>
 #include <optional>
 #include <thread>
 
@@ -76,14 +75,11 @@ bool parent_disconnected(std::stop_token stop) {
 
 bool read_exact(void *destination, size_t bytes, bool allow_eof = false) {
     auto *target = static_cast<char *>(destination);
-    if (bytes > static_cast<size_t>(std::numeric_limits<std::streamsize>::max())) {
-        throw std::runtime_error("IPC payload too large");
-    }
-    std::cin.read(target, static_cast<std::streamsize>(bytes));
-    if (std::cin.gcount() == 0 && allow_eof && std::cin.eof()) {
+    const size_t count = std::fread(target, 1, bytes, stdin);
+    if (count == 0 && allow_eof && std::feof(stdin)) {
         return false;
     }
-    if (static_cast<size_t>(std::cin.gcount()) != bytes) {
+    if (count != bytes) {
         throw std::runtime_error("truncated runtime request");
     }
     return true;
@@ -316,8 +312,6 @@ int wmain(int argc, wchar_t **argv) {
 #else
 int main(int argc, char **argv) {
 #endif
-    std::ios::sync_with_stdio(false);
-    std::cin.tie(nullptr);
     try {
         configure_pipes();
         std::filesystem::path directory;

@@ -355,7 +355,13 @@ class _Worker:
                     and np.any(array != np.trunc(array))
                 ):
                     raise ValueError(f"{name}: input values do not fit {record.dtype}")
-            encoded[name] = array.shape, _encode(array, record.dtype)[0]
+            if native is not None:
+                payload = (
+                    np.ascontiguousarray(array, dtype=native).reshape(-1).view(np.uint8)
+                )
+            else:
+                payload = _encode(array, record.dtype)[0]
+            encoded[name] = array.shape, payload
         self._inputs = encoded
 
     def execute(
