@@ -66,7 +66,7 @@ Redwood accepts F32, F16, BF16, I8, I16, I32 and I64 tensors and these packed fo
 | F8_E4M3 | `fp8_e4m3` with unit scales |
 | MXFP4 | `mxfp4` |
 
-Redwood repacks codes and rounds scales to BF16 for grouped integer, binary and ternary weights. An explicit `fp32` override uses the original scales. MXFP4 keeps its original exponents. Q8_1 uses the GGML layout with an FP16 scale and sum followed by 32 signed bytes.
+Redwood repacks codes and rounds scales to BF16 for grouped integer, binary and ternary weights. An explicit `fp32` override uses the original scales. If a Q8_K scale overflows BF16, use `fp32` to retain it. MXFP4 keeps its original exponents. Q8_1 uses the GGML layout with an FP16 scale and sum followed by 32 signed bytes.
 
 An unsupported tensor type anywhere in the checkpoint stops compilation, even if RDL does not reference that tensor. For example, Q4_K uses a different representation from Q4_0 and is unsupported.
 

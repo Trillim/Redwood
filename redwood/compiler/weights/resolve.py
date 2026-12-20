@@ -723,9 +723,13 @@ def _encoded_chunks(
                 entry, row * columns + column, count_rows * count
             )
             if target != "mxfp4":
-                factors = _codec._bf16_bits(_gguf_scales(entry.source, factors)).view(
-                    np.uint8
-                )
+                rounded = _codec._bf16_bits(_gguf_scales(entry.source, factors))
+                if (
+                    entry.source.dtype == "Q8_K"
+                    and not np.isfinite(_codec._bf16_values(rounded)).all()
+                ):
+                    raise ValueError(f"GGUF scale overflows BF16: {entry.identity}")
+                factors = rounded.view(np.uint8)
             for index, part in enumerate((codes, factors, *extra)):
                 yield positions[index], part.tobytes()
                 positions[index] += part.nbytes

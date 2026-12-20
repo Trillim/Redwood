@@ -130,6 +130,8 @@ class _Header:
         keys: set[str] = set()
         for _ in range(self.uint(8)):
             key = self.name(65535)
+            if not key.isascii():
+                raise ValueError(f"non-ASCII GGUF metadata key: {key}")
             if key in keys:
                 raise ValueError(f"duplicate GGUF metadata key: {key}")
             keys.add(key)

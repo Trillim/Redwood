@@ -34,14 +34,17 @@ def test_explicit_gguf_scalar_beside_safetensors(tmp_path: Path) -> None:
     path = tmp_path / "weights.GGUF"
     path.write_bytes(header + bytes(-len(header) % 32) + struct.pack("<f", 3.5))
     assert _load_checkpoint("Model", tmp_path).tensors["gain"].shape == ()
-    checkpoint(tmp_path / "model.safetensors", {"other": ("F32", (), bytes(4))})
+    checkpoint(tmp_path / "model.safetensors", {"gain": ("F32", (), bytes(4))})
     with Graph() as graph:
         gain = Constant(Weight("Model.gain", dtype="fp16"))
         Output(gain, name="gain")
-    index = _resolve_weights(graph, {"Model": path})
-    entry = index.bindings[gain].source
-    assert entry.shape == ()
-    assert payload(entry, "fp16") == struct.pack("<e", 3.5)
+    extensionless = tmp_path / "weights"
+    extensionless.write_bytes(path.read_bytes())
+    for location in (path, extensionless):
+        index = _resolve_weights(graph, {"Model": location})
+        entry = index.bindings[gain].source
+        assert entry.shape == ()
+        assert payload(entry, "fp16") == struct.pack("<e", 3.5)
 
 
 def test_gguf_alignment_and_dimensions(tmp_path: Path) -> None:
@@ -80,14 +83,24 @@ def test_gguf_alignment_and_dimensions(tmp_path: Path) -> None:
         (
             14,
             "dubgrp_int6",
-            (b"\x31" * 32 + b"\x42" * 32) * 2 + b"\xe4" * 64 + b"\x01" * 16,
-            ([-31] * 32 + [-14] * 32 + [3] * 32 + [20] * 32) * 2,
+            (b"\x31" * 32 + b"\x42" * 32) * 2
+            + b"\xe4" * 32
+            + b"\x1b" * 32
+            + struct.pack("<16b", *range(-8, 8)),
+            (
+                np.repeat([-31, -14, 3, 20, 17, 2, -13, -28], 32)
+                * np.repeat(np.arange(-8, 8), 16)
+            ).tolist(),
         ),
         (
             34,
             "grp_ternary",
-            bytes(32) + b"\xff" * 16 + bytes(4),
-            [-1] * 160 + [1] * 80 + [-1] * 16,
+            # Base-three digits 01210, 12001 and 2010, with a shorter final lane.
+            b"\x33" * 32 + b"\x90" * 16 + b"\xb5" * 4,
+            np.repeat(
+                [-1, 0, 1, 0, -1, 0, 1, -1, -1, 0, 1, -1, 0, -1],
+                [32] * 5 + [16] * 5 + [4] * 4,
+            ).tolist(),
         ),
         (
             35,
@@ -98,8 +111,11 @@ def test_gguf_alignment_and_dimensions(tmp_path: Path) -> None:
         (
             143,
             "grp_ternary",
-            bytes(16) + b"\xff" * 8 + bytes(2),
-            [-1] * 80 + [1] * 40 + [-1] * 8,
+            b"\x33" * 16 + b"\x90" * 8 + b"\xb5" * 2,
+            np.repeat(
+                [-1, 0, 1, 0, -1, 0, 1, -1, -1, 0, 1, -1, 0, -1],
+                [16] * 5 + [8] * 5 + [2] * 4,
+            ).tolist(),
         ),
         (39, "mxfp4", b"\xc2" * 16, [1] * 16 + [-2] * 16),
     ],
@@ -365,18 +381,199 @@ def test_big_endian_q5_high_bits_and_fp16_scale(tmp_path: Path) -> None:
     )
 
 
+def test_nested_metadata_cannot_rebind_or_reinterpret_weights(tmp_path: Path) -> None:
+    # Split a multi-byte character across the reader's 64 KiB string chunks.
+    tokens = _string("") + _string("x" * 65535 + "🌲") + _string("β")
+    head, embedding = "lm_head.weight", "model.embed_tokens.weight"
+    header = (
+        struct.pack("<4sIQQ", b"GGUF", 3, 2, 4)
+        + _string("general.architecture")
+        + struct.pack("<I", 8)
+        + _string("bitnet")
+        + _string(head)
+        + struct.pack("<I", 8)
+        + _string(embedding)
+        + _string("custom.nested")
+        + struct.pack("<IIQ", 9, 9, 4)
+        + struct.pack("<IQ", 8, 3)
+        + tokens
+        + struct.pack("<IQ", 9, 0)
+        + struct.pack("<IQdd", 12, 2, -1.25, 0.5)
+        + struct.pack("<IQ??", 7, 2, True, False)
+        + _string("general.alignment")
+        + struct.pack("<II", 4, 24)
+        + _tensor(head, 1, 0, 24)
+        + _tensor(embedding, 1, 0)
+    )
+    path = tmp_path / "model.gguf"
+    first, second = struct.pack("<ff", 1, 2), struct.pack("<ff", -3, -4)
+    path.write_bytes(header + bytes(-len(header) % 24) + first + bytes(16) + second)
+    (tmp_path / "config.json").write_text("not JSON")
+    with Graph() as graph:
+        output = Constant(Weight("Model." + head))
+        Output(output, name="output")
+    index = _resolve_weights(graph, {"Model": tmp_path})
+    entry = index.bindings[output].source
+    assert entry.identity == "Model." + head
+    assert entry.shape == (2, 1)
+    assert output.dtype == "fp32"
+    assert payload(entry) == second
+
+
 @pytest.mark.parametrize(
-    ("metadata", "error"),
+    ("key", "value", "error"),
     [
-        (struct.pack("<IB", 7, 2), "boolean"),
-        (struct.pack("<IIQ", 9, 99, 0), "metadata type"),
-        (struct.pack("<IIQ", 9, 12, 2**63), "truncated GGUF metadata"),
+        ("custom.flag", struct.pack("<IB", 7, 2), "boolean"),
+        ("custom.empty", struct.pack("<IIQ", 9, 99, 0), "metadata type"),
+        ("custom.huge", struct.pack("<IIQ", 9, 12, 2**63), "truncated GGUF metadata"),
+        ("custom.α", struct.pack("<IB", 0, 1), "metadata key"),
+        ("general.alignment", struct.pack("<Ii", 5, 32), "must be uint32"),
+        ("general.alignment", struct.pack("<II", 4, 12), "general.alignment"),
+        ("split.no", struct.pack("<Ih", 3, -1), "split.no"),
+        ("custom.text", struct.pack("<IQ", 8, 65537) + b"x" * 65536 + b"\xe2", "utf-8"),
+    ],
+    ids=[
+        "boolean",
+        "unknown-element-type",
+        "array-overflow",
+        "non-ascii-key",
+        "signed-alignment",
+        "misaligned",
+        "negative-shard",
+        "incomplete-utf8",
     ],
 )
-def test_invalid_gguf_metadata(tmp_path: Path, metadata: bytes, error: str) -> None:
-    path = tmp_path / "bad.gguf"
-    path.write_bytes(
-        struct.pack("<4sIQQ", b"GGUF", 3, 1, 1) + _string("custom") + metadata
+def test_invalid_gguf_metadata(
+    tmp_path: Path, key: str, value: bytes, error: str
+) -> None:
+    header = (
+        struct.pack("<4sIQQ", b"GGUF", 3, 1, 1)
+        + _string(key)
+        + value
+        + _tensor("x", 1, 0)
     )
+    path = tmp_path / "invalid.gguf"
+    path.write_bytes(header + bytes(-len(header) % 32) + bytes(8))
     with pytest.raises(ValueError, match=error):
         _load_checkpoint("Model", path)
+
+
+def test_quantization_version_on_metadata_only_shard(tmp_path: Path) -> None:
+    first = tmp_path / "model-00001-of-00002.gguf"
+    last = tmp_path / "model-00002-of-00002.gguf"
+    split = _string("split.count") + struct.pack("<IH", 2, 2) + _string("split.no")
+    metadata = (
+        struct.pack("<4sIQQ", b"GGUF", 3, 0, 3)
+        + split
+        + struct.pack("<IH", 2, 0)
+        + _string("general.quantization_version")
+    )
+    data = (
+        struct.pack("<4sIQQ", b"GGUF", 3, 1, 2)
+        + split
+        + struct.pack("<IH", 2, 1)
+        + _tensor("x", 32, 2)
+    )
+    last.write_bytes(
+        data + bytes(-len(data) % 32) + (struct.pack("<e", 0.5) + bytes(16)) * 2
+    )
+    padding = bytes(-(len(metadata) + 8) % 32)
+    first.write_bytes(metadata + struct.pack("<II", 4, 2) + padding)
+    entry = _entry(_load_checkpoint("Model", last), "x", _CheckpointConfig())
+    assert payload(entry) == struct.pack("<f", -4) * 64
+    first.write_bytes(metadata + struct.pack("<II", 4, 1) + padding)
+    for location in (tmp_path, last):
+        with pytest.raises(ValueError, match="unsupported GGUF quantization version"):
+            _load_checkpoint("Model", location)
+
+
+def test_q8_k_keeps_block_scales_across_chunk_boundaries(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from redwood.compiler.weights import resolve
+
+    # Include both BF16 halfway cases and a value that FP16 would round to -1.
+    scales = [1 + 1 / 256, 1 + 3 / 256, -4, -1 - 2**-23, 0.25, 2]
+    bf16 = [0x3F80, 0x3F82, 0xC080, 0xBF80, 0x3E80, 0x4000]
+    codes = np.arange(6 * 256).reshape(6, 256)
+    codes = ((codes * 7 + codes // 256) % 256 - 128).astype("i1")
+    header = (
+        struct.pack(">4sIQQQ", b"GGUF", 3, 1, 0, 1)
+        + b"x"
+        + struct.pack(">IQQIQ", 2, 768, 2, 15, 0)
+    )
+    data = bytearray()
+    for scale, block in zip(scales, codes, strict=True):
+        sums = block.reshape(16, 16).sum(axis=1).astype(">i2")
+        data.extend(struct.pack(">f", scale) + block.tobytes() + sums.tobytes())
+    path = tmp_path / "weights.gguf"
+    path.write_bytes(header + bytes(-len(header) % 32) + data)
+    entry = _entry(_load_checkpoint("Model", path), "x", _CheckpointConfig())
+    expected = (codes * np.array(scales, dtype="<f4")[:, None]).reshape(2, 768)
+    packed = codes.tobytes() + b"".join(struct.pack("<H", s) * 8 for s in bf16)
+    # 300 values fit, splitting a 256-value source block if aligned to the target only.
+    monkeypatch.setattr(resolve, "_CHUNK_BYTES", 300 * 8)
+    assert payload(entry, "grp_int8") == packed
+    assert payload(entry) == expected.tobytes()
+    for target in ("row_int8", "mat_ternary", "fp8_e4m3", "grp_int5"):
+        assert payload(entry, target) == codec._encode(expected, target)[0].tobytes()
+
+
+def test_mxfp4_lane_order_matches_safetensors(tmp_path: Path) -> None:
+    # All E2M1 codes, including negative zero, in different orders per block.
+    codes = np.arange(6 * 32, dtype=np.uint8).reshape(6, 32)
+    codes = (codes * 5 + codes // 16) % 16
+    scales = bytes([125, 127, 132, 128, 121, 130])
+    adjacent = codes[:, ::2] | codes[:, 1::2] << 4
+    safe = checkpoint(
+        tmp_path / "model.safetensors",
+        {
+            "x_blocks": ("U8", (2, 3, 16), adjacent.tobytes()),
+            "x_scales": ("U8", (2, 3), scales),
+        },
+    )
+    gguf = tmp_path / "model.gguf"
+    header = struct.pack("<4sIQQ", b"GGUF", 3, 1, 0) + _tensor("x.weight", 96, 39)
+    halves = codes[:, :16] | codes[:, 16:] << 4
+    data = b"".join(
+        bytes([s]) + block.tobytes() for s, block in zip(scales, halves, strict=True)
+    )
+    gguf.write_bytes(header + bytes(-len(header) % 32) + data)
+    reference = _entry(_load_checkpoint("Model", safe), "x.weight", _CheckpointConfig())
+    entry = _entry(_load_checkpoint("Model", gguf), "x.weight", _CheckpointConfig())
+    assert entry.shape == reference.shape == (2, 96)
+    assert entry.dtype == reference.dtype == "mxfp4"
+    for target in ("mxfp4", "fp32", "fp8_e4m3", "row_int8", "grp_ternary"):
+        assert payload(entry, target) == payload(reference, target)
+
+
+def test_q8_k_finite_scale_overflows_only_on_grouped_import(tmp_path: Path) -> None:
+    maximum = struct.pack("<I", 0x7F7FFFFF)
+    codes = b"\x01" + bytes(255)
+    sums = struct.pack("<h", 1) + bytes(30)
+    header = struct.pack("<4sIQQ", b"GGUF", 3, 1, 0) + _tensor("x", 256, 15)
+    path = tmp_path / "weights.gguf"
+    path.write_bytes(header + bytes(-len(header) % 32) + (maximum + codes + sums) * 2)
+    entry = _entry(_load_checkpoint("Model", path), "x", _CheckpointConfig())
+    assert payload(entry) == (maximum + bytes(255 * 4)) * 2
+    with pytest.raises(ValueError, match="BF16"):
+        payload(entry, entry.dtype)
+
+
+@pytest.mark.parametrize(
+    ("kind", "width", "corrupt", "error"),
+    [
+        (35, 256, bytes(63) + b"\xc0" + struct.pack("<e", 1), "ternary code"),
+        (8, 32, struct.pack("<e", float("nan")) + bytes(32), "nonfinite GGUF scale"),
+    ],
+)
+def test_corrupt_last_block_rejected_on_import_and_override(
+    tmp_path: Path, kind: int, width: int, corrupt: bytes, error: str
+) -> None:
+    header = struct.pack("<4sIQQ", b"GGUF", 3, 1, 0) + _tensor("x", width, kind)
+    path = tmp_path / "weights.gguf"
+    path.write_bytes(header + bytes(-len(header) % 32) + bytes(len(corrupt)) + corrupt)
+    for target in ("grp_ternary" if kind == 35 else "grp_int8", "fp32"):
+        with pytest.raises(ValueError, match=error):
+            entry = _entry(_load_checkpoint("Model", path), "x", _CheckpointConfig())
+            payload(entry, target)
