@@ -220,3 +220,9 @@ def test_reject_invalid_pytorch_metadata(
             target.writestr(name, data)
     with pytest.raises(ValueError, match=error):
         _load_checkpoint("Model", path)
+
+
+def test_reject_pytorch_state_dicts_at_different_depths() -> None:
+    # Both model and training.ema contain a weight named w.
+    with pytest.raises(ValueError, match="ambiguous PyTorch checkpoint"):
+        _load_checkpoint("Model", FIXTURES / "ambiguous.pt")

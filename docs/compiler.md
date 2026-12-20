@@ -49,7 +49,7 @@ A binding can also supply tokenizer or feature-extractor assets. Express an adap
 
 Redwood reads dense tensor state dictionaries directly from little-endian `torch.save` files. It supports uncompressed ZIP archives and the older binary format with a storage table. The compiler reads tensor data in chunks, including slices, transposed views and tensors that share storage. Compilation requires neither PyTorch nor an intermediate safetensors file.
 
-A state dictionary maps names to tensors. It can stand alone or sit inside other dictionaries. Redwood uses the nearest tensor dictionary and reports an error if several occur at that depth. For example, a checkpoint containing `{"run": {"weights": {"layer.weight": tensor}}}` exposes `layer.weight` to RDL. Wrapper keys do not change tensor names.
+A state dictionary maps names to tensors. It can stand alone or sit inside other dictionaries. Redwood requires exactly one state dictionary per file. It rejects multiple state dictionaries even when they occur at different depths. For example, a checkpoint containing `{"run": {"weights": {"layer.weight": tensor}}}` exposes `layer.weight` to RDL. Wrapper keys do not change tensor names.
 
 Save weights with `torch.save(model.state_dict(), "model.pth")`. Redwood interprets tensor metadata without running checkpoint code. Serialized Python models, TorchScript archives and custom tensor classes are unsupported.
 

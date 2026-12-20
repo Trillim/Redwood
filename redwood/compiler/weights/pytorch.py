@@ -22,28 +22,27 @@ _KEYS = TypeAdapter(list[str])
 
 
 def _state_dict(root: object) -> dict[str, _TorchTensor]:
-    # Look for the nearest tensor dictionary, independent of wrapper or layer names.
-    level = [root]
+    pending = [root]
     seen: set[int] = set()
-    while level:
-        children: list[object] = []
-        candidates = []
-        for obj in level:
-            if not isinstance(obj, dict) or not obj or id(obj) in seen:
-                continue
-            seen.add(id(obj))
-            if all(isinstance(value, _TorchTensor) for value in obj.values()):
-                candidates.append(obj)
-            else:
-                children.extend(obj.values())
-        if len(candidates) > 1:
-            raise ValueError(
-                "ambiguous PyTorch checkpoint: multiple state dictionaries"
-            )
-        if candidates:
-            return _STATE_DICT.validate_python(candidates[0], strict=True)
-        level = children
-    raise ValueError("PyTorch checkpoint contains no tensor state dictionary")
+    state = None
+    while pending:
+        obj = pending.pop()
+        if not isinstance(obj, (dict, list, tuple)) or not obj or id(obj) in seen:
+            continue
+        seen.add(id(obj))
+        if not isinstance(obj, dict):
+            pending.extend(obj)
+        elif all(isinstance(value, _TorchTensor) for value in obj.values()):
+            if state is not None:
+                raise ValueError(
+                    "ambiguous PyTorch checkpoint: multiple state dictionaries"
+                )
+            state = _STATE_DICT.validate_python(obj, strict=True)
+        else:
+            pending.extend(obj.values())
+    if state is None:
+        raise ValueError("PyTorch checkpoint contains no tensor state dictionary")
+    return state
 
 
 def _storage_itemsize(storage: _TorchStorage) -> int:
