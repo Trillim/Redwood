@@ -143,7 +143,11 @@ REDWOOD_KERNEL RedwoodStatus redwood_metal_reshape(
 
 REDWOOD_KERNEL const char *redwood_metal_reshape_rdl(void) {
     return "from redwood.rdl import Tensor, Reshape\n"
-           "from redwood.compiler.kernels.bindings import _cast as bind\n"
+           "from redwood.compiler.kernels.bindings import _cast\n"
+           "def bind(c):\n"
+           "    if len(c.inputs['x'].shape) > 8:\n"
+           "        raise ValueError('Metal reshape supports input rank up to 8')\n"
+           "    return _cast(c)\n"
            "physical_inputs = ('x',)\n"
            "def pattern(x: Tensor, *, shape) -> tuple[Tensor, ...]:\n"
            "    return (Reshape(x, shape),)\n";
