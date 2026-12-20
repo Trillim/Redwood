@@ -7,6 +7,7 @@ import struct
 from pathlib import Path
 
 import numpy as np
+from numpy.typing import NDArray
 from pydantic import ConfigDict, JsonValue, TypeAdapter
 
 from .gguf import _load_gguf
@@ -168,6 +169,55 @@ def _unchanged(source: _WeightSource) -> None:
         raise ValueError(f"checkpoint changed while compiling: {source.path}")
 
 
+def _copy_strided(
+    fd: int, offset: int, strides: tuple[int, ...], target: NDArray[np.void]
+) -> None:
+    # Bisect the axis spanning the most file bytes until a single window suffices.
+    spans = [(dim - 1) * step for dim, step in zip(target.shape, strides, strict=True)]
+    padding = offset % mmap.ALLOCATIONGRANULARITY
+    length = padding + sum(spans) + target.itemsize
+    if length > _CHUNK_BYTES:
+        axis = spans.index(max(spans))
+        for tile in np.array_split(target, 2, axis=axis):
+            _copy_strided(fd, offset, strides, tile)
+            offset += tile.shape[axis] * strides[axis]
+        return
+    with mmap.mmap(
+        fd, length, access=mmap.ACCESS_READ, offset=offset - padding
+    ) as window:
+        target[...] = np.ndarray(target.shape, target.dtype, window, padding, strides)
+
+
+def _read_strided(fd: int, source: _WeightSource, start: int, size: int) -> bytes:
+    strides = source.strides
+    assert strides is not None
+    width = np.dtype(_SOURCE_DTYPES[source.dtype]).itemsize
+    first, skip = divmod(start, width)
+    stop = (start + size + width - 1) // width
+    result = np.empty(stop - first, dtype=np.dtype((np.void, width)))
+    shape = source.shape
+    position = first
+    while position < stop:
+        # Take the largest row-major rectangle starting at this logical element.
+        coords = tuple(map(int, np.unravel_index(position, shape)))
+        axis = len(shape) - 1
+        inner = 1
+        while axis and not coords[axis] and inner * shape[axis] <= stop - position:
+            inner *= shape[axis]
+            axis -= 1
+        rows = min(shape[axis] - coords[axis], (stop - position) // inner)
+        end = position + rows * inner
+        target = result[position - first : end - first].reshape(
+            rows, *shape[axis + 1 :]
+        )
+        offset = source.offset + sum(
+            i * step for i, step in zip(coords, strides, strict=True)
+        )
+        _copy_strided(fd, offset, strides[axis:], target)
+        position = end
+    return memoryview(result).cast("B")[skip : skip + size].tobytes()
+
+
 def _read_bytes(source: _WeightSource, start: int, size: int) -> bytes:
     if start < 0 or size < 0 or start + size > source.size:
         raise ValueError(f"checkpoint slice exceeds tensor: {source.tensor}")
@@ -179,14 +229,7 @@ def _read_bytes(source: _WeightSource, start: int, size: int) -> bytes:
             file.seek(source.offset + start)
             data = file.read(size)
         else:
-            dtype = np.dtype(_SOURCE_DTYPES[source.dtype])
-            first, skip = divmod(start, dtype.itemsize)
-            stop = (start + size + dtype.itemsize - 1) // dtype.itemsize
-            with mmap.mmap(file.fileno(), 0, access=mmap.ACCESS_READ) as mapping:
-                view = np.ndarray(
-                    source.shape, dtype, mapping, source.offset, source.strides
-                )
-                data = view.flat[first:stop].tobytes()[skip : skip + size]
+            data = _read_strided(file.fileno(), source, start, size)
     if len(data) != size:
         raise ValueError(f"checkpoint tensor truncated: {source.tensor}")
     _unchanged(source)

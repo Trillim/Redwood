@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import mmap
 import shutil
 import struct
 from pathlib import Path
@@ -8,8 +9,10 @@ from zipfile import ZipFile
 
 import pytest
 
+from redwood.compiler.weights import reader
 from redwood.compiler.weights.reader import _json_object, _load_checkpoint, _read_bytes
 from redwood.compiler.weights.resolve import _entry
+from redwood.compiler.weights.weights_dataclasses import _WeightSource
 from redwood.compiler.weights.weights_pydantic_models import _CheckpointConfig
 
 from .helpers import FIXTURES, checkpoint, payload, raw, source
@@ -126,6 +129,45 @@ def test_pytorch_shared_storage_and_strided_reads(tmp_path: Path) -> None:
         for value in (5, 10, 15, 20, 25, 7, 12, 17, 22, 27, 9, 14, 19, 24, 29)
     )
     assert _read_bytes(transposed, 1, 24) == expected[1:25]
+
+
+def test_strided_read_bounds_physical_windows(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # A transposed view across sparse rows, each more than one window apart.
+    path = tmp_path / "storage"
+    stride = reader._CHUNK_BYTES + 16
+    with path.open("wb") as file:
+        for row in range(3):
+            file.seek(6 + row * stride)
+            file.write(struct.pack("<2H", row, row + 3))
+    state = path.stat()
+    tensor = _WeightSource(
+        "Model",
+        "weight",
+        path,
+        "U16",
+        (2, 3),
+        6,
+        12,
+        state.st_size,
+        state.st_mtime_ns,
+        strides=(2, stride),
+    )
+    original = mmap.mmap
+    previous: mmap.mmap | None = None
+
+    def bounded_map(fd: int, length: int, *, access: int, offset: int = 0) -> mmap.mmap:
+        nonlocal previous
+        assert previous is None or previous.closed
+        assert 0 < length <= reader._CHUNK_BYTES
+        previous = original(fd, length, access=access, offset=offset)
+        return previous
+
+    monkeypatch.setattr(mmap, "mmap", bounded_map)
+    expected = struct.pack("<6H", *range(6))
+    assert _read_bytes(tensor, 0, 12) == expected
+    assert _read_bytes(tensor, 3, 8) == expected[3:11]
 
 
 def test_reject_pytorch_qint8() -> None:
