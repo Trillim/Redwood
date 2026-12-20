@@ -24,7 +24,7 @@ Fill one byte count per declared input/output and one scratch count. Report the 
 
 The compiler allocates from bounds. Required scratch must be safe for every supported workload in those bounds, including a smaller shape taking a different implementation path. The allocated storage stays fixed during execution.
 
-Do not allocate heap buffers inside a kernel. Use supplied scratch and bounded stack temporaries. Calculate scratch requirements from the declared parameters.
+Use the supplied scratch and fixed-size stack temporaries. Do not allocate heap buffers or size stack arrays from runtime dimensions. Declare the alignment required by each input, output and scratch buffer.
 
 ## Output and scratch lifetimes
 
@@ -50,7 +50,7 @@ Follow the cache update policy declared in RDL and stay within its fixed capacit
 
 ## Thread pool
 
-The CPU context supplies a backend-owned `RedwoodThreadPool`. Submit work through its `run` function:
+Use the backend-owned `RedwoodThreadPool` for parallel CPU work. Do not spawn threads. Submit tasks through its `run` function.
 
 ```c
 return context->thread_pool->run(
@@ -65,7 +65,7 @@ A task callback receives its data, task index and worker index. Tasks are dynami
 
 The call waits until its tasks stop. Stack-owned task data can therefore remain local until `run` returns. Partition output writes and scratch between tasks to avoid races. If more work follows the call, check its status and return immediately on cancellation or failure.
 
-For a BLAS path, coordinate library threading with Redwood's pool to avoid oversubscribing the CPU.
+Coordinate BLAS threading with Redwood's pool to avoid oversubscribing the CPU. If a path requires changing a library threading setting, check both callbacks first and use a fallback if the change fails. Restore the previous setting on every exit, including failure and cancellation.
 
 ## Metal dispatch
 

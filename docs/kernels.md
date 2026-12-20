@@ -38,7 +38,7 @@ REDWOOD_KERNEL RedwoodStatus redwood_scalar_example(
 
 Inputs and outputs are pointer arrays in the declared order. Parameters tell this implementation how to interpret them. Cache storage also comes through these bindings.
 
-The context supplies cancellation and either a CPU thread pool or a Metal dispatch function. Use supplied memory and avoid heap allocations. Follow the [buffer lifetime rules](kernel-memory.md) for your backend.
+The context supplies cancellation and either a CPU thread pool or a Metal dispatch function. Use the supplied buffers and scratch. Do not allocate heap memory or retain invocation pointers. Follow the [buffer lifetime rules](kernel-memory.md) for your backend.
 
 Return `REDWOOD_OK`, `REDWOOD_CANCELLED` or `REDWOOD_ERROR`. CPU tasks poll cancellation at entry and between bounded chunks of work. The Metal worker checks at dispatch. Follow the [cancellation rules](kernel-memory.md#cancellation-and-failure) for each backend.
 
@@ -70,7 +70,15 @@ The pattern must describe the kernel's math, including outputs, casts and cache 
 
 `bind` rejects unsupported dtypes, shapes or layouts with `ValueError`. A contiguous FP32 kernel should check that dtype and layout in its binder.
 
+Prefer kernels that work across models. A tile of 256 tokens can process a longer sequence in chunks and handle a shorter final tile. Avoid requiring exactly 256 tokens just because the benchmark used that length. Specialize for a common operation such as single-token decode or a 3×3 convolution when measurements justify it. Put the actual restrictions in `bind` and check that other shapes still select a compatible implementation.
+
 If several computations share a native implementation, declare [pattern variants](kernel-metadata.md#pattern-variants) with their input order. Kernel metadata can use version-specific compiler binding helpers. These helpers follow the installed Redwood version.
+
+## Floating-point behavior
+
+Do not read or change the thread's floating-point control settings. This includes probing the rounding mode with `fegetround()` or reading Arm FPCR or x86 MXCSR to choose an implementation.
+
+When an operation requires a specific rounding rule, express it in the computation. For example, use an explicit round-to-nearest-even conversion for a quantizer that requires it. Keep checks on the values themselves, such as rejecting a nonfinite scale or verifying that a value survives an FP16 round trip.
 
 ## Capabilities
 
@@ -78,7 +86,7 @@ Return `REDWOOD_KERNEL_ABI_VERSION` and a bitmask using the defined constants. F
 
 Give each implementation its own file and four exported symbols. A baseline NEON kernel requires `REDWOOD_CAP_NEON`. A separate dot-product implementation requires `REDWOOD_CAP_NEON | REDWOOD_CAP_NEON_DOTPROD`. Include software requirements such as OpenBLAS or Accelerate too.
 
-The compiler chooses from kernels whose required bits are all available. The worker checks them again when it loads a model. Keep hardware detection in the backend. Kernels can still choose tiles or shaders by shape, layout and dtype.
+The compiler chooses from kernels whose required bits are all available. The worker checks them again when it loads a model. Leave device, OS, CPU vendor and instruction detection to the backend. Kernels can still choose tiles or shaders by shape, layout and dtype.
 
 Stock and custom CPU kernels use `redwood_blas(context)` for BLAS and Accelerate calls. Only the backend loads libraries and resolves symbols. See [CPU library functions](kernel-metadata.md#cpu-library-functions) for the available functions, optional fallbacks and how to expose a new function.
 
