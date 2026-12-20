@@ -231,6 +231,26 @@ def test_gguf_shards_and_metadata_only_first_file(tmp_path: Path) -> None:
         _load_checkpoint("Model", tmp_path)
 
 
+@pytest.mark.parametrize(
+    "names",
+    [
+        ("A", "B-00002-of-00003", "C-00003-of-00003"),
+        ("A", "B-00002-of-00003", "B-00003-of-00003"),
+        ("A-00001-of-00003", "A-00002-of-00003", "Z"),
+        ("A-00001-of-00003", "B-00002-of-00003", "A-00003-of-00003"),
+    ],
+)
+def test_gguf_rejects_ambiguous_shard_names(
+    tmp_path: Path, names: tuple[str, str, str]
+) -> None:
+    paths = [tmp_path / f"{name}.gguf" for name in names]
+    for number, path in enumerate(paths):
+        _shard(path, number, f"weight{number}", total=3)
+    for location in (tmp_path, *paths):
+        with pytest.raises(ValueError, match="GGUF shard"):
+            _load_checkpoint("Model", location)
+
+
 def test_gguf_rejects_incomplete_or_inconsistent_shards(tmp_path: Path) -> None:
     _shard(tmp_path / "a.gguf", 0, "")
     _shard(tmp_path / "b.gguf", 1, "a")

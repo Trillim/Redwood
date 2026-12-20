@@ -242,6 +242,11 @@ def _load_gguf(name: str, location: Path) -> _Checkpoint:
     total_tensors = None
     quantization_versions: set[int] = set()
     for index, path in enumerate(paths):
+        part = _SHARD.fullmatch(path.stem) if count > 1 else None
+        if (part is None) != (match is None):
+            raise ValueError(f"mixed numbered and unnumbered GGUF shards: {location}")
+        if part and match and (part[1] != match[1] or part[3] != match[3]):
+            raise ValueError(f"inconsistent GGUF shard names: {path}")
         meta = first if index == 0 else _read_shard(checkpoint, path)
         number = meta.split_no
         if count == 1 and number is None:
@@ -254,15 +259,8 @@ def _load_gguf(name: str, location: Path) -> _Checkpoint:
         ):
             raise ValueError(f"invalid or duplicate GGUF shard number or count: {path}")
         seen.add(number)
-        if match:
-            part = _SHARD.fullmatch(path.stem)
-            if (
-                not part
-                or part[1] != match[1]
-                or int(part[2]) != number + 1
-                or int(part[3]) != count
-            ):
-                raise ValueError(f"GGUF shard name disagrees with metadata: {path}")
+        if part and (int(part[2]) != number + 1 or int(part[3]) != count):
+            raise ValueError(f"GGUF shard name disagrees with metadata: {path}")
         if meta.tensor_count is not None:
             if total_tensors is not None and meta.tensor_count != total_tensors:
                 raise ValueError(f"inconsistent GGUF tensor count: {path}")

@@ -49,7 +49,9 @@ redwood compile model.rdl base=/path/to/model-00001-of-00003.gguf
 
 Use the names stored in the file, for example `BASE["blk.0.attn_q.weight"]`. Redwood preserves logical shapes and reads the declared tensor representations in chunks. RDL defines the architecture and inference procedure. GGUF metadata and nearby configuration files do not rename tensors or select model-specific conversions. Supply separate processing assets when your model needs them.
 
-For sharded checkpoints, Redwood checks the shard numbers and counts, any declared tensor total, and the uniqueness of tensor names across the set. A shard can contain only metadata.
+If any shard has a numbered filename, every shard in the set must use the same prefix and total, and each number must match its shard metadata. Keep unnumbered shards together in a directory containing only that checkpoint.
+
+Redwood checks the shard numbers and counts, any declared tensor total, and the uniqueness of tensor names across the set. A shard can contain only metadata.
 
 Redwood accepts F32, F16, BF16, I8, I16, I32 and I64 tensors and these packed formats.
 
