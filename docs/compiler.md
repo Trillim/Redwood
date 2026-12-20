@@ -32,11 +32,43 @@ redwood compile model.rdl base=/path/to/base adapter=/path/to/adapter
 
 The strings passed to `Model` supply the binding names. A reference such as `BASE["layer.weight"]` resolves `layer.weight` from the `base` binding.
 
-Paths must exist and be readable. Safetensors files and directories are supported, including sharded checkpoints. A binding can also supply tokenizer or feature-extractor assets.
+Paths must exist and be readable. You can bind a safetensors file, a GGUF file or a directory containing a checkpoint. Both formats support sharded checkpoints. A binding can also supply tokenizer or feature-extractor assets.
 
 Quantized checkpoints need a supported interpretation of their codes, scales and configuration.
 
 Express the adapter's computation in RDL and supply its checkpoint path during compilation.
+
+### GGUF weights
+
+Bind a GGUF v2 or v3 checkpoint. Version 3 supports both byte orders. For sharded weights, bind the directory containing the complete set or point to any numbered shard. Use a file path to select a checkpoint in a directory with several models or formats.
+
+```sh
+redwood compile model.rdl base=/path/to/model.gguf
+redwood compile model.rdl base=/path/to/model-00001-of-00003.gguf
+```
+
+Use the names stored in the file, for example `BASE["blk.0.attn_q.weight"]`. Redwood preserves logical shapes and reads the declared tensor representations in chunks. RDL defines the architecture and inference procedure. GGUF metadata and nearby configuration files do not rename tensors or select model-specific conversions. Supply separate processing assets when your model needs them.
+
+If any shard has a numbered filename, every shard in the set must use the same prefix and total, and each number must match its shard metadata. Keep unnumbered shards together in a directory containing only that checkpoint.
+
+Redwood checks the shard numbers and counts, any declared tensor total, and the uniqueness of tensor names across the set. A shard can contain only metadata.
+
+Redwood accepts F32, F16, BF16, I8, I16, I32 and I64 tensors and these packed formats.
+
+| GGUF | Redwood |
+| --- | --- |
+| Q1_0 | `grp_binary` |
+| Q4_0 | `grp_int4` |
+| Q5_0 | `grp_int5` |
+| Q6_K | `dubgrp_int6` |
+| Q8_0, Q8_1, Q8_K | `grp_int8` |
+| TQ1_0, TQ2_0, PTQ1_0 | `grp_ternary` |
+| F8_E4M3 | `fp8_e4m3` with unit scales |
+| MXFP4 | `mxfp4` |
+
+Redwood repacks codes and rounds scales to BF16 for grouped integer, binary and ternary weights. An explicit `fp32` override uses the original scales. If a Q8_K scale overflows BF16, use `fp32` to retain it. MXFP4 keeps its original exponents. Q8_1 uses the GGML layout with an FP16 scale and sum followed by 32 signed bytes.
+
+An unsupported tensor type anywhere in the checkpoint stops compilation, even if RDL does not reference that tensor. For example, Q4_K uses a different representation from Q4_0 and is unsupported.
 
 ## Input bounds
 

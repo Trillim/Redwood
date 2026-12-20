@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import mmap
 import struct
 from collections.abc import Iterable
 from pathlib import Path
@@ -105,13 +104,20 @@ def _compact_weights(
     compact, header = _header(records)
     # The header and offsets only shrink, so moving in source order is overlap-safe.
     with bundle.open("r+b") as file:
-        with mmap.mmap(file.fileno(), 0) as data:
-            data[: len(header)] = header
-            for (offset, size), target in offsets.items():
-                source = manifest.data_start + offset
-                destination = compact.data_start + target
-                if destination != source and size:
-                    data.move(destination, source, size)
+        file.write(header)
+        for (offset, size), target in offsets.items():
+            source = manifest.data_start + offset
+            destination = compact.data_start + target
+            if destination == source:
+                continue
+            for start in range(0, size, _CHUNK_BYTES):
+                file.seek(source + start)
+                length = min(_CHUNK_BYTES, size - start)
+                data = file.read(length)
+                if len(data) != length:
+                    raise ValueError("truncated weight bundle during compaction")
+                file.seek(destination + start)
+                file.write(data)
         file.truncate(compact.data_start + total)
     return compact
 

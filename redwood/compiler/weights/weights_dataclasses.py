@@ -13,7 +13,7 @@ if TYPE_CHECKING:
     from ...rdl.core.tensor import Tensor
     from .weights_pydantic_models import _WeightRecord
 
-_SourceDType = Literal[
+_ScalarDType = Literal[
     "BOOL",
     "I8",
     "U8",
@@ -28,8 +28,30 @@ _SourceDType = Literal[
     "F32",
     "F8_E4M3",
 ]
+_SourceDType = (
+    _ScalarDType
+    | Literal[
+        "Q1_0",
+        "Q4_0",
+        "Q5_0",
+        "Q6_K",
+        "Q8_0",
+        "Q8_1",
+        "Q8_K",
+        "MXFP4",
+        "TQ1_0",
+        "TQ2_0",
+        "PTQ1_0",
+    ]
+)
 _ImportMethod = Literal[
-    "native", "bitnet_absmean", "bitnet_packed", "mxfp4", "fp8_e4m3", "mlx_ternary"
+    "gguf",
+    "native",
+    "bitnet_absmean",
+    "bitnet_packed",
+    "mxfp4",
+    "fp8_e4m3",
+    "mlx_ternary",
 ]
 
 
@@ -44,6 +66,7 @@ class _WeightSource:
     size: int
     file_size: int
     modified_ns: int
+    big_endian: bool = False
 
 
 @dataclass(slots=True)
@@ -53,6 +76,7 @@ class _Checkpoint:
     tensors: dict[str, _WeightSource]
     metadata: dict[str, str] = field(default_factory=dict)
     aliases: dict[str, str] = field(default_factory=dict)
+    gguf: bool = False
 
 
 @dataclass(frozen=True, slots=True)

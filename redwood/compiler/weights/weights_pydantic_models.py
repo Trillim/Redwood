@@ -5,14 +5,14 @@ from typing import Annotated, Literal
 from pydantic import BaseModel, ConfigDict, Field
 
 from ...rdl.core.types import DType
-from .weights_dataclasses import _SourceDType
+from .weights_dataclasses import _ScalarDType, _SourceDType
 
 _Nonnegative = Annotated[int, Field(ge=0, strict=True)]
 
 
 class _TensorHeader(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True, frozen=True)
-    dtype: _SourceDType
+    dtype: _ScalarDType
     shape: list[_Nonnegative]
     data_offsets: list[_Nonnegative] = Field(min_length=2, max_length=2)
 
@@ -20,6 +20,16 @@ class _TensorHeader(BaseModel):
 class _SafetensorsIndex(BaseModel):
     model_config = ConfigDict(extra="ignore", strict=True, frozen=True)
     weight_map: dict[str, str] = Field(min_length=1)
+
+
+class _GGUFMetadata(BaseModel):
+    model_config = ConfigDict(strict=True, frozen=True)
+
+    alignment: int = Field(32, alias="general.alignment", gt=0, multiple_of=8)
+    quantization_version: int | None = Field(None, alias="general.quantization_version")
+    split_no: _Nonnegative | None = Field(None, alias="split.no")
+    split_count: _Nonnegative = Field(1, alias="split.count", le=65535)
+    tensor_count: _Nonnegative | None = Field(None, alias="split.tensors.count")
 
 
 class _QuantizationConfig(BaseModel):

@@ -8,6 +8,7 @@ from pathlib import Path
 import numpy as np
 from pydantic import ConfigDict, JsonValue, TypeAdapter
 
+from .gguf import _load_gguf
 from .weights_dataclasses import _Checkpoint, _SourceDType, _WeightSource
 from .weights_pydantic_models import _SafetensorsIndex, _TensorHeader
 
@@ -47,9 +48,15 @@ def _json_object(data: bytes) -> dict[str, JsonValue]:
 
 def _load_checkpoint(name: str, location: Path) -> _Checkpoint:
     location = location.absolute()
-    directory = location if location.is_dir() else location.parent
-    config_path = directory / "config.json"
-    config = _json_object(config_path.read_bytes()) if config_path.is_file() else {}
+    is_directory = location.is_dir()
+    directory = location if is_directory else location.parent
+    if not is_directory:
+        if location.suffix.lower() == ".gguf":
+            return _load_gguf(name, location)
+        if location.is_file() and location.suffix not in (".safetensors", ".json"):
+            with location.open("rb") as file:
+                if file.read(4) == b"GGUF":
+                    return _load_gguf(name, location)
     index_path = (
         location
         if location.name.endswith(".index.json")
@@ -70,10 +77,14 @@ def _load_checkpoint(name: str, location: Path) -> _Checkpoint:
         paths = [directory / "model.safetensors"]
     else:
         paths = sorted(directory.glob("*.safetensors"))
+        if not paths and is_directory:
+            return _load_gguf(name, directory)
         if len(paths) != 1:
             raise ValueError(
                 f"checkpoint needs one safetensors file or an explicit shard index: {location}"
             )
+    config_path = directory / "config.json"
+    config = _json_object(config_path.read_bytes()) if config_path.is_file() else {}
     tensors: dict[str, _WeightSource] = {}
     metadata: dict[str, str] = {}
     for path in paths:
