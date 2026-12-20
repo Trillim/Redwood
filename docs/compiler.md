@@ -32,17 +32,26 @@ redwood compile model.rdl base=/path/to/base adapter=/path/to/adapter
 
 The strings passed to `Model` supply the binding names. A reference such as `BASE["layer.weight"]` resolves `layer.weight` from the `base` binding.
 
-Bind a safetensors file, a GGUF file, a PyTorch state dictionary (`.pth` or `.pt`), or a directory containing the weights. For sharded weights, pass the `.index.json` file. In a directory, Redwood looks for safetensors first and otherwise uses a single PyTorch file. A binding can also supply tokenizer or feature-extractor assets.
+Bind a safetensors file, a GGUF file, a PyTorch file (`.pt`, `.pth` or `.bin`), or a directory containing the weights. For sharded safetensors and PyTorch weights, pass the `.index.json` file. Its `weight_map` must map each tensor name to a shard filename in the same directory.
 
 ```sh
 redwood compile model.rdl checkpoint=/path/to/model.pth
+redwood compile model.rdl checkpoint=/path/to/pytorch_model.bin.index.json
 ```
 
-Redwood reads tensors in chunks directly from little-endian ZIP checkpoints saved with `torch.save`. It accepts a state dictionary on its own or under `state_dict`, `model_state_dict`, or `model`. Saving an entire Python model object or using the legacy pickle-only format is unsupported. PyTorch is not required to compile the checkpoint.
+In a directory, Redwood looks for safetensors first, then GGUF, then a PyTorch shard index such as `pytorch_model.bin.index.json`, then a single PyTorch file. Pass the file or index directly to select one of several checkpoints.
 
 PyTorch and safetensors use the same quantization rules. Keep any required `config.json` beside the weights. Unsupported encodings, including PyTorch quantized tensors such as `qint8`, raise an error.
 
-Express the adapter's computation in RDL and supply its checkpoint path during compilation.
+A binding can also supply tokenizer or feature-extractor assets. Express an adapter's computation in RDL and supply its checkpoint path during compilation.
+
+### PyTorch state dictionaries
+
+Redwood reads dense tensor state dictionaries directly from little-endian `torch.save` files. It supports uncompressed ZIP archives and the older binary format with a storage table. The compiler reads tensor data in chunks, including slices, transposed views and tensors that share storage. Compilation requires neither PyTorch nor an intermediate safetensors file.
+
+A state dictionary maps names to tensors. It can stand alone or sit inside other dictionaries. Redwood uses the nearest tensor dictionary and reports an error if several occur at that depth. For example, a checkpoint containing `{"run": {"weights": {"layer.weight": tensor}}}` exposes `layer.weight` to RDL. Wrapper keys do not change tensor names.
+
+Save weights with `torch.save(model.state_dict(), "model.pth")`. Redwood interprets tensor metadata without running checkpoint code. Serialized Python models, TorchScript archives and custom tensor classes are unsupported.
 
 ### GGUF weights
 

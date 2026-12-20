@@ -17,9 +17,18 @@ class _TensorHeader(BaseModel):
     data_offsets: list[_Nonnegative] = Field(min_length=2, max_length=2)
 
 
+class _TorchStorage(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True, frozen=True)
+    key: str = Field(min_length=1, pattern=r"^[^/\\]+$")
+    device: str = Field(min_length=1)
+    dtype: _ScalarDType | None
+    count: _Nonnegative
+    view: tuple[str, _Nonnegative, _Nonnegative] | None = None
+
+
 class _TorchTensor(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True, frozen=True)
-    storage: tuple[Literal["storage"], str, str, str, _Nonnegative]
+    storage: _TorchStorage
     offset: _Nonnegative
     shape: tuple[_Nonnegative, ...]
     stride: tuple[_Nonnegative, ...]
@@ -43,7 +52,7 @@ class _GGUFMetadata(BaseModel):
 
 class _QuantizationConfig(BaseModel):
     model_config = ConfigDict(extra="ignore", strict=True, frozen=True)
-    quant_method: str = ""
+    quant_method: Literal["", "bitnet", "fp8", "mxfp4", "mlx"] = ""
     quantization_mode: str = ""
     linear_class: str = ""
     bits: _Nonnegative = 0

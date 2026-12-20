@@ -71,6 +71,11 @@ _ImportMethod = Literal[
 
 
 @dataclass(frozen=True, slots=True)
+class _TorchGlobal:
+    name: str
+
+
+@dataclass(frozen=True, slots=True)
 class _WeightSource:
     checkpoint: str
     tensor: str
