@@ -161,8 +161,7 @@ REDWOOD_KERNEL RedwoodStatus redwood_x86_silu_mul_avx2(void *const *outputs, con
     const RedwoodActivationParameters *p = (const RedwoodActivationParameters *)parameters;
     RedwoodActivationTask task = {outputs[0], inputs[0], inputs[1], p, context, NULL};
     size_t tiles = p->count / 1024 + (p->count % 1024 != 0);
-    if (p->input_dtype == REDWOOD_BF16 && p->output_dtype == REDWOOD_FP32 && p->count >= 256 * 1024 &&
-        (_mm_getcsr() & 0xffc0) == 0x1f80) {
+    if (p->input_dtype == REDWOOD_BF16 && p->output_dtype == REDWOOD_FP32 && p->count >= 256 * 1024) {
         return lookup_tiles(&task, tiles);
     }
     if (tiles <= 1) return redwood_activation_task_avx2(&task, 0, 0);

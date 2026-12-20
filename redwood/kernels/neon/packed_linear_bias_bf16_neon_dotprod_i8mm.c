@@ -710,12 +710,6 @@ static RedwoodTask linear_factored_projection(uint32_t dtype) {
     }
 }
 
-static bool linear_default_fpcr(void) {
-    uint64_t fpcr;
-    __asm__ volatile("mrs %0, fpcr" : "=r"(fpcr));
-    return fpcr == 0;
-}
-
 static RedwoodTask linear_group_projection(uint32_t dtype, size_t rows) {
     switch (dtype) {
     case REDWOOD_GRP_INT4: return rows == 1 ? linear_project_grp_int4_decode : linear_project_grp_int4_group;
@@ -897,10 +891,6 @@ static RedwoodStatus NAME(void *opaque, size_t tile, size_t worker) { \
     if (!atomic_load_explicit(&job->ordinary, memory_order_relaxed)) { \
         return REDWOOD_OK; \
     } \
-    if (!linear_default_fpcr()) { \
-        atomic_store_explicit(&job->ordinary, false, memory_order_relaxed); \
-        return REDWOOD_OK; \
-    } \
     unsigned previous = job->blas->get_threading(); \
     if (previous != 1 && job->blas->set_threading(1) != 0) { \
         atomic_store_explicit(&job->ordinary, false, memory_order_relaxed); \
@@ -971,7 +961,7 @@ static RedwoodStatus linear_try_packed_prefill(const LinearTask *task, bool *han
     }
     RedwoodTask operation = linear_packed_prefill_operation(p->weight_dtype);
     const RedwoodBlas *blas = redwood_blas(task->context);
-    if (operation == NULL || !linear_default_fpcr() ||
+    if (operation == NULL ||
         blas->get_threading == NULL || blas->set_threading == NULL) {
         return REDWOOD_OK;
     }
@@ -1658,10 +1648,6 @@ static bool linear_pack_q6_prefill_cell(
 static RedwoodStatus linear_pack_q6_prefill_tile(void *opaque, size_t index, size_t worker) {
     (void)worker;
     linear_Q6PrefillPackingTask *job = opaque;
-    if (!linear_default_fpcr()) {
-        atomic_store_explicit(&job->ordinary, false, memory_order_relaxed);
-        return REDWOOD_OK;
-    }
     const LinearTask *task = job->projection;
     size_t begin = index * job->chunk;
     const size_t end = job->cells - begin < job->chunk ? job->cells : begin + job->chunk;
@@ -1859,10 +1845,6 @@ static inline __attribute__((always_inline)) RedwoodStatus linear_pack_q8_prefil
 static RedwoodStatus linear_pack_q8_prefill_tile(void *opaque, size_t index, size_t worker) {
     (void)worker;
     linear_Q8PrefillPackingTask *job = opaque;
-    if (!linear_default_fpcr()) {
-        atomic_store_explicit(&job->ordinary, false, memory_order_relaxed);
-        return REDWOOD_OK;
-    }
     const uint32_t dtype = job->projection->p->input_dtype;
     return linear_pack_q8_prefill_range(job, index, dtype);
 }
@@ -2017,10 +1999,6 @@ static RedwoodStatus linear_project_q6_prefill(void *opaque, size_t index, size_
     const linear_Int8PackedWeight second = paired ? linear_int8_packed_weight(job->gate, total, REDWOOD_DUBGRP_INT6) : weight;
     const size_t begin = index * task->columns;
     const size_t end = p->outputs - begin < task->columns ? p->outputs : begin + task->columns;
-    if (!linear_default_fpcr()) {
-        atomic_store_explicit(&job->ordinary, false, memory_order_relaxed);
-        return REDWOOD_OK;
-    }
     const size_t scale_offset = begin * groups * 2;
     const size_t scale_count = (end - begin) * groups;
     bool ordinary;
@@ -2218,10 +2196,6 @@ static inline __attribute__((always_inline)) RedwoodStatus linear_project_int8_p
         ? linear_int8_packed_weight(job->gate, total, dtype) : weight;
     const size_t begin = index * task->columns;
     const size_t end = p->outputs - begin < task->columns ? p->outputs : begin + task->columns;
-    if (!linear_default_fpcr()) {
-        atomic_store_explicit(&job->ordinary, false, memory_order_relaxed);
-        return REDWOOD_OK;
-    }
     const size_t scale_offset = begin * groups * 2;
     const size_t scale_count = (end - begin) * groups;
     bool ordinary;
@@ -2271,8 +2245,7 @@ static RedwoodStatus linear_try_int8_prefill(
         p->weight_dtype != REDWOOD_GRP_INT4) ||
         p->tokens < 4 || p->width < group || p->width % group != 0 ||
         p->width > linear_INT8_ACTIVATION_MAX_WIDTH || p->outputs < 16 || p->output_dtype != REDWOOD_FP32 ||
-        (!output_bf16 && (uintptr_t)task->output % _Alignof(float) != 0) || !redwood_float(p->input_dtype) ||
-        !linear_default_fpcr()) {
+        (!output_bf16 && (uintptr_t)task->output % _Alignof(float) != 0) || !redwood_float(p->input_dtype)) {
         return REDWOOD_OK;
     }
     const size_t groups = p->width / group;
@@ -2375,7 +2348,7 @@ static __attribute__((noinline)) RedwoodStatus linear_try_int8_projection(
     }
     if (p->output_dtype != REDWOOD_FP32 || p->width < 32 ||
         p->width > linear_INT8_ACTIVATION_MAX_WIDTH || p->outputs < 16 ||
-        !redwood_float(p->input_dtype) || !linear_default_fpcr()) {
+        !redwood_float(p->input_dtype)) {
         return REDWOOD_OK;
     }
     const size_t width = p->weight_dtype == REDWOOD_DUBGRP_INT6 ? 256 : 32;
@@ -2810,16 +2783,10 @@ enum { bias_BIAS_TILE = 256 };
 
 static bool bias_use_grouped_projection(const BiasTask *task) {
     const PackedLinearBiasParameters *p = task->p;
-    if (p->output_dtype != REDWOOD_FP32 ||
-        (uintptr_t)task->output % _Alignof(float) != 0 ||
-        p->width < 256 || p->width % 32 != 0 ||
-        p->weight_dtype < REDWOOD_GRP_INT8 || p->weight_dtype > REDWOOD_DUBGRP_INT6 ||
-        task->context->thread_pool->worker_count == 0) {
-        return false;
-    }
-    uint64_t fpcr;
-    __asm__ volatile("mrs %0, fpcr" : "=r"(fpcr));
-    return fpcr == 0;
+    return p->output_dtype == REDWOOD_FP32 && (uintptr_t)task->output % _Alignof(float) == 0 &&
+        p->width >= 256 && p->width % 32 == 0 &&
+        p->weight_dtype >= REDWOOD_GRP_INT8 && p->weight_dtype <= REDWOOD_DUBGRP_INT6 &&
+        task->context->thread_pool->worker_count != 0;
 }
 
 static RedwoodStatus bias_project_then_add_bias(const BiasTask *task, void *scratch) {
@@ -3024,12 +2991,6 @@ static RedwoodStatus requirements(const void *parameters, size_t *inputs, size_t
     return reserve_workspace(*scratch, workspace, scratch);
 }
 
-static bool default_fpcr(void) {
-    uint64_t fpcr;
-    __asm__ volatile("mrs %0, fpcr" : "=r"(fpcr));
-    return fpcr == 0;
-}
-
 static inline uint16x4_t to_bf16(float32x4_t value) {
     const uint32x4_t bits = vreinterpretq_u32_f32(value);
     const uint32x4_t upper = vshrq_n_u32(bits, 16);
@@ -3080,7 +3041,7 @@ REDWOOD_KERNEL RedwoodStatus redwood_neon_packed_linear_bias_bf16_dotprod_i8mm(
     void *temporary = scratch;
     void *projected[] = {temporary};
     if (p->tokens == 1 && p->width >= 256 && context->thread_pool->worker_count != 0 &&
-        (uintptr_t)scratch % _Alignof(float) == 0 && default_fpcr()) {
+        (uintptr_t)scratch % _Alignof(float) == 0) {
         const PackedLinearParameters projection = {1, p->width, p->outputs, REDWOOD_BF16,
             REDWOOD_DUBGRP_INT6, REDWOOD_FP32};
         const RedwoodStatus status = project_linear(projected, inputs, workspace, &projection, context);

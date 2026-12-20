@@ -1628,12 +1628,6 @@ typedef struct {
     atomic_bool ordinary;
 } WideBf16Task;
 
-static bool default_fpcr(void) {
-    uint64_t fpcr;
-    __asm__ volatile("mrs %0, fpcr" : "=r"(fpcr));
-    return fpcr == 0;
-}
-
 static RedwoodStatus pack_wide_range(
     WideBf16Task *job, const void *input, uint32_t dtype, size_t first, size_t count, float *output
 ) {
@@ -1774,7 +1768,7 @@ static RedwoodStatus run_shared_blas(void *opaque, size_t tile, size_t worker) {
     const RedwoodKernelContext *context = shared->job->task->context;
     pthread_mutex_lock(&shared->mutex);
     uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
-    if (!now || now >= shared->deadline || (tile == 0 && (!default_fpcr() || redwood_blas(context)->get_threading() != 0))) {
+    if (!now || now >= shared->deadline || (tile == 0 && redwood_blas(context)->get_threading() != 0)) {
         shared->declined = true;
     }
     if (++shared->arrived == shared->workers || shared->declined) {
@@ -1881,7 +1875,7 @@ static RedwoodStatus try_wide_bf16(const Task *task, float *scratch, bool *handl
     const Parameters *p = task->p;
     const RedwoodThreadPool *pool = task->context->thread_pool;
     size_t rows = wide_bf16_rows(p);
-    if (!rows || !default_fpcr()) {
+    if (!rows) {
         return REDWOOD_OK;
     }
     const RedwoodBlas *blas = redwood_blas(task->context);

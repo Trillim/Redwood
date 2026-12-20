@@ -408,7 +408,7 @@ static RedwoodStatus apply_blas_values(const Task *task, size_t kv_head,
     size_t columns = blas_columns(p);
     const float *packed = task->packed_values + kv_head * p->value_dim * p->length;
     bool transpose = p->v_strides[1] == 1;
-    bool skip = p->length > BLAS_DEPTH && (_mm_getcsr() & 0xffc0) == 0x1f80 &&
+    bool skip = p->length > BLAS_DEPTH &&
         atomic_load_explicit(task->finite_values, memory_order_relaxed) &&
         (!begin || probabilities[0] == 0.0f) && (end == p->length || probabilities[p->length - 1] == 0.0f);
     size_t first_block = skip ? begin / BLAS_DEPTH * BLAS_DEPTH : 0;

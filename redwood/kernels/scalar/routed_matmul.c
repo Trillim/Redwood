@@ -1,5 +1,4 @@
 #include "common.h"
-#include <fenv.h>
 
 #if defined(__clang__)
 #pragma clang fp contract(off)
@@ -142,16 +141,6 @@ static inline bool load_activation(const void *data, size_t offset, uint32_t dty
     }
 }
 
-static bool default_floating_point(void) {
-#if defined(__aarch64__)
-    uint64_t fpcr;
-    __asm__ volatile("mrs %0, fpcr" : "=r"(fpcr));
-    return fpcr == 0;
-#else
-    return fegetround() == FE_TONEAREST;
-#endif
-}
-
 static bool quantize_q8_group(const void *data, size_t offset, uint32_t dtype, RoutedQ8 *output) {
     float values[Q8_GROUP];
     if (!load_activation(data, offset, dtype, values)) {
@@ -259,7 +248,7 @@ static RedwoodStatus project(void *opaque, size_t tile, size_t worker) {
     size_t groups = p->k / 32;
     size_t first = tile % task->tiles * task->columns;
     size_t end = p->n - first < task->columns ? p->n : first + task->columns;
-    if (task->quantized != NULL && default_floating_point()) {
+    if (task->quantized != NULL) {
         const uint8_t *scales = task->scales + (expert * p->n + first) * groups;
         bool bounded;
         RedwoodStatus status = check_int8_scales(scales, (end - first) * groups, context, &bounded);
@@ -389,12 +378,10 @@ REDWOOD_KERNEL RedwoodStatus redwood_scalar_routed_matmul(
     const uint8_t *scales = weight + p->experts * p->n * (p->k / 32) * 16;
     Task task = {outputs[0], inputs[0], weight, scales, inputs[2], p, context, columns, tiles, NULL};
     size_t tasks = items * tiles;
-    if (default_floating_point()) {
-        bool handled = false;
-        RedwoodStatus status = try_routed_int8(&task, tasks, scratch, &handled);
-        if (status != REDWOOD_OK || handled) {
-            return status;
-        }
+    bool handled = false;
+    RedwoodStatus status = try_routed_int8(&task, tasks, scratch, &handled);
+    if (status != REDWOOD_OK || handled) {
+        return status;
     }
     return run_tiles(&task, tasks);
 }

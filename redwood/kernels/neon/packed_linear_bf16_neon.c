@@ -710,12 +710,6 @@ static RedwoodTask linear_factored_projection(uint32_t dtype) {
     }
 }
 
-static bool linear_default_fpcr(void) {
-    uint64_t fpcr;
-    __asm__ volatile("mrs %0, fpcr" : "=r"(fpcr));
-    return fpcr == 0;
-}
-
 static RedwoodTask linear_group_projection(uint32_t dtype, size_t rows) {
     switch (dtype) {
     case REDWOOD_GRP_INT4: return rows == 1 ? linear_project_grp_int4_decode : linear_project_grp_int4_group;
@@ -897,10 +891,6 @@ static RedwoodStatus NAME(void *opaque, size_t tile, size_t worker) { \
     if (!atomic_load_explicit(&job->ordinary, memory_order_relaxed)) { \
         return REDWOOD_OK; \
     } \
-    if (!linear_default_fpcr()) { \
-        atomic_store_explicit(&job->ordinary, false, memory_order_relaxed); \
-        return REDWOOD_OK; \
-    } \
     unsigned previous = job->blas->get_threading(); \
     if (previous != 1 && job->blas->set_threading(1) != 0) { \
         atomic_store_explicit(&job->ordinary, false, memory_order_relaxed); \
@@ -971,7 +961,7 @@ static RedwoodStatus linear_try_packed_prefill(const LinearTask *task, bool *han
     }
     RedwoodTask operation = linear_packed_prefill_operation(p->weight_dtype);
     const RedwoodBlas *blas = redwood_blas(task->context);
-    if (operation == NULL || !linear_default_fpcr() ||
+    if (operation == NULL ||
         blas->get_threading == NULL || blas->set_threading == NULL) {
         return REDWOOD_OK;
     }
@@ -1502,7 +1492,7 @@ static __attribute__((noinline)) RedwoodStatus linear_try_int8_projection(
     }
     if (p->output_dtype != REDWOOD_FP32 || p->width < 32 ||
         p->width > linear_INT8_ACTIVATION_MAX_WIDTH || p->outputs < 16 ||
-        !redwood_float(p->input_dtype) || !linear_default_fpcr()) {
+        !redwood_float(p->input_dtype)) {
         return REDWOOD_OK;
     }
     const size_t width = p->weight_dtype == REDWOOD_DUBGRP_INT6 ? 256 : 32;

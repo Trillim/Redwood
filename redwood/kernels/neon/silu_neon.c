@@ -74,12 +74,6 @@ static float32x4_t exp4(float32x4_t x) {
 }
 
 
-static bool bf16_default_fpcr(void) {
-    uint64_t fpcr;
-    __asm__ volatile("mrs %0, fpcr" : "=r"(fpcr));
-    return (fpcr & UINT64_C(0x03c80000)) == 0;
-}
-
 static float32x4_t round_bf16_4(float32x4_t value) {
     uint32x4_t bits = vreinterpretq_u32_f32(value);
     uint32x4_t bias = vaddq_u32(vdupq_n_u32(0x7fff),
@@ -144,7 +138,7 @@ static RedwoodStatus sigmoid_tile(
             vst1q_f32(output + i, sigmoid4(vld1q_f32((const float *)input + i)));
         }
     }
-    if (dtype == REDWOOD_BF16 && bf16_default_fpcr()) {
+    if (dtype == REDWOOD_BF16) {
         for (; count - i >= 4; i += 4) {
             vst1q_f32(output + i, sigmoid_bf16_4(vld1_u16((const uint16_t *)input + i)));
         }

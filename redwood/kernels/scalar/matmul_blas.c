@@ -1,7 +1,6 @@
 #include "common.h"
 #include <stdatomic.h>
 #ifdef __APPLE__
-#include <fenv.h>
 #include <pthread.h>
 #include <stdlib.h>
 #include <time.h>
@@ -499,10 +498,6 @@ typedef struct {
     atomic_bool ordinary;
 } WideBf16Task;
 
-static bool default_fpcr(void) {
-    return fegetround() == FE_TONEAREST;
-}
-
 static RedwoodStatus pack_wide_range(
     WideBf16Task *job, const void *input, uint32_t dtype, size_t first, size_t count, float *output
 ) {
@@ -624,7 +619,7 @@ static RedwoodStatus run_shared_blas(void *opaque, size_t tile, size_t worker) {
     pthread_mutex_lock(&shared->mutex);
     uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
     if (!now || now >= shared->deadline ||
-        (tile == 0 && (!default_fpcr() || redwood_blas(context)->get_threading() != 0))) {
+        (tile == 0 && redwood_blas(context)->get_threading() != 0)) {
         shared->declined = true;
     }
     if (++shared->arrived == shared->workers || shared->declined) {
@@ -690,7 +685,7 @@ static RedwoodStatus try_wide_bf16(const Task *task, float *scratch, bool *handl
     const RedwoodThreadPool *pool = task->context->thread_pool;
     size_t rows = wide_bf16_rows(p);
     if (!rows || !blas_thread_limit(pool->worker_count) ||
-        redwood_blas(task->context)->get_threading == NULL || !default_fpcr()) {
+        redwood_blas(task->context)->get_threading == NULL) {
         return REDWOOD_OK;
     }
     float *activation = p->a_dtype == REDWOOD_FP32 ? NULL : scratch + p->n * p->k;

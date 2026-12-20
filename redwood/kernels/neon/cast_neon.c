@@ -117,7 +117,7 @@ static inline __attribute__((always_inline)) size_t convert_vectors(
 }
 
 static void convert_chunk(
-    const Task *task, size_t output_index, size_t input_index, size_t count, bool vectorize
+    const Task *task, size_t output_index, size_t input_index, size_t count
 ) {
     const Parameters *p = task->p;
     uint8_t *output = task->output + output_index * task->output_bytes;
@@ -127,7 +127,7 @@ static void convert_chunk(
         i = convert_vectors(output, input, count, REDWOOD_BF16, REDWOOD_FP32);
     } else if (p->input_dtype == REDWOOD_FP32 && p->output_dtype == REDWOOD_BF16) {
         i = convert_vectors(output, input, count, REDWOOD_FP32, REDWOOD_BF16);
-    } else if (vectorize) {
+    } else {
         i = convert_vectors(output, input, count, p->input_dtype, p->output_dtype);
     }
     for (; i < count; ++i) {
@@ -139,13 +139,6 @@ static RedwoodStatus apply(void *opaque, size_t tile, size_t worker) {
     (void)worker;
     const Task *task = opaque;
     const Parameters *p = task->p;
-    bool vectorize = true;
-    if (p->input_dtype == REDWOOD_FP16 || p->output_dtype == REDWOOD_FP16) {
-        /* FPCR affects hardware conversions. Scalar conversions operate on bits. */
-        uint64_t fpcr;
-        __asm__ volatile("mrs %0, fpcr" : "=r"(fpcr));
-        vectorize = fpcr == 0;
-    }
     size_t index = tile * TILE_ELEMENTS;
     size_t limit = p->count - index < TILE_ELEMENTS ? p->count : index + TILE_ELEMENTS;
     while (index < limit) {
@@ -165,7 +158,7 @@ static RedwoodStatus apply(void *opaque, size_t tile, size_t worker) {
             stride = p->strides[p->rank - 1];
         }
         if (stride == 1) {
-            convert_chunk(task, index, source, length, vectorize);
+            convert_chunk(task, index, source, length);
         } else {
             for (size_t i = 0; i < length; ++i) {
                 RedwoodValue value = redwood_load(task->input, source + i * stride, p->input_dtype);

@@ -1,7 +1,6 @@
 
 #include "common.h"
 #include <math.h>
-#include <fenv.h>
 #include <immintrin.h>
 
 #define REDWOOD_AVX2 __attribute__((target("avx2")))
@@ -213,10 +212,6 @@ REDWOOD_AVX2 static inline RedwoodStatus packed_activation_row(void *opaque, siz
     size_t group = a->width / a->groups;
     float *scales = a->scales + row * a->groups;
     int8_t *codes = a->codes + row * a->width;
-    if (fegetround() != FE_TONEAREST) {
-        scales[0] = NAN;
-        return REDWOOD_OK;
-    }
     for (size_t g = 0; g < a->groups; ++g) {
         if (g % 4 == 0 && a->context->is_cancelled(a->context->cancellation_context)) {
             return REDWOOD_CANCELLED;
@@ -575,8 +570,7 @@ REDWOOD_AVX2 REDWOOD_KERNEL RedwoodStatus redwood_x86_packed_linear_bias(
     size_t capacity = p->tokens;
     if (quantized_activation(p) && scratch != NULL && group != 0 &&
         (p->output_dtype == REDWOOD_FP32 || p->weight_dtype != REDWOOD_GRP_INT5 || p->tokens == 1) &&
-        p->width >= group && p->width <= 65536 && p->width % group == 0 && p->outputs >= 16 &&
-        fegetround() == FE_TONEAREST) {
+        p->width >= group && p->width <= 65536 && p->width % group == 0 && p->outputs >= 16) {
         groups = p->width / group;
         capacity = scratch_size / (groups * sizeof(float) + p->width);
     }

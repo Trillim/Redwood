@@ -1010,12 +1010,6 @@ typedef struct {
     size_t workspace_size;
 } BlasTask;
 
-static bool default_fpcr(void) {
-    uint64_t fpcr;
-    __asm__ volatile("mrs %0, fpcr" : "=r"(fpcr));
-    return fpcr == 0;
-}
-
 static inline void widen8(float *output, int16x8_t value) {
     vst1q_f32(output, vcvtq_f32_s32(vmovl_s16(vget_low_s16(value))));
     vst1q_f32(output + 4, vcvtq_f32_s32(vmovl_high_s16(value)));
@@ -1101,10 +1095,6 @@ static RedwoodStatus prepare_weights(void *opaque, size_t tile, size_t worker) {
     size_t width = job->p->width, groups = width / LOWBIT_WIDTH;
     size_t begin = tile * BLAS_DECODE_COLUMNS;
     size_t end = job->p->outputs - begin < BLAS_DECODE_COLUMNS ? job->p->outputs : begin + BLAS_DECODE_COLUMNS;
-    if (!default_fpcr()) {
-        atomic_store_explicit(&job->ordinary, false, memory_order_relaxed);
-        return REDWOOD_OK;
-    }
     for (size_t c = begin; c < end && atomic_load_explicit(&job->ordinary, memory_order_relaxed); ++c) {
         if (job->context->is_cancelled(job->context->cancellation_context)) {
             return REDWOOD_CANCELLED;
@@ -1233,7 +1223,7 @@ static RedwoodStatus run_shared_blas(void *opaque, size_t tile, size_t worker) {
     pthread_mutex_lock(&shared->mutex);
     uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
     if (!now || now >= shared->deadline ||
-        (tile == 0 && (!default_fpcr() || (!shared->job->compact && redwood_blas(context)->get_threading() != 0)))) {
+        (tile == 0 && !shared->job->compact && redwood_blas(context)->get_threading() != 0)) {
         shared->declined = true;
     }
     if (++shared->arrived == shared->workers || shared->declined) {
@@ -1307,7 +1297,7 @@ static RedwoodStatus try_blas(
     const size_t workers = pool->worker_count;
     bool use_bnns = workers == 1 || (workers >= 4 && workers <= 32);
     const RedwoodBlas *blas = redwood_blas(context);
-    if (!blas_workspace(p) || !default_fpcr() ||
+    if (!blas_workspace(p) ||
         (compact ? (!use_bnns || !blas->matmul_workspace || !blas->matmul)
                  : (!blas->get_threading || !blas_thread_limit(workers)))) {
         return REDWOOD_OK;

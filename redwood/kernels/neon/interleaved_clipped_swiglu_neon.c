@@ -114,12 +114,6 @@ static RedwoodStatus apply(void *opaque, size_t row, size_t worker) {
     return REDWOOD_OK;
 }
 
-static inline bool default_fpcr(void) {
-    uint64_t fpcr;
-    __asm__ volatile("mrs %0, fpcr" : "=r"(fpcr));
-    return fpcr == 0;
-}
-
 REDWOOD_KERNEL RedwoodStatus redwood_neon_interleaved_clipped_swiglu(
     void *const *outputs, const void *const *inputs, void *scratch,
     const void *parameters, const RedwoodKernelContext *context
@@ -134,7 +128,7 @@ REDWOOD_KERNEL RedwoodStatus redwood_neon_interleaved_clipped_swiglu(
     }
     Task task = {outputs[0], inputs[0], p, context};
     bool decode_parallel = p->rows == 4 && p->width >= 2048 &&
-        context->thread_pool->worker_count >= 4 && default_fpcr();
+        context->thread_pool->worker_count >= 4;
     if (decode_parallel || (p->rows > 4 && p->rows > 16384 / p->width)) {
         return context->thread_pool->run(context->thread_pool->context, p->rows, apply, &task);
     }

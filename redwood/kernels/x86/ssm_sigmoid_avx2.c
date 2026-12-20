@@ -161,14 +161,6 @@ REDWOOD_AVX2 static __m256 sigmoid_fp32_8(__m256 value) {
 
 REDWOOD_AVX2 static __m256 sigmoid8(__m256 value, uint32_t dtype) {
     __m256 x = neg8(abs8(value));
-    if ((_mm_getcsr() & 0xffc0) != 0x1f80) {
-        float lanes[8];
-        _mm256_storeu_ps(lanes, value);
-        for (size_t lane = 0; lane < 8; ++lane) {
-            lanes[lane] = sigmoid(lanes[lane], dtype);
-        }
-        return _mm256_loadu_ps(lanes);
-    }
 
     __m256 exponential = dtype == REDWOOD_FP16 ?
         exp_reduced8(_mm256_max_ps(x, _mm256_set1_ps(-18.0f))) : exp8(x);
