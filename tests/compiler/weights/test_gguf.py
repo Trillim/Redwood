@@ -185,7 +185,7 @@ def test_gguf_rejects_invalid_tensor_directory(
 def test_wide_gguf_conversions_bound_reads(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    from redwood.compiler.weights import resolve
+    from redwood.compiler.weights import resolve, streaming
     from redwood.compiler.weights.packing import _repack_row_int8
     from redwood.compiler.weights.weights_dataclasses import _WeightSource
 
@@ -208,7 +208,7 @@ def test_wide_gguf_conversions_bound_reads(
         assert size <= limit
         return _read_bytes(source, start, size)
 
-    monkeypatch.setattr(resolve, "_CHUNK_BYTES", limit)
+    monkeypatch.setattr(streaming, "_CHUNK_BYTES", limit)
     monkeypatch.setattr(resolve, "_read_bytes", bounded_read)
     assert payload(entry, "fp8_e4m3") == codec._encode(values, "fp8_e4m3")[0].tobytes()
     packing = "row_int8_block32"
@@ -498,7 +498,7 @@ def test_quantization_version_on_metadata_only_shard(tmp_path: Path) -> None:
 def test_q8_k_keeps_block_scales_across_chunk_boundaries(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    from redwood.compiler.weights import resolve
+    from redwood.compiler.weights import streaming
 
     # Include both BF16 halfway cases and a value that FP16 would round to -1.
     scales = [1 + 1 / 256, 1 + 3 / 256, -4, -1 - 2**-23, 0.25, 2]
@@ -519,8 +519,8 @@ def test_q8_k_keeps_block_scales_across_chunk_boundaries(
     entry = _entry(_load_checkpoint("Model", path), "x", _CheckpointConfig())
     expected = (codes * np.array(scales, dtype="<f4")[:, None]).reshape(2, 768)
     packed = codes.tobytes() + b"".join(struct.pack("<H", s) * 8 for s in bf16)
-    # 300 values fit, splitting a 256-value source block if aligned to the target only.
-    monkeypatch.setattr(resolve, "_CHUNK_BYTES", 300 * 8)
+    # The target alone would allow splitting a 256-value source block.
+    monkeypatch.setattr(streaming, "_CHUNK_BYTES", 300 * 32)
     assert payload(entry, "grp_int8") == packed
     assert payload(entry) == expected.tobytes()
     for target in ("row_int8", "mat_ternary", "fp8_e4m3", "grp_int5"):

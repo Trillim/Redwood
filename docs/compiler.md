@@ -45,6 +45,12 @@ PyTorch and safetensors use the same quantization rules. Keep any required `conf
 
 A binding can also supply tokenizer or feature-extractor assets. Express an adapter's computation in RDL and supply its checkpoint path during compilation.
 
+### Conversion memory
+
+Redwood streams weight data from all three formats. It limits each payload read to 8 MiB and sizes conversion batches to account for padding and temporary arrays. Large weights can span many batches. A quantizer that needs one scale for a whole row or tensor can scan it twice.
+
+The compiler also keeps checkpoint metadata and the graph in memory. Total memory use depends on these, conversion buffers and any kernel benchmarks you enable.
+
 ### PyTorch state dictionaries
 
 Redwood reads dense tensor state dictionaries directly from little-endian `torch.save` files. It supports uncompressed ZIP archives and the older binary format with a storage table. The compiler reads tensor data in chunks, including slices, transposed views and tensors that share storage. Compilation requires neither PyTorch nor an intermediate safetensors file.
