@@ -13,7 +13,7 @@ from redwood.compiler.weights.weights_pydantic_models import _CheckpointConfig
 from redwood.rdl import Constant, Graph, Output, Weight
 from redwood.rdl.core.types import DType
 
-from .helpers import checkpoint, payload
+from .helpers import FIXTURES, checkpoint, payload
 
 
 def _string(value: str) -> bytes:
@@ -25,7 +25,7 @@ def _tensor(name: str, columns: int, kind: int, offset: int = 0) -> bytes:
     return _string(name) + struct.pack("<IQQIQ", 2, columns, 2, kind, offset)
 
 
-def test_explicit_gguf_scalar_beside_safetensors(tmp_path: Path) -> None:
+def test_checkpoint_selection_with_mixed_formats(tmp_path: Path) -> None:
     header = (
         struct.pack("<4sIQQ", b"GGUF", 3, 1, 0)
         + _string("gain")
@@ -33,14 +33,22 @@ def test_explicit_gguf_scalar_beside_safetensors(tmp_path: Path) -> None:
     )
     path = tmp_path / "weights.GGUF"
     path.write_bytes(header + bytes(-len(header) % 32) + struct.pack("<f", 3.5))
+    pytorch = tmp_path / "pytorch_model.bin"
+    pytorch.write_bytes((FIXTURES / "views.pth").read_bytes())
     assert _load_checkpoint("Model", tmp_path).tensors["gain"].shape == ()
-    checkpoint(tmp_path / "model.safetensors", {"gain": ("F32", (), bytes(4))})
+    safe = checkpoint(tmp_path / "model.safetensors", {"gain": ("F32", (), bytes(4))})
+    assert _load_checkpoint("Model", tmp_path).tensors["gain"].path == safe.resolve()
+    assert "transposed" in _load_checkpoint("Model", pytorch).tensors
     with Graph() as graph:
         gain = Constant(Weight("Model.gain", dtype="fp16"))
         Output(gain, name="gain")
     extensionless = tmp_path / "weights"
     extensionless.write_bytes(path.read_bytes())
-    for location in (path, extensionless):
+    # A .bin file can hold either format. GGUF carries its own configuration.
+    binary = tmp_path / "weights.bin"
+    binary.write_bytes(path.read_bytes())
+    (tmp_path / "config.json").write_text("invalid")
+    for location in (path, extensionless, binary):
         index = _resolve_weights(graph, {"Model": location})
         entry = index.bindings[gain].source
         assert entry.shape == ()
