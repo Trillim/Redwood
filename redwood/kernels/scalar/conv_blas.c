@@ -345,7 +345,7 @@ static RedwoodStatus im2col(void *opaque, size_t tile, size_t worker) {
                         task->columns + row * task->output_volume + first);
 }
 
-static RedwoodStatus convolve_impl(void *opaque, size_t tile, size_t worker) {
+static RedwoodStatus convolve(void *opaque, size_t tile, size_t worker) {
     (void)worker;
     const Task *task = opaque;
     const RedwoodBlas *blas = redwood_blas(task->context);
@@ -380,7 +380,7 @@ static RedwoodStatus convolve_impl(void *opaque, size_t tile, size_t worker) {
     return REDWOOD_OK;
 }
 
-static RedwoodStatus convolve_blocked_impl(void *opaque, size_t lane, size_t worker) {
+static RedwoodStatus convolve_blocked(void *opaque, size_t lane, size_t worker) {
     (void)worker;
     const Task *task = opaque;
     const RedwoodBlas *blas = redwood_blas(task->context);
@@ -417,38 +417,6 @@ static RedwoodStatus convolve_blocked_impl(void *opaque, size_t lane, size_t wor
         }
     }
     return REDWOOD_OK;
-}
-
-static RedwoodStatus convolve(void *opaque, size_t index, size_t worker) {
-#ifdef __APPLE__
-    const Task *task = opaque;
-    const RedwoodBlas *blas = redwood_blas(task->context);
-    if (blas->get_threading != NULL && blas->set_threading != NULL) {
-        unsigned previous = blas->get_threading();
-        if (previous != 1 && blas->set_threading(1) == 0) {
-            RedwoodStatus status = convolve_impl(opaque, index, worker);
-            (void)blas->set_threading(previous);
-            return status;
-        }
-    }
-#endif
-    return convolve_impl(opaque, index, worker);
-}
-
-static RedwoodStatus convolve_blocked(void *opaque, size_t index, size_t worker) {
-#ifdef __APPLE__
-    const Task *task = opaque;
-    const RedwoodBlas *blas = redwood_blas(task->context);
-    if (blas->get_threading != NULL && blas->set_threading != NULL) {
-        unsigned previous = blas->get_threading();
-        if (previous != 1 && blas->set_threading(1) == 0) {
-            RedwoodStatus status = convolve_blocked_impl(opaque, index, worker);
-            (void)blas->set_threading(previous);
-            return status;
-        }
-    }
-#endif
-    return convolve_blocked_impl(opaque, index, worker);
 }
 
 REDWOOD_KERNEL RedwoodStatus redwood_scalar_conv_blas(void *const *outputs, const void *const *inputs, void *scratch,
@@ -488,7 +456,7 @@ REDWOOD_KERNEL RedwoodStatus redwood_scalar_conv_blas(void *const *outputs, cons
         }
     }
     if (task.lanes) {
-        status = context->thread_pool->run(context->thread_pool->context, task.lanes, convolve_blocked, &task);
+        status = redwood_run_blas(context, task.lanes, convolve_blocked, &task);
     } else {
         if (!pointwise(p)) {
             size_t positions = task.output_volume / task.pack_positions + (task.output_volume % task.pack_positions != 0);
@@ -500,7 +468,7 @@ REDWOOD_KERNEL RedwoodStatus redwood_scalar_conv_blas(void *const *outputs, cons
         size_t columns = task.output_volume / BLOCK_N + (task.output_volume % BLOCK_N != 0);
         size_t outputs_per_group = p->outputs / p->groups;
         size_t rows = outputs_per_group / BLOCK_M + (outputs_per_group % BLOCK_M != 0);
-        status = context->thread_pool->run(context->thread_pool->context, p->groups * rows * columns, convolve, &task);
+        status = redwood_run_blas(context, p->groups * rows * columns, convolve, &task);
     }
 
     return status;

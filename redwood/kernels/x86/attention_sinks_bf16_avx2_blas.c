@@ -438,7 +438,9 @@ static RedwoodStatus apply_blas_values(const Task *task, size_t kv_head,
     return REDWOOD_OK;
 }
 
-static RedwoodStatus attention_rows(const Task *task, size_t index) {
+static RedwoodStatus attention(void *opaque, size_t index, size_t worker) {
+    (void)worker;
+    const Task *task = opaque;
     const Parameters *p = task->p;
     size_t group = p->heads / p->kv_heads;
     size_t rows = group * p->queries;
@@ -524,21 +526,6 @@ static RedwoodStatus attention_rows(const Task *task, size_t index) {
     return REDWOOD_OK;
 }
 
-static RedwoodStatus attention(void *opaque, size_t index, size_t worker) {
-    (void)worker;
-    const Task *task = opaque;
-    const RedwoodBlas *blas = redwood_blas(task->context);
-    if (task->packed_values && blas->get_threading != NULL && blas->set_threading != NULL) {
-        unsigned previous = blas->get_threading();
-        if (previous != 1 && blas->set_threading(1) == 0) {
-            RedwoodStatus status = attention_rows(task, index);
-            (void)blas->set_threading(previous);
-            return status;
-        }
-    }
-    return attention_rows(task, index);
-}
-
 REDWOOD_KERNEL RedwoodStatus redwood_x86_attention_sinks_bf16_avx2_blas(
     void *const *outputs, const void *const *inputs, void *scratch,
     const void *parameters, const RedwoodKernelContext *context
@@ -569,6 +556,7 @@ REDWOOD_KERNEL RedwoodStatus redwood_x86_attention_sinks_bf16_avx2_blas(
         if (status != REDWOOD_OK) {
             return status;
         }
+        return redwood_run_blas(context, tasks, attention, &task);
     }
     return pool->run(pool->context, tasks, attention, &task);
 }

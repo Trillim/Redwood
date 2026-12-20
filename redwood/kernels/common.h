@@ -140,6 +140,52 @@ static inline const RedwoodBlas *redwood_blas(const RedwoodKernelContext *contex
     return ((const RedwoodCpuServices *)context->thread_pool)->blas;
 }
 
+typedef struct {
+    const RedwoodBlas *blas;
+    RedwoodTask task;
+    void *data;
+} RedwoodBlasTask;
+
+static inline RedwoodStatus redwood_blas_task(void *opaque, size_t index, size_t worker) {
+    const RedwoodBlasTask *job = (const RedwoodBlasTask *)opaque;
+    const RedwoodBlas *blas = job->blas;
+    unsigned previous = blas->get_threading();
+    if (previous != 1 && blas->set_threading(1) != 0) {
+        return REDWOOD_ERROR;
+    }
+    RedwoodStatus status = job->task(job->data, index, worker);
+    if (previous != 1 && blas->set_threading(previous) != 0) {
+        return REDWOOD_ERROR;
+    }
+    return status;
+}
+
+static inline RedwoodStatus redwood_run_blas(
+    const RedwoodKernelContext *context, size_t count, RedwoodTask task, void *data
+) {
+    const RedwoodThreadPool *pool = context->thread_pool;
+    const RedwoodBlas *blas = redwood_blas(context);
+    if (blas->get_threading && blas->set_threading) {
+        // Accelerate's threading mode is local to each calling thread.
+        RedwoodBlasTask job = {blas, task, data};
+        return pool->run(pool->context, count, redwood_blas_task, &job);
+    }
+    if (blas->get_threading && blas->get_threading() == 1) {
+        return pool->run(pool->context, count, task, data);
+    }
+    // Leave parallelism to BLAS when its thread count is unknown or greater than one.
+    for (size_t i = 0; i < count; ++i) {
+        if (context->is_cancelled(context->cancellation_context)) {
+            return REDWOOD_CANCELLED;
+        }
+        RedwoodStatus status = task(data, i, 0);
+        if (status != REDWOOD_OK) {
+            return status;
+        }
+    }
+    return REDWOOD_OK;
+}
+
 typedef RedwoodStatus (*RedwoodKernel)(void *const *, const void *const *, void *, const void *, const RedwoodKernelContext *);
 #ifdef __cplusplus
 }

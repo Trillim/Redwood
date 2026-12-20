@@ -2818,7 +2818,9 @@ REDWOOD_KERNEL RedwoodStatus redwood_neon_attention_blas(
                 }
                 task.blas_jobs = workers == 1 ? 1 : p->heads * groups;
             }
-            status = context->thread_pool->run(context->thread_pool->context, task.blas_jobs, blas_task, &task);
+            status = threading ?
+                context->thread_pool->run(context->thread_pool->context, task.blas_jobs, blas_task, &task) :
+                redwood_run_blas(context, task.blas_jobs, blas_task, &task);
             if (status != REDWOOD_OK || !blas_16bit ||
                 atomic_load_explicit(&ordinary, memory_order_relaxed)) {
                 return status;

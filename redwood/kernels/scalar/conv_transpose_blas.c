@@ -183,7 +183,7 @@ static RedwoodStatus initialize_output(const Task *task, size_t first, size_t ro
     return REDWOOD_OK;
 }
 
-static RedwoodStatus convolve_impl(void *opaque, size_t lane, size_t worker) {
+static RedwoodStatus convolve(void *opaque, size_t lane, size_t worker) {
     (void)worker;
     const Task *task = opaque;
     const RedwoodBlas *blas = redwood_blas(task->context);
@@ -247,22 +247,6 @@ static RedwoodStatus convolve_impl(void *opaque, size_t lane, size_t worker) {
     return REDWOOD_OK;
 }
 
-static RedwoodStatus convolve(void *opaque, size_t index, size_t worker) {
-#ifdef __APPLE__
-    const Task *task = opaque;
-    const RedwoodBlas *blas = redwood_blas(task->context);
-    if (blas->get_threading != NULL && blas->set_threading != NULL) {
-        unsigned previous = blas->get_threading();
-        if (previous != 1 && blas->set_threading(1) == 0) {
-            RedwoodStatus status = convolve_impl(opaque, index, worker);
-            (void)blas->set_threading(previous);
-            return status;
-        }
-    }
-#endif
-    return convolve_impl(opaque, index, worker);
-}
-
 REDWOOD_KERNEL RedwoodStatus redwood_scalar_conv_transpose_blas(void *const *outputs, const void *const *inputs, void *scratch,
                                                   const void *parameters, const RedwoodKernelContext *context) {
     const Parameters *p = parameters;
@@ -288,7 +272,7 @@ REDWOOD_KERNEL RedwoodStatus redwood_scalar_conv_transpose_blas(void *const *out
     if (status != REDWOOD_OK) {
         return status;
     }
-    return context->thread_pool->run(context->thread_pool->context, task.lanes, convolve, &task);
+    return redwood_run_blas(context, task.lanes, convolve, &task);
 }
 
 REDWOOD_KERNEL const char *redwood_scalar_conv_transpose_blas_rdl(void) {

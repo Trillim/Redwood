@@ -1565,26 +1565,10 @@ static RedwoodStatus grouped_project_impl(void *opaque, size_t index, size_t wor
     return t->context->is_cancelled(t->context->cancellation_context) ? REDWOOD_CANCELLED : REDWOOD_OK;
 }
 
-static RedwoodStatus blas_project_impl(void *opaque, size_t index, size_t worker) {
+static RedwoodStatus blas_project(void *opaque, size_t index, size_t worker) {
     const BlasTask *job = opaque;
     return job->row_reuse > 1 ? grouped_project_impl(opaque, index, worker) :
         ungrouped_project_impl(opaque, index, worker);
-}
-
-static RedwoodStatus blas_project(void *opaque, size_t index, size_t worker) {
-#ifdef __APPLE__
-    const BlasTask *job = opaque;
-    const RedwoodBlas *blas = redwood_blas(job->task.context);
-    if (blas->get_threading != NULL && blas->set_threading != NULL) {
-        unsigned previous = blas->get_threading();
-        if (previous != 1 && blas->set_threading(1) == 0) {
-            RedwoodStatus status = blas_project_impl(opaque, index, worker);
-            (void)blas->set_threading(previous);
-            return status;
-        }
-    }
-#endif
-    return blas_project_impl(opaque, index, worker);
 }
 
 static RedwoodStatus pack_columns(void *opaque, size_t block, size_t worker) {
@@ -1751,7 +1735,7 @@ REDWOOD_KERNEL RedwoodStatus redwood_neon_dense_bias_blas(void *const *outputs, 
                 return status;
             }
         }
-        return pool->run(pool->context, lanes, blas_project, &job);
+        return redwood_run_blas(context, lanes, blas_project, &job);
     }
     size_t height = tile_rows(p, context->thread_pool->worker_count);
     size_t rows = p->m / height + (p->m % height != 0);

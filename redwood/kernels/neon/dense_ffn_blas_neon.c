@@ -708,8 +708,8 @@ static RedwoodStatus dense_glu_blas_project_impl(void *opaque, size_t index, siz
     return t->context->is_cancelled(t->context->cancellation_context) ? REDWOOD_CANCELLED : REDWOOD_OK;
 }
 
+#if defined(__APPLE__)
 static RedwoodStatus dense_glu_blas_project(void *opaque, size_t index, size_t worker) {
-#ifdef __APPLE__
     DenseGluBlasTask *job = opaque;
     const RedwoodBlas *blas = redwood_blas(job->task.context);
     if (blas->get_threading != NULL && blas->set_threading != NULL) {
@@ -726,11 +726,9 @@ static RedwoodStatus dense_glu_blas_project(void *opaque, size_t index, size_t w
             }
         }
     }
-#endif
     return dense_glu_blas_project_impl(opaque, index, worker);
 }
 
-#if defined(__APPLE__)
 typedef struct {
     const DenseGluTask *task;
     float *packed;
@@ -820,7 +818,7 @@ static RedwoodStatus dense_glu_run(void *const *outputs, const void *const *inpu
             job.workspace = DENSE_GLU_WORKSPACE;
         }
 #endif
-        return context->thread_pool->run(context->thread_pool->context, lanes, dense_glu_blas_project, &job);
+        return redwood_run_blas(context, lanes, dense_glu_blas_project_impl, &job);
     }
     size_t height = dense_glu_tile_rows(p);
     size_t rows = p->m / height + (p->m % height != 0);
@@ -2241,26 +2239,10 @@ static RedwoodStatus grouped_project_impl(void *opaque, size_t index, size_t wor
     return t->context->is_cancelled(t->context->cancellation_context) ? REDWOOD_CANCELLED : REDWOOD_OK;
 }
 
-static RedwoodStatus dense_blas_project_impl(void *opaque, size_t index, size_t worker) {
+static RedwoodStatus dense_blas_project(void *opaque, size_t index, size_t worker) {
     const DenseBlasTask *job = opaque;
     return job->row_reuse > 1 ? grouped_project_impl(opaque, index, worker) :
         ungrouped_project_impl(opaque, index, worker);
-}
-
-static RedwoodStatus dense_blas_project(void *opaque, size_t index, size_t worker) {
-#ifdef __APPLE__
-    const DenseBlasTask *job = opaque;
-    const RedwoodBlas *blas = redwood_blas(job->task.context);
-    if (blas->get_threading != NULL && blas->set_threading != NULL) {
-        unsigned previous = blas->get_threading();
-        if (previous != 1 && blas->set_threading(1) == 0) {
-            RedwoodStatus status = dense_blas_project_impl(opaque, index, worker);
-            (void)blas->set_threading(previous);
-            return status;
-        }
-    }
-#endif
-    return dense_blas_project_impl(opaque, index, worker);
 }
 
 static RedwoodStatus dense_run(void *const *outputs, const void *const *inputs,
@@ -2301,7 +2283,7 @@ static RedwoodStatus dense_run(void *const *outputs, const void *const *inputs,
         size_t count = p->batches * groups * columns;
         size_t lanes = direct_input ? 1 : (count < DENSE_LANES ? count : DENSE_LANES);
         DenseBlasTask job = {task, scratch, count, lanes, reuse, height, width, depth};
-        return context->thread_pool->run(context->thread_pool->context, lanes, dense_blas_project, &job);
+        return redwood_run_blas(context, lanes, dense_blas_project, &job);
     }
     size_t height = dense_tile_rows(p, context->thread_pool->worker_count);
     size_t rows = p->m / height + (p->m % height != 0);

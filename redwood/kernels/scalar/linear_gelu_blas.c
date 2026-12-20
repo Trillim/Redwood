@@ -356,26 +356,10 @@ static RedwoodStatus grouped_project_impl(void *opaque, size_t index, size_t wor
     return t->context->is_cancelled(t->context->cancellation_context) ? REDWOOD_CANCELLED : REDWOOD_OK;
 }
 
-static RedwoodStatus blas_linear_project_impl(void *opaque, size_t index, size_t worker) {
+static RedwoodStatus blas_linear_project(void *opaque, size_t index, size_t worker) {
     const BlasLinearTask *job = opaque;
     return job->row_reuse > 1 ? grouped_project_impl(opaque, index, worker) :
         ungrouped_project_impl(opaque, index, worker);
-}
-
-static RedwoodStatus blas_linear_project(void *opaque, size_t index, size_t worker) {
-#ifdef __APPLE__
-    const BlasLinearTask *job = opaque;
-    const RedwoodBlas *blas = redwood_blas(job->task.context);
-    if (blas->get_threading != NULL && blas->set_threading != NULL) {
-        unsigned previous = blas->get_threading();
-        if (previous != 1 && blas->set_threading(1) == 0) {
-            RedwoodStatus status = blas_linear_project_impl(opaque, index, worker);
-            (void)blas->set_threading(previous);
-            return status;
-        }
-    }
-#endif
-    return blas_linear_project_impl(opaque, index, worker);
 }
 
 static RedwoodStatus blas_linear(void *const *outputs, const void *const *inputs,
@@ -402,7 +386,7 @@ static RedwoodStatus blas_linear(void *const *outputs, const void *const *inputs
     size_t count = p->batches * groups * columns;
     size_t lanes = count < LANES ? count : LANES;
     BlasLinearTask task = {{outputs[0], inputs[0], inputs[1], p, context}, scratch, count, lanes, reuse};
-    return context->thread_pool->run(context->thread_pool->context, lanes, blas_linear_project, &task);
+    return redwood_run_blas(context, lanes, blas_linear_project, &task);
 }
 
 #if defined(__clang__)

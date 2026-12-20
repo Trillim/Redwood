@@ -471,26 +471,10 @@ static RedwoodStatus grouped_project_impl(void *opaque, size_t index, size_t wor
     return t->context->is_cancelled(t->context->cancellation_context) ? REDWOOD_CANCELLED : REDWOOD_OK;
 }
 
-static RedwoodStatus project_impl(void *opaque, size_t index, size_t worker) {
+static RedwoodStatus project(void *opaque, size_t index, size_t worker) {
     const BlasTask *job = opaque;
     return job->row_reuse > 1 ? grouped_project_impl(opaque, index, worker) :
         ungrouped_project_impl(opaque, index, worker);
-}
-
-static RedwoodStatus project(void *opaque, size_t index, size_t worker) {
-#ifdef __APPLE__
-    const BlasTask *job = opaque;
-    const RedwoodBlas *blas = redwood_blas(job->task.context);
-    if (blas->get_threading != NULL && blas->set_threading != NULL) {
-        unsigned previous = blas->get_threading();
-        if (previous != 1 && blas->set_threading(1) == 0) {
-            RedwoodStatus status = project_impl(opaque, index, worker);
-            (void)blas->set_threading(previous);
-            return status;
-        }
-    }
-#endif
-    return project_impl(opaque, index, worker);
 }
 
 typedef struct {
@@ -526,19 +510,8 @@ static RedwoodStatus project_wide(void *opaque, size_t index, size_t worker) {
         return REDWOOD_CANCELLED;
     }
     float *output = (float *)task->output + row * p->n;
-#ifdef __APPLE__
-    unsigned previous = blas->get_threading && blas->set_threading ? blas->get_threading() : 1;
-    if (previous != 1 && blas->set_threading(1) != 0) {
-        return REDWOOD_ERROR;
-    }
-#endif
     blas->sgemm(101, 111, 112, (int)rows, (int)p->n, (int)p->k, 1.0f,
                 input, (int)p->k, task->b, (int)p->k, 0.0f, output, (int)p->n);
-#ifdef __APPLE__
-    if (previous != 1) {
-        (void)blas->set_threading(previous);
-    }
-#endif
     const float *bias = task->bias;
     for (size_t r = 0; r < rows; ++r) {
         if ((r & 15) == 0 && task->context->is_cancelled(task->context->cancellation_context)) {
@@ -583,8 +556,7 @@ REDWOOD_KERNEL RedwoodStatus redwood_scalar_blas_linear_bias(void *const *output
         rows = rows >= limit ? limit : (rows + 15) / 16 * 16;
         const Task task = {outputs[0], inputs[0], inputs[1], inputs[2], p, context};
         WideProjection job = {&task, scratch, rows};
-        return rows >= p->m ? project_wide(&job, 0, 0) :
-            pool->run(pool->context, p->m / rows + (p->m % rows != 0), project_wide, &job);
+        return redwood_run_blas(context, p->m / rows + (p->m % rows != 0), project_wide, &job);
     }
     size_t rows = p->m / block_m(p) + (p->m % block_m(p) != 0);
     size_t columns = p->n / block_n(p) + (p->n % block_n(p) != 0);
@@ -593,7 +565,7 @@ REDWOOD_KERNEL RedwoodStatus redwood_scalar_blas_linear_bias(void *const *output
     size_t count = p->batches * groups * columns;
     size_t lanes = count < LANES ? count : LANES;
     BlasTask task = {{outputs[0], inputs[0], inputs[1], inputs[2], p, context}, scratch, count, lanes, reuse};
-    return context->thread_pool->run(context->thread_pool->context, lanes, project, &task);
+    return redwood_run_blas(context, lanes, project, &task);
 }
 
 REDWOOD_KERNEL const char *redwood_scalar_blas_linear_bias_rdl(void) {

@@ -72,22 +72,9 @@ static void pack_row(const Task *task, size_t channel, size_t first, size_t coun
 static void multiply(const Task *task, const float *columns, size_t count, float *output, size_t leading) {
     const RedwoodBlas *blas = redwood_blas(task->context);
     const Parameters *p = task->p;
-#ifdef __APPLE__
-    unsigned previous = 1;
-    bool restore = false;
-    if (blas->get_threading != NULL && blas->set_threading != NULL) {
-        previous = blas->get_threading();
-        restore = previous != 1 && blas->set_threading(1) == 0;
-    }
-#endif
     int width = (int)(p->channels * 3);
     blas->sgemm(101, 111, 111, (int)p->outputs, (int)count, width, 1.0f,
                 task->weight, width, columns, (int)count, 0.0f, output, (int)leading);
-#ifdef __APPLE__
-    if (restore) {
-        (void)blas->set_threading(previous);
-    }
-#endif
 }
 
 static RedwoodStatus convolve(void *opaque, size_t tile, size_t worker) {
@@ -194,7 +181,7 @@ REDWOOD_KERNEL RedwoodStatus redwood_scalar_conv1d_blas(void *const *outputs, co
         tile = 512;
     }
     Task task = {outputs[0], inputs[0], inputs[1], inputs[2], scratch, p, context, tile};
-    RedwoodStatus status = pool->run(pool->context, (interior + tile - 1) / tile, convolve, &task);
+    RedwoodStatus status = redwood_run_blas(context, (interior + tile - 1) / tile, convolve, &task);
     if (status != REDWOOD_OK) {
         return status;
     }
