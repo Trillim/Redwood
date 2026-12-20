@@ -14,7 +14,7 @@ import pytest
 from hypothesis import given
 from hypothesis import strategies as st
 
-from redwood.compiler.weights import resolve
+from redwood.compiler.weights import resolve, streaming
 from redwood.compiler.weights.bundle import _write_weights
 from redwood.compiler.weights.reader import _json_object, _load_checkpoint, _read_bytes
 from redwood.compiler.weights.resolve import _entry
@@ -232,7 +232,7 @@ def test_strided_fingerprint_and_conversion_bound_reads(
         return previous
 
     monkeypatch.setattr(mmap, "mmap", bounded_map)
-    monkeypatch.setattr(resolve, "_CHUNK_BYTES", limit)
+    monkeypatch.setattr(streaming, "_CHUNK_BYTES", limit)
     monkeypatch.setattr(resolve, "_read_bytes", bounded_read)
     destination = tmp_path / "weights.bin"
     weights = resolve._resolve_payloads(index, [_WeightRequest("weight", "fp16")])

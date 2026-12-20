@@ -18,11 +18,11 @@ from ..passes.walk import _walk
 from .gguf import _GGUF_BLOCKS, _gguf_parts, _gguf_scales
 from .packing import _repack_row_int8, _validate_packing
 from .reader import (
-    _CHUNK_BYTES,
     _load_checkpoint,
     _read_bytes,
     _unchanged,
 )
+from .streaming import _chunks, _matrix, _tiles
 from .weights_dataclasses import (
     _SOURCE_DTYPES,
     _Checkpoint,
@@ -352,23 +352,17 @@ def _read_values(source: _WeightSource, start: int, count: int) -> NDArray[np.ge
     if source.big_endian and dtype.itemsize > 1:
         values = values.byteswap()
     if source.dtype == "BF16":
-        return (values.astype(np.uint32) << 16).view(np.float32)
+        return np.left_shift(values, 16, dtype=np.uint32).view(np.float32)
     if source.dtype == "F8_E4M3":
-        return _codec._FP8_E4M3_VALUES[values.astype(np.uint8)]
+        return _codec._FP8_E4M3_VALUES[values.astype(np.uint8, copy=False)]
     return cast(NDArray[np.generic], values)
-
-
-def _matrix(shape: tuple[int, ...]) -> tuple[int, int]:
-    return (shape[0], math.prod(shape[1:])) if len(shape) > 1 else (1, math.prod(shape))
 
 
 def _provenance(source: _WeightSource) -> _SourceProvenance:
     _unchanged(source)
     digest = hashlib.sha256()
-    for start in range(0, source.size, _CHUNK_BYTES):
-        digest.update(
-            _read_bytes(source, start, min(_CHUNK_BYTES, source.size - start))
-        )
+    for start, size in _chunks(source.size):
+        digest.update(_read_bytes(source, start, size))
     _unchanged(source)
     return _SourceProvenance(
         checkpoint=source.checkpoint,
@@ -393,10 +387,10 @@ def _bitnet_scale(entry: _WeightEntry) -> tuple[np.float32, np.float32]:
     else:
         count = math.prod(entry.shape)
         total = np.float64(0)
-        for start in range(0, count, _CHUNK_BYTES // 4):
-            values = _read_values(
-                entry.source, start, min(_CHUNK_BYTES // 4, count - start)
-            ).astype(np.float32)
+        for start, size in _chunks(count, 16):
+            values = _read_values(entry.source, start, size).astype(
+                np.float32, copy=False
+            )
             if not np.isfinite(values).all():
                 raise ValueError(f"nonfinite BitNet latent weights: {entry.identity}")
             total += np.abs(values).sum(dtype=np.float64)
@@ -429,6 +423,15 @@ def _gguf_sections(
     return _gguf_parts(entry.source, raw)
 
 
+def _fp8_scales(entry: _WeightEntry, start: int, count: int) -> NDArray[np.float32]:
+    scales = _read_values(entry.components[0], start, count).astype(
+        np.float32, copy=False
+    )
+    if not np.isfinite(scales).all() or np.any(scales <= 0):
+        raise ValueError(f"FP8 scales must be finite and positive: {entry.identity}")
+    return scales
+
+
 def _effective(
     entry: _WeightEntry,
     start: int,
@@ -457,25 +460,28 @@ def _effective(
     if entry.method == "fp8_e4m3":
         columns = entry.shape[1]
         groups = (columns + 127) // 128
-        source_scales = entry.components[0]
-        block_scales = _read_values(
-            source_scales, 0, math.prod(source_scales.shape)
-        ).astype(np.float32)
-        if not np.isfinite(block_scales).all() or np.any(block_scales <= 0):
-            raise ValueError(
-                f"FP8 scales must be finite and positive: {entry.identity}"
-            )
-        indices = np.arange(start, start + count, dtype=np.int64)
-        scale_indices = (indices // columns // 128) * groups + indices % columns // 128
-        return cast(
-            NDArray[np.float32],
-            _read_values(entry.source, start, count).astype(np.float32)
-            * block_scales[scale_indices],
-        )
+        row, column = divmod(start, columns)
+        values = _read_values(entry.source, start, count).astype(np.float32, copy=False)
+        # Each contiguous read spans whole rows or one piece of a wide row.
+        if count <= columns - column:
+            first = (row // 128) * groups + column // 128
+            scales = _fp8_scales(entry, first, (column % 128 + count + 127) // 128)
+            values *= scales.repeat(128)[column % 128 : column % 128 + count]
+        else:
+            assert column == 0 and count % columns == 0
+            height = count // columns
+            bands = (row % 128 + height + 127) // 128
+            grid = _fp8_scales(entry, row // 128 * groups, bands * groups)
+            y = (np.arange(height) + row % 128) // 128
+            x = np.arange(columns) // 128
+            values.reshape(height, columns)[:] *= grid.reshape(bands, groups)[
+                y[:, None], x
+            ]
+        return values
     if entry.method == "bitnet_absmean":
         assert scale is not None
-        values = _read_values(entry.source, start, count).astype(np.float32)
-        return np.clip(np.rint(values * scale[0]), -1, 1).astype(np.float32) * scale[1]
+        values = _read_values(entry.source, start, count).astype(np.float32, copy=False)
+        return np.clip(np.rint(values * scale[0]), -1, 1) * scale[1]
     if entry.method == "bitnet_packed":
         assert scale is not None
         rows, columns = _matrix(entry.shape)
@@ -538,34 +544,11 @@ def _mlx_ternary(
     return codes, scales
 
 
-def _source_alignment(entry: _WeightEntry) -> int:
-    if entry.method == "gguf":
-        return _GGUF_BLOCKS[entry.source.dtype][0]
-    return _codec._GROUP_SIZES.get(entry.dtype, 1)
-
-
-def _chunks(entry: _WeightEntry, target: DType) -> Iterator[tuple[int, int, int, int]]:
-    rows, columns = _matrix(entry.shape)
-    if rows == 0 or columns == 0:
-        return
-    limit = _CHUNK_BYTES // 8
-    alignment = math.lcm(_codec._GROUP_SIZES.get(target, 1), _source_alignment(entry))
-    if columns <= limit:
-        batch = max(1, limit // columns)
-        for row in range(0, rows, batch):
-            yield row, min(batch, rows - row), 0, columns
-    else:
-        step = max(alignment, limit // alignment * alignment)
-        for row in range(rows):
-            for column in range(0, columns, step):
-                yield row, 1, column, min(step, columns - column)
-
-
 def _raw_chunks(source: _WeightSource, offset: int = 0) -> Iterator[tuple[int, bytes]]:
     width = np.dtype(_SOURCE_DTYPES[source.dtype]).itemsize if source.big_endian else 1
-    step = max(width, _CHUNK_BYTES // width * width)
-    for start in range(0, source.size, step):
-        raw = _read_bytes(source, start, min(step, source.size - start))
+    for first, count in _chunks(source.size // width, width):
+        start = first * width
+        raw = _read_bytes(source, start, count * width)
         if width > 1:
             raw = (
                 np.frombuffer(raw, dtype=_SOURCE_DTYPES[source.dtype])
@@ -575,31 +558,88 @@ def _raw_chunks(source: _WeightSource, offset: int = 0) -> Iterator[tuple[int, b
         yield offset + start, raw
 
 
-def _row_tiles(
+def _tile_values(
     entry: _WeightEntry,
     row: int,
     height: int,
+    column: int,
+    width: int,
     scale: tuple[np.float32, np.float32] | None,
-) -> Iterator[tuple[int, NDArray[np.generic]]]:
-    """Limit the working set when a packing needs several rows at once."""
+) -> NDArray[np.generic]:
     _, columns = _matrix(entry.shape)
-    limit = _CHUNK_BYTES // 8 // height
-    if columns <= limit:
-        yield (
-            0,
-            _effective(entry, row * columns, height * columns, scale).reshape(
-                height, columns
-            ),
+    if width == columns or height == 1:
+        return _effective(entry, row * columns + column, height * width, scale).reshape(
+            height, width
         )
+    tile = np.empty((height, width), dtype=np.float32)
+    for i in range(height):
+        tile[i] = _effective(entry, (row + i) * columns + column, width, scale)
+    return tile
+
+
+def _row_int8_chunks(
+    entry: _WeightEntry, packing: str, scale: tuple[np.float32, np.float32] | None
+) -> Iterator[tuple[int, bytes]]:
+    rows, columns = _matrix(entry.shape)
+    maximum = None
+    for row, height, column, width in _tiles(entry, "row_int8", packing):
+        if column == 0 and width < columns:
+            # Every piece of a split row must use the same scale.
+            maximum = np.full(height, 1e-5, dtype=np.float32)
+            for start in range(0, columns, width):
+                part = _tile_values(
+                    entry, row, height, start, min(width, columns - start), scale
+                )
+                np.maximum(
+                    maximum,
+                    np.max(np.abs(part.astype(np.float32, copy=False)), axis=1),
+                    out=maximum,
+                )
+            if not np.isfinite(maximum).all():
+                raise ValueError("row_int8 quantization requires finite FP32 values")
+        tile = _tile_values(entry, row, height, column, width, scale)
+        encoded = (
+            _codec._encode(tile, "row_int8")[0]
+            if maximum is None
+            else _codec._encode_row_int8(tile, maximum)[0]
+        )
+        if packing != "canonical":
+            encoded = _repack_row_int8(encoded, (height, width), "canonical", packing)
+        extent = height * width
+        yield row * columns + height * column, encoded[:extent].tobytes()
+        if column == 0:
+            yield rows * columns + row * 2, encoded[extent:].tobytes()
+
+
+def _fp8_chunks(
+    entry: _WeightEntry, scale: tuple[np.float32, np.float32] | None
+) -> Iterator[tuple[int, bytes]]:
+    rows, columns = _matrix(entry.shape)
+    groups = (columns + 127) // 128
+    if entry.source.dtype == "F8_E4M3":
+        yield from _raw_chunks(entry.source)
+        for start, count in _chunks(((rows + 127) // 128) * groups, 4):
+            # GGML stores unscaled codes, whereas safetensors and PT store a scale grid.
+            values = (
+                _fp8_scales(entry, start, count)
+                if entry.method == "fp8_e4m3"
+                else np.ones(count, dtype=np.float32)
+            )
+            yield rows * columns + start * 4, values.astype("<f4", copy=False).tobytes()
         return
-    alignment = math.lcm(128, _source_alignment(entry))
-    step = max(alignment, limit // alignment * alignment)
-    for column in range(0, columns, step):
-        width = min(step, columns - column)
-        tile = np.empty((height, width), dtype=np.float32)
-        for i in range(height):
-            tile[i] = _effective(entry, (row + i) * columns + column, width, scale)
-        yield column, tile
+    for row, height, column, width in _tiles(entry, "fp8_e4m3"):
+        tile = _tile_values(entry, row, height, column, width, scale)
+        encoded = _codec._encode(tile, "fp8_e4m3")[0]
+        extent = height * width
+        if width == columns:
+            yield row * columns, encoded[:extent].tobytes()
+        else:
+            for i, codes in enumerate(encoded[:extent].reshape(height, width)):
+                yield (row + i) * columns + column, codes.tobytes()
+        yield (
+            rows * columns + ((row // 128) * groups + column // 128) * 4,
+            encoded[extent:].tobytes(),
+        )
 
 
 def _encoded_chunks(
@@ -619,8 +659,7 @@ def _encoded_chunks(
         and entry.method == "mlx_ternary"
     ):
         groups = math.prod(entry.shape) // 128
-        for first in range(0, groups, max(1, _CHUNK_BYTES // 1024)):
-            count = min(groups - first, max(1, _CHUNK_BYTES // 1024))
+        for first, count in _chunks(groups, 128 * 8):
             codes, mlx_scales = _mlx_ternary(entry, first, count)
             yield first * 32, _codec._pack_ternary(codes).tobytes()
             yield (
@@ -628,77 +667,13 @@ def _encoded_chunks(
                 _codec._encode(mlx_scales, "bf16")[0].tobytes(),
             )
         return
-    if packing == "canonical" and target == "fp8_e4m3":
-        rows, columns = _matrix(entry.shape)
-        if entry.method == "native" and entry.source.dtype == "F8_E4M3":
-            # GGML stores unscaled E4M3 codes. Redwood requires a scale per tile.
-            yield from _raw_chunks(entry.source)
-            tiles = ((rows + 127) // 128) * ((columns + 127) // 128)
-            step = max(1, _CHUNK_BYTES // 4)
-            for start in range(0, tiles, step):
-                yield (
-                    rows * columns + start * 4,
-                    np.ones(min(step, tiles - start), dtype="<f4").tobytes(),
-                )
-        elif entry.method == "fp8_e4m3":
-            yield from _raw_chunks(entry.source)
-            source_scales = entry.components[0]
-            values = _read_values(
-                source_scales, 0, math.prod(source_scales.shape)
-            ).astype("<f4")
-            if not np.isfinite(values).all() or np.any(values <= 0):
-                raise ValueError(
-                    f"FP8 scales must be finite and positive: {entry.identity}"
-                )
-            yield rows * columns, values.tobytes()
-        else:
-            groups = (columns + 127) // 128
-            for row in range(0, rows, 128):
-                count_rows = min(128, rows - row)
-                for column, tile in _row_tiles(entry, row, count_rows, scale):
-                    width = tile.shape[1]
-                    encoded = _codec._encode(tile, target)[0]
-                    extent = count_rows * width
-                    if width == columns:
-                        yield row * columns, encoded[:extent].tobytes()
-                    else:
-                        for i, codes in enumerate(
-                            encoded[:extent].reshape(count_rows, width)
-                        ):
-                            yield (row + i) * columns + column, codes.tobytes()
-                    yield (
-                        rows * columns + ((row // 128) * groups + column // 128) * 4,
-                        encoded[extent:].tobytes(),
-                    )
-        return
     if packing != "canonical":
         _validate_packing(target, entry.shape, packing)
-        rows, columns = entry.shape
-        for row in range(0, rows, 32):
-            maximum = None
-            if columns * 32 > _CHUNK_BYTES // 8:
-                maximum = np.full(32, 1e-5, dtype=np.float32)
-                for _, tile in _row_tiles(entry, row, 32, scale):
-                    np.maximum(
-                        maximum,
-                        np.max(np.abs(tile.astype(np.float32)), axis=1),
-                        out=maximum,
-                    )
-                if not np.isfinite(maximum).all():
-                    raise ValueError(
-                        "row_int8 quantization requires finite FP32 values"
-                    )
-            for column, tile in _row_tiles(entry, row, 32, scale):
-                width = tile.shape[1]
-                encoded = (
-                    _codec._encode(tile, target)[0]
-                    if maximum is None
-                    else _codec._encode_row_int8(tile, maximum)[0]
-                )
-                packed = _repack_row_int8(encoded, (32, width), "canonical", packing)
-                yield row * columns + 32 * column, packed[: 32 * width].tobytes()
-                if column == 0:
-                    yield rows * columns + row * 2, packed[32 * width :].tobytes()
+    if target == "fp8_e4m3":
+        yield from _fp8_chunks(entry, scale)
+        return
+    if target == "row_int8":
+        yield from _row_int8_chunks(entry, packing, scale)
         return
     sections = _codec._payload_sections(target, entry.shape)
     positions = []
@@ -718,9 +693,9 @@ def _encoded_chunks(
         return
     if entry.method == "gguf" and target == entry.dtype:
         _, columns = _matrix(entry.shape)
-        for row, count_rows, column, count in _chunks(entry, target):
+        for row, height, column, width in _tiles(entry, target):
             codes, factors, *extra = _gguf_sections(
-                entry, row * columns + column, count_rows * count
+                entry, row * columns + column, height * width
             )
             if target != "mxfp4":
                 rounded = _codec._bf16_bits(_gguf_scales(entry.source, factors))
@@ -736,60 +711,27 @@ def _encoded_chunks(
         if positions != ends:
             raise RuntimeError(f"GGUF section lengths disagree: {entry.identity}")
         return
-    _, columns = _matrix(entry.shape)
     gamma = scale[1] if target == "mat_ternary" and scale is not None else np.float32(0)
     if target == "mat_ternary" and scale is None:
-        for row, count_rows, column, count in _chunks(entry, target):
-            scan = _effective(
-                entry, row * columns + column, count_rows * count, scale
-            ).astype(np.float32)
+        for row, height, column, width in _tiles(entry, target):
+            scan = _tile_values(entry, row, height, column, width, scale).astype(
+                np.float32, copy=False
+            )
             if not np.isfinite(scan).all():
                 raise ValueError("ternary quantization requires finite FP32 values")
             gamma = max(gamma, np.abs(scan).max())
-    row_maximum = np.float32(1e-5)
     parts: tuple[NDArray[np.uint8], ...]
-    for row, count_rows, column, count in _chunks(entry, target):
-        values = _effective(
-            entry, row * columns + column, count_rows * count, scale
-        ).reshape(count_rows, count)
+    for row, height, column, width in _tiles(entry, target):
+        values = _tile_values(entry, row, height, column, width, scale)
         if target == "mat_ternary":
             normalized = (
-                values.astype(np.float32) / gamma
+                values.astype(np.float32, copy=False) / gamma
                 if gamma
                 else np.zeros(values.shape, dtype=np.float32)
             )
             quantized = np.clip(np.rint(normalized), -1, 1).astype(np.int8)
             encoded = _codec._import_mat_ternary(quantized, gamma)[0]
             parts = (encoded[:-4],)
-        elif target == "row_int8" and columns > _CHUNK_BYTES // 8:
-            if column == 0:
-                row_maximum = np.float32(1e-5)
-                step = count
-                for begin in range(0, columns, step):
-                    scan = _effective(
-                        entry,
-                        row * columns + begin,
-                        min(step, columns - begin),
-                        scale,
-                    ).astype(np.float32)
-                    if not np.isfinite(scan).all():
-                        raise ValueError(
-                            "row_int8 quantization requires finite FP32 values"
-                        )
-                    row_maximum = max(row_maximum, np.abs(scan).max())
-            multiplier = np.float32(127) / row_maximum
-            quantized = np.clip(
-                np.rint(values.astype(np.float32) * multiplier), -127, 127
-            ).astype(np.int8)
-            parts = (quantized.view(np.uint8).reshape(-1),)
-            if column + count == columns:
-                parts = (
-                    *parts,
-                    _codec._encode(
-                        np.array([row_maximum / np.float32(127)], dtype=np.float32),
-                        "bf16",
-                    )[0],
-                )
         else:
             encoded = _codec._encode(values, target)[0]
             sizes = _codec._payload_sections(target, values.shape)
@@ -851,11 +793,10 @@ def _resolve_payloads(
             ):
                 continue
             count = math.prod(component.shape)
-            for start in range(0, count, _CHUNK_BYTES // 4):
-                size = min(count - start, _CHUNK_BYTES // 4)
+            for start, size in _chunks(count, 16):
                 if not np.array_equal(
-                    _read_values(component, start, size).astype(np.float32),
-                    _read_values(other, start, size).astype(np.float32),
+                    _read_values(component, start, size).astype(np.float32, copy=False),
+                    _read_values(other, start, size).astype(np.float32, copy=False),
                 ):
                     raise ValueError(
                         f"tied checkpoint components have different values: {component.tensor} and {other.tensor}"

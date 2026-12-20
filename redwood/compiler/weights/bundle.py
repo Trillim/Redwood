@@ -7,7 +7,8 @@ from pathlib import Path
 from ...rdl.core.types import DType
 from .. import dtype as _codec
 from .packing import _validate_packing
-from .reader import _CHUNK_BYTES, _unchanged
+from .reader import _unchanged
+from .streaming import _CHUNK_BYTES, _chunks
 from .weights_dataclasses import _ResolvedWeight, _WeightSource
 from .weights_pydantic_models import _WeightManifest, _WeightRecord
 
@@ -110,9 +111,8 @@ def _compact_weights(
             destination = compact.data_start + target
             if destination == source:
                 continue
-            for start in range(0, size, _CHUNK_BYTES):
+            for start, length in _chunks(size):
                 file.seek(source + start)
-                length = min(_CHUNK_BYTES, size - start)
                 data = file.read(length)
                 if len(data) != length:
                     raise ValueError("truncated weight bundle during compaction")

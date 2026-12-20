@@ -5,9 +5,13 @@ from pathlib import Path
 
 import numpy as np
 import pytest
+from numpy.typing import NDArray
 
-from redwood.compiler.weights.reader import _load_checkpoint
+from redwood.compiler import dtype as codec
+from redwood.compiler.weights import resolve, streaming
+from redwood.compiler.weights.reader import _load_checkpoint, _read_bytes
 from redwood.compiler.weights.resolve import _entry
+from redwood.compiler.weights.weights_dataclasses import _WeightSource
 from redwood.compiler.weights.weights_pydantic_models import _CheckpointConfig
 
 from .helpers import (
@@ -35,7 +39,10 @@ def test_native_copy_and_conversion_against_source_values(model: str) -> None:
     )
 
 
-def test_bitnet_absmean_preserves_pretrained_quantizer() -> None:
+def test_bitnet_absmean_preserves_pretrained_quantizer(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(streaming, "_CHUNK_BYTES", 1024)
     entry = source("BitNet")
     values = golden_values("BitNet")
     mean = np.float32(sum(abs(float(value)) for value in values) / len(values))
@@ -167,11 +174,10 @@ def test_mxfp4_import_with_source_derived_official_codes(tmp_path: Path) -> None
     )
 
 
+@pytest.mark.parametrize("limit", [1000, 200_000])
 def test_fp8_import_preserves_partial_blocks(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, limit: int
 ) -> None:
-    from redwood.compiler.weights import resolve
-
     selection = np.indices((129, 259)).sum(axis=0) % 3
     codes = np.array([56, 184, 64], dtype=np.uint8)[selection]
     scales = np.array([[0.5, 2, 4], [8, 16, 32]], dtype="<f4")
@@ -195,13 +201,69 @@ def test_fp8_import_preserves_partial_blocks(
         }
     )
     entry = _entry(_load_checkpoint("Model", path), "projection.weight", config)
-    monkeypatch.setattr(resolve, "_CHUNK_BYTES", 1000)
+    monkeypatch.setattr(streaming, "_CHUNK_BYTES", limit)
     assert payload(entry, "fp8_e4m3") == codes.tobytes() + scales.tobytes()
     expected = (
         np.array([1, -1, 2], dtype="<f4")[selection]
         * scales.repeat(128, axis=0).repeat(128, axis=1)[:129, :259]
     )
     assert payload(entry) == expected.tobytes()
+
+
+def test_fp8_scale_grid_streams_during_copy_and_decode(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    limit = 1024
+    scales = np.arange(1, 260, dtype="<f4")
+    columns = 128 * scales.size - 11
+    codes = bytes([0x38]) * columns  # E4M3 encoding of 1.
+    path = checkpoint(
+        tmp_path / "wide.safetensors",
+        {
+            "w": ("F8_E4M3", (1, columns), codes),
+            "w_scale_inv": ("F32", (1, scales.size), scales.tobytes()),
+        },
+    )
+    config = _CheckpointConfig.model_validate(
+        {
+            "quantization_config": {
+                "quant_method": "fp8",
+                "weight_block_size": [128, 128],
+            }
+        }
+    )
+    entry = _entry(_load_checkpoint("Model", path), "w", config)
+
+    def bounded_read(source: _WeightSource, start: int, size: int) -> bytes:
+        assert size <= limit
+        return _read_bytes(source, start, size)
+
+    monkeypatch.setattr(streaming, "_CHUNK_BYTES", limit)
+    monkeypatch.setattr(resolve, "_read_bytes", bounded_read)
+    assert payload(entry, "fp8_e4m3") == codes + scales.tobytes()
+    assert payload(entry) == scales.repeat(128)[:columns].tobytes()
+
+
+def test_narrow_rows_bound_padded_allocations(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    values = np.arange(-512, 513, dtype="<f4").reshape(-1, 1)
+    path = checkpoint(
+        tmp_path / "narrow.safetensors", {"w": ("F32", values.shape, values.tobytes())}
+    )
+    entry = _entry(_load_checkpoint("Model", path), "w", _CheckpointConfig())
+    expected = codec._encode(values, "grp_ternary")[0].tobytes()
+    limit = 64 * 1024
+    grouped = codec._grouped
+
+    def bounded_groups(matrix: NDArray[np.float32], size: int) -> NDArray[np.float32]:
+        blocks = grouped(matrix, size)
+        assert blocks.nbytes <= limit
+        return blocks
+
+    monkeypatch.setattr(streaming, "_CHUNK_BYTES", limit)
+    monkeypatch.setattr(codec, "_grouped", bounded_groups)
+    assert payload(entry, "grp_ternary") == expected
 
 
 @pytest.mark.parametrize(
@@ -239,8 +301,6 @@ def test_native_integer_bit_preservation(
 def test_bounded_row_int8_and_block_layout(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    from redwood.compiler.weights import resolve
-
     entry = source()
     values = golden_values().reshape(32, 32)
     maximum = np.maximum(np.max(np.abs(values), axis=1), np.float32(1e-5))
@@ -250,7 +310,7 @@ def test_bounded_row_int8_and_block_layout(
     bits = (maximum / np.float32(127)).view(np.uint32)
     bf16 = ((bits + 0x7FFF + ((bits >> 16) & 1)) >> 16).astype("<u2").tobytes()
     expected = codes.tobytes() + bf16
-    monkeypatch.setattr(resolve, "_CHUNK_BYTES", 128)
+    monkeypatch.setattr(streaming, "_CHUNK_BYTES", 128)
     assert payload(entry, "row_int8") == expected
     wider = checkpoint(
         tmp_path / "wide.safetensors",
@@ -259,7 +319,7 @@ def test_bounded_row_int8_and_block_layout(
     wide_entry = _entry(
         _load_checkpoint("Model", wider), "projection", _CheckpointConfig()
     )
-    monkeypatch.setattr(resolve, "_CHUNK_BYTES", 8 * 1024**2)
+    monkeypatch.setattr(streaming, "_CHUNK_BYTES", 8 * 1024**2)
     chunks = list(
         resolve._encoded_chunks(wide_entry, "row_int8", {}, "row_int8_block32")
     )
@@ -423,8 +483,6 @@ def test_bitnet_detection_from_checkpoint_metadata(
 def test_nonfinite_native_quantization_fails_before_emitting_codes(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, target: str
 ) -> None:
-    from redwood.compiler.weights import resolve
-
     data = np.frombuffer(raw(source()), "<u2").copy()
     data[0] |= 0x7F80
     path = checkpoint(
@@ -432,7 +490,7 @@ def test_nonfinite_native_quantization_fails_before_emitting_codes(
         {"projection": ("BF16", (32, 32), data.tobytes())},
     )
     entry = _entry(_load_checkpoint("Model", path), "projection", _CheckpointConfig())
-    monkeypatch.setattr(resolve, "_CHUNK_BYTES", 128)
+    monkeypatch.setattr(streaming, "_CHUNK_BYTES", 128)
     with pytest.raises(ValueError, match="finite FP32"):
         payload(entry, target)
 

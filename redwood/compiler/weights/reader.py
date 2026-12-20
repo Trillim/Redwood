@@ -12,12 +12,12 @@ from pydantic import ConfigDict, JsonValue, TypeAdapter
 
 from .gguf import _load_gguf
 from .pytorch import _pytorch_sources
+from .streaming import _CHUNK_BYTES
 from .weights_dataclasses import _SOURCE_DTYPES, _Checkpoint, _WeightSource
 from .weights_pydantic_models import _CheckpointIndex, _TensorHeader
 
 _OBJECT = TypeAdapter(dict[str, JsonValue], config=ConfigDict(strict=True))
 _METADATA = TypeAdapter(dict[str, str], config=ConfigDict(strict=True))
-_CHUNK_BYTES = 8 * 1024**2
 _TORCH_SUFFIXES = {".pt", ".pth", ".bin"}
 
 
@@ -221,6 +221,8 @@ def _read_strided(fd: int, source: _WeightSource, start: int, size: int) -> byte
 def _read_bytes(source: _WeightSource, start: int, size: int) -> bytes:
     if start < 0 or size < 0 or start + size > source.size:
         raise ValueError(f"checkpoint slice exceeds tensor: {source.tensor}")
+    if size > _CHUNK_BYTES:
+        raise ValueError(f"checkpoint read exceeds chunk limit: {source.tensor}")
     _unchanged(source)
     if size == 0:
         return b""

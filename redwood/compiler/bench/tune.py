@@ -36,7 +36,6 @@ from ..passes.match import _shape_rewriter
 from ..passes.packing import _bind_packings, _packing_requirements, _weight_root
 from ..passes.passes_dataclasses import _KernelMatch, _MatchSet, _Selection
 from ..passes.select import _INTRINSICS, _anchors, _greedy, _specialization
-from ..weights.packing import _repack_row_int8
 from ..weights.weights_dataclasses import _WeightBinding, _WeightIndex
 from ..weights.weights_pydantic_models import _WeightManifest
 from .bench_dataclasses import (
@@ -267,19 +266,22 @@ def _fixture(
                 "benchmark weight needs a non-contiguous materialized transformation"
             )
         packing = candidate.packings.get(tensor, "canonical")
-        records = [
-            value
-            for value in state.manifest.entries.values()
-            if value.dtype == dtype
-            and (value.logical == binding.logical or binding.logical in value.aliases)
-        ]
-        if not records:
-            raise ValueError(
-                f"benchmark lacks real weight representation {binding.logical}:{dtype}"
-            )
         record = next(
-            (value for value in records if value.layout == packing), records[0]
+            (
+                value
+                for value in state.manifest.entries.values()
+                if value.dtype == dtype
+                and value.layout == packing
+                and (
+                    value.logical == binding.logical or binding.logical in value.aliases
+                )
+            ),
+            None,
         )
+        if record is None:
+            raise ValueError(
+                f"benchmark lacks real weight representation {binding.logical}:{dtype}:{packing}"
+            )
         if record.size < required:
             raise ValueError(
                 "real benchmark weight does not cover its native footprint"
@@ -287,15 +289,6 @@ def _fixture(
         payload: bytes | _BenchmarkInput = _BenchmarkInput(
             state.bundle, state.manifest.data_start + record.offset, record.size
         )
-        if record.layout != packing:
-            with state.bundle.open("rb") as stream:
-                stream.seek(state.manifest.data_start + record.offset)
-                packed_bytes = np.frombuffer(stream.read(record.size), dtype=np.uint8)
-            if dtype != "row_int8":
-                raise ValueError("benchmark cannot repack this logical dtype")
-            payload = _repack_row_int8(
-                packed_bytes, tuple(record.shape), record.layout, packing
-            ).tobytes()
         return payload, {
             "source": "weight",
             "logical": binding.logical,
