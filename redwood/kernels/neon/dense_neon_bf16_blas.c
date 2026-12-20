@@ -1659,26 +1659,10 @@ static RedwoodStatus grouped_project_impl(void *opaque, size_t index, size_t wor
     return t->context->is_cancelled(t->context->cancellation_context) ? REDWOOD_CANCELLED : REDWOOD_OK;
 }
 
-static RedwoodStatus blas_project_impl(void *opaque, size_t index, size_t worker) {
+static RedwoodStatus blas_project(void *opaque, size_t index, size_t worker) {
     const BlasTask *job = opaque;
     return job->row_reuse > 1 ? grouped_project_impl(opaque, index, worker) :
         ungrouped_project_impl(opaque, index, worker);
-}
-
-static RedwoodStatus blas_project(void *opaque, size_t index, size_t worker) {
-#ifdef __APPLE__
-    const BlasTask *job = opaque;
-    const RedwoodBlas *blas = redwood_blas(job->task.context);
-    if (blas->get_threading != NULL && blas->set_threading != NULL) {
-        unsigned previous = blas->get_threading();
-        if (previous != 1 && blas->set_threading(1) == 0) {
-            RedwoodStatus status = blas_project_impl(opaque, index, worker);
-            (void)blas->set_threading(previous);
-            return status;
-        }
-    }
-#endif
-    return blas_project_impl(opaque, index, worker);
 }
 
 #if defined(__APPLE__)
@@ -1689,12 +1673,6 @@ typedef struct {
     size_t row, rows, lanes;
     atomic_bool ordinary;
 } WideBf16Task;
-
-static bool default_fpcr(void) {
-    uint64_t fpcr;
-    __asm__ volatile("mrs %0, fpcr" : "=r"(fpcr));
-    return fpcr == 0;
-}
 
 static RedwoodStatus pack_wide_range(
     WideBf16Task *job, const void *input, uint32_t dtype, size_t first, size_t count, float *output
@@ -1836,7 +1814,7 @@ static RedwoodStatus run_shared_blas(void *opaque, size_t tile, size_t worker) {
     const RedwoodKernelContext *context = shared->job->task->context;
     pthread_mutex_lock(&shared->mutex);
     uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
-    if (!now || now >= shared->deadline || (tile == 0 && (!default_fpcr() || redwood_blas(context)->get_threading() != 0))) {
+    if (!now || now >= shared->deadline || (tile == 0 && redwood_blas(context)->get_threading() != 0)) {
         shared->declined = true;
     }
     if (++shared->arrived == shared->workers || shared->declined) {
@@ -1943,7 +1921,7 @@ static RedwoodStatus try_wide_bf16(const Task *task, float *scratch, bool *handl
     const Parameters *p = task->p;
     const RedwoodThreadPool *pool = task->context->thread_pool;
     size_t rows = wide_bf16_rows(p);
-    if (!rows || !default_fpcr()) {
+    if (!rows) {
         return REDWOOD_OK;
     }
     const RedwoodBlas *blas = redwood_blas(task->context);
@@ -2084,7 +2062,7 @@ REDWOOD_KERNEL RedwoodStatus redwood_neon_dense_bf16_blas(void *const *outputs, 
                 return status;
             }
         }
-        return pool->run(pool->context, lanes, blas_project, &job);
+        return redwood_run_blas(context, lanes, blas_project, &job);
     }
     size_t height = tile_rows(p, context->thread_pool->worker_count);
     size_t rows = p->m / height + (p->m % height != 0);

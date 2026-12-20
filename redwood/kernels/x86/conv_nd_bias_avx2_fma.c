@@ -71,12 +71,14 @@ typedef struct {
     const Task *task;
     WinogradLayout layout;
     float *weights, *inputs, *products, *padded;
+    size_t first_tile;
 } WinogradTask;
 
 static bool winograd_layout(const Parameters *p, WinogradLayout *w) {
     if (p->dimensions != 2 || p->groups != 1 ||
-        p->input_dtype != REDWOOD_FP32 || p->weight_dtype != REDWOOD_FP32 ||
-        p->bias_dtype != REDWOOD_FP32 || p->output_dtype != REDWOOD_FP32 ||
+        p->input_dtype != REDWOOD_FP32 || p->output_dtype != REDWOOD_FP32 ||
+        (p->weight_dtype != REDWOOD_FP32 && p->weight_dtype != REDWOOD_BF16) ||
+        p->bias_dtype != p->weight_dtype ||
         p->kernel[0] != 3 || p->kernel[1] != 3 ||
         p->stride[0] != 1 || p->stride[1] != 1 ||
         p->padding[0] != 1 || p->padding[1] != 1 ||
@@ -99,6 +101,11 @@ static bool winograd_layout(const Parameters *p, WinogradLayout *w) {
         return false;
     }
     w->tile_capacity = (w->tiles + 15) / 16 * 16;
+    // Keep small images in a single pass to avoid extra thread-pool barriers.
+    enum { TILE_BATCH = 512 };
+    if (w->tile_capacity > 2 * TILE_BATCH) {
+        w->tile_capacity = TILE_BATCH;
+    }
     w->input_channels = (p->channels + 7) / 8 * 8;
     w->output_channels = (p->outputs + 5) / 6 * 6;
     w->padded_height = w->tile_rows * 4 + 2;
@@ -269,7 +276,11 @@ static RedwoodStatus winograd_weights(void *opaque, size_t block, size_t worker)
                 }
                 continue;
             }
-            const float *source = (const float *)w->task->weight + (output * p->channels + input) * 9;
+            size_t base = (output * p->channels + input) * 9;
+            float source[9];
+            for (size_t j = 0; j < 9; ++j) {
+                source[j] = redwood_load(w->task->weight, base + j, p->weight_dtype).f;
+            }
             float rows[3][6];
             for (size_t row = 0; row < 3; ++row) {
                 winograd_weight_line(source[row * 3], source[row * 3 + 1], source[row * 3 + 2], rows[row]);
@@ -324,7 +335,7 @@ __attribute__((target("avx2,fma"))) static RedwoodStatus winograd_inputs(void *o
     for (size_t tile = first; tile < end; tile += 8) {
         int32_t indices[8];
         for (size_t lane = 0; lane < 8; ++lane) {
-            size_t t = tile + lane < l->tiles ? tile + lane : 0;
+            size_t t = tile + lane < l->tiles ? w->first_tile + tile + lane : 0;
             indices[lane] = (int32_t)((t / l->tile_columns * l->padded_width + t % l->tile_columns) * 4);
         }
         __m256i index = _mm256_loadu_si256((const __m256i *)indices);
@@ -436,7 +447,7 @@ __attribute__((target("avx2,fma"))) static RedwoodStatus winograd_outputs(void *
     if (w->task->context->is_cancelled(w->task->context->cancellation_context)) {
         return REDWOOD_CANCELLED;
     }
-    float bias = ((const float *)w->task->bias)[output];
+    float bias = redwood_load(w->task->bias, output, p->bias_dtype).f;
     float *destination = (float *)w->task->output + output * w->task->output_volume;
     for (size_t tile = first; tile < end; tile += 8) {
         __m256 rows[6][4];
@@ -461,7 +472,8 @@ __attribute__((target("avx2,fma"))) static RedwoodStatus winograd_outputs(void *
         }
         size_t lanes = end - tile < 8 ? end - tile : 8;
         for (size_t lane = 0; lane < lanes; ++lane) {
-            size_t y = (tile + lane) / l->tile_columns * 4, x = (tile + lane) % l->tile_columns * 4;
+            size_t image_tile = w->first_tile + tile + lane;
+            size_t y = image_tile / l->tile_columns * 4, x = image_tile % l->tile_columns * 4;
             for (size_t row = 0; row < 4 && y + row < p->output_shape[0]; ++row) {
                 for (size_t column = 0; column < 4 && x + column < p->output_shape[1]; ++column) {
                     destination[(y + row) * p->output_shape[1] + x + column] = values[row][column][lane];
@@ -473,17 +485,29 @@ __attribute__((target("avx2,fma"))) static RedwoodStatus winograd_outputs(void *
 }
 
 static RedwoodStatus winograd(const Task *task, void *scratch, const WinogradLayout *layout) {
-    WinogradTask w = {task, *layout, scratch, NULL, NULL, NULL};
+    WinogradTask w = {task, *layout, scratch, NULL, NULL, NULL, 0};
     w.inputs = w.weights + layout->weights;
     w.products = w.inputs + layout->inputs;
     w.padded = w.products + layout->products;
     const RedwoodThreadPool *pool = task->context->thread_pool;
-    size_t blocks = (layout->tile_capacity + 63) / 64;
     RedwoodStatus status = pool->run(pool->context, task->p->channels, winograd_pad, &w);
-    if (status == REDWOOD_OK) status = pool->run(pool->context, layout->output_channels / 6, winograd_weights, &w);
-    if (status == REDWOOD_OK) status = pool->run(pool->context, layout->input_channels * blocks, winograd_inputs, &w);
-    if (status == REDWOOD_OK) status = pool->run(pool->context, 36 * blocks, winograd_products, &w);
-    if (status == REDWOOD_OK) status = pool->run(pool->context, task->p->outputs * ((layout->tiles + 63) / 64), winograd_outputs, &w);
+    if (status == REDWOOD_OK) {
+        status = pool->run(pool->context, layout->output_channels / 6, winograd_weights, &w);
+    }
+    // Reuse the transformed panels across tile batches, keeping the padded image and filters.
+    for (; status == REDWOOD_OK && w.first_tile < layout->tiles; w.first_tile += layout->tile_capacity) {
+        size_t remaining = layout->tiles - w.first_tile;
+        w.layout.tiles = remaining < layout->tile_capacity ? remaining : layout->tile_capacity;
+        w.layout.tile_capacity = (w.layout.tiles + 15) / 16 * 16;
+        size_t blocks = (w.layout.tile_capacity + 63) / 64;
+        status = pool->run(pool->context, layout->input_channels * blocks, winograd_inputs, &w);
+        if (status == REDWOOD_OK) {
+            status = pool->run(pool->context, 36 * blocks, winograd_products, &w);
+        }
+        if (status == REDWOOD_OK) {
+            status = pool->run(pool->context, task->p->outputs * blocks, winograd_outputs, &w);
+        }
+    }
     return status;
 }
 
@@ -1072,6 +1096,8 @@ REDWOOD_KERNEL const char *redwood_x86_conv_nd_bias_fma_rdl(void) {
            "    for t in (o,c.inputs['bias']):\n"
            "        if t.dtype not in ('fp16','bf16','fp32') or (t.strides or _contiguous_strides(t.shape))!=_contiguous_strides(t.shape):\n"
            "            raise ValueError('convolution requires contiguous floating tensors')\n"
+           "    if n==2 and (k!=(3,3) or s!=(1,1) or p!=(1,1) or g!=1 or out.value<16):\n"
+           "        raise ValueError('2D FMA requires a Winograd convolution')\n"
            "    xs=x.strides or _contiguous_strides(x.shape)\n"
            "    os=o.strides or _contiguous_strides(o.shape)\n"
            "    return dict(output_channel_stride=os[0],output_strides=os[1:],channel_stride=xs[0],input_strides=xs[1:],dimensions=n,channels=x.shape[0],outputs=out,groups=g,input_shape=x.shape[1:],output_shape=o.shape[1:],kernel=k,stride=s,padding=p,dilation=d,output_padding=e,input_dtype=_DTYPE_IDS[x.dtype],weight_dtype=_DTYPE_IDS[w.dtype],output_dtype=_DTYPE_IDS[o.dtype],bias_dtype=_DTYPE_IDS[c.inputs['bias'].dtype])\n";

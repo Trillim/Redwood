@@ -1,0 +1,160 @@
+#include "common.h"
+#include <immintrin.h>
+
+typedef struct {
+    size_t channels, height, width, size;
+} Parameters;
+typedef struct {
+    const float *x, *w, *bias;
+    float *y;
+    const Parameters *p;
+    const RedwoodKernelContext *ctx;
+} Task;
+
+static RedwoodStatus requirements(const void *parameters, size_t *inputs, size_t *outputs, size_t *scratch) {
+    const Parameters *p = parameters;
+    inputs[0] = inputs[1] = inputs[2] = outputs[0] = *scratch = 0;
+    if (!p->channels || !p->width || !p->height || p->channels > 4096 || p->width > 1024 || p->height > 1024 ||
+        (p->size != 3 && p->size != 5)) {
+        return REDWOOD_ERROR;
+    }
+    inputs[0] = outputs[0] = p->channels * p->height * p->width * sizeof(float);
+    inputs[1] = p->channels * p->size * p->size * sizeof(float);
+    inputs[2] = p->channels * sizeof(float);
+    return REDWOOD_OK;
+}
+
+__attribute__((target("fma,avx512f"))) static RedwoodStatus compute(void *opaque, size_t ch, size_t worker) {
+    (void)worker;
+    const Task *t = opaque;
+    const size_t k = t->p->size, h = t->p->height, w = t->p->width;
+    const float *src = t->x + ch * h * w, *filter = t->w + ch * k * k;
+    float *dst = t->y + ch * h * w;
+    float padded[5][1028];
+    for (size_t y = 0; y < h + k - 1; ++y) {
+        if (!(y % 8) && t->ctx->is_cancelled(t->ctx->cancellation_context)) {
+            return REDWOOD_CANCELLED;
+        }
+        float *line = padded[y % k];
+        memset(line, 0, (w + k - 1) * sizeof(float));
+        if (y >= k / 2 && y - k / 2 < h) {
+            memcpy(line + k / 2, src + (y - k / 2) * w, w * sizeof(float));
+        }
+        if (y < k - 1) {
+            continue;
+        }
+        const float *rows[5] = {0};
+        for (size_t j = 0; j < k; ++j) {
+            rows[j] = padded[(y + 1 + j) % k];
+        }
+        for (size_t x = 0; x < w; x += 16) {
+            __mmask16 mask = w - x >= 16 ? 0xffff : (__mmask16)((1u << (w - x)) - 1);
+            __m512 sum = _mm512_set1_ps(t->bias[ch]);
+            for (size_t j = 0; j < k; ++j) {
+                for (size_t i = 0; i < k; ++i) {
+                    __m512 input = _mm512_maskz_loadu_ps(mask, rows[j] + x + i);
+                    sum = _mm512_fmadd_ps(input, _mm512_set1_ps(filter[j * k + i]), sum);
+                }
+            }
+            _mm512_mask_storeu_ps(dst + x, mask, sum);
+        }
+        dst += w;
+    }
+    return REDWOOD_OK;
+}
+
+REDWOOD_KERNEL RedwoodStatus redwood_x86_conv2d_depthwise_bias_avx512(void *const *outputs,
+                                                                      const void *const *inputs, void *scratch,
+                                                                      const void *parameters,
+                                                                      const RedwoodKernelContext *context) {
+    (void)scratch;
+    if (context->is_cancelled(context->cancellation_context)) {
+        return REDWOOD_CANCELLED;
+    }
+    Task t = {inputs[0], inputs[1], inputs[2], outputs[0], parameters, context};
+    const RedwoodThreadPool *pool = context->thread_pool;
+    return pool->run(pool->context, t.p->channels, compute, &t);
+}
+
+REDWOOD_KERNEL const char *redwood_x86_conv2d_depthwise_bias_avx512_rdl(void) {
+    return "from redwood.rdl import *\n"
+           "from redwood.compiler.kernels.bindings import _contiguous_strides\n"
+           "\n"
+           "\n"
+           "def pattern(\n"
+           "    x: Tensor,\n"
+           "    weight: Tensor,\n"
+           "    bias: Tensor,\n"
+           "    *,\n"
+           "    kernel: tuple[int, ...],\n"
+           "    stride=1,\n"
+           "    padding=0,\n"
+           "    dilation=1,\n"
+           "    groups: int = 1,\n"
+           ") -> tuple[Tensor, ...]:\n"
+           "    return (\n"
+           "        Conv(\n"
+           "            x,\n"
+           "            weight,\n"
+           "            bias=bias,\n"
+           "            kernel=kernel,\n"
+           "            stride=stride,\n"
+           "            padding=padding,\n"
+           "            dilation=dilation,\n"
+           "            groups=groups,\n"
+           "        ),\n"
+           "    )\n"
+           "\n"
+           "\n"
+           "def bind(c):\n"
+           "    x, w, b = (c.inputs[name] for name in ('x', 'weight', 'bias'))\n"
+           "    for v in (x, w, b, c.outputs[0]):\n"
+           "        if (\n"
+           "            v.dtype != 'fp32'\n"
+           "            or (v.strides or _contiguous_strides(v.shape)) != _contiguous_strides(v.shape)\n"
+           "            or any(d.op != 'const' for d in v.shape)\n"
+           "        ):\n"
+           "            raise ValueError('requires contiguous static CHW')\n"
+           "    k = c.attrs['kernel']\n"
+           "\n"
+           "    def pair(n, d):\n"
+           "        a = c.attrs.get(n, d)\n"
+           "        return (a, a) if isinstance(a, int) else a\n"
+           "\n"
+           "    if (\n"
+           "        k not in ((3, 3), (5, 5))\n"
+           "        or pair('stride', 1) != (1, 1)\n"
+           "        or pair('dilation', 1) != (1, 1)\n"
+           "        or pair('padding', 0) != (k[0] // 2,) * 2\n"
+           "        or len(x.shape) != 3\n"
+           "    ):\n"
+           "        raise ValueError('requires same-size depthwise convolution')\n"
+           "    ch, h, width = (d.value for d in x.shape)\n"
+           "    if (\n"
+           "        c.attrs.get('groups', 1) != ch\n"
+           "        or tuple(d.value for d in w.shape) != (ch, 1, *k)\n"
+           "        or b.shape != x.shape[:1]\n"
+           "        or c.outputs[0].shape != x.shape\n"
+           "        or ch > 4096\n"
+           "        or max(h, width) > 1024\n"
+           "    ):\n"
+           "        raise ValueError('invalid depthwise shape')\n"
+           "    return dict(channels=ch, height=h, width=width, size=k[0])\n";
+}
+
+REDWOOD_KERNEL const RedwoodParameterSchema *redwood_x86_conv2d_depthwise_bias_avx512_parameters(void) {
+    static const RedwoodParameter fields[] = {{"channels", "size_t", offsetof(Parameters, channels), NULL},
+                                              {"height", "size_t", offsetof(Parameters, height), NULL},
+                                              {"width", "size_t", offsetof(Parameters, width), NULL},
+                                              {"size", "size_t", offsetof(Parameters, size), NULL}};
+    static const size_t inputs[] = {4, 4, 4}, outputs[] = {4};
+    static const RedwoodParameterSchema schema = {
+        sizeof(Parameters), REDWOOD_ALIGNOF(Parameters), 4, fields, 3, 1, requirements, NULL, inputs, outputs, 1};
+    return &schema;
+}
+
+REDWOOD_KERNEL const RedwoodCapabilities *redwood_x86_conv2d_depthwise_bias_avx512_capabilities(void) {
+    static const RedwoodCapabilities caps = {REDWOOD_KERNEL_ABI_VERSION,
+                                             REDWOOD_CAP_X86_AVX512F | REDWOOD_CAP_X86_FMA};
+    return &caps;
+}

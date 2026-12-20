@@ -23,7 +23,7 @@ from ...rdl.core.graph import Graph
 from ...rdl.core.operator import _Operator
 from ..compiler_dataclasses import _ShapeExpression
 from ..kernels.bindings import _DTYPE_IDS
-from ..kernels.native import _SOFTWARE_CAPABILITIES
+from ..kernels.native import _CAPABILITY_FLAGS, _SOFTWARE_CAPABILITIES
 from .passes_dataclasses import _KernelMatch, _MatchSet, _Selection
 from .walk import _ordered_operators
 
@@ -93,9 +93,10 @@ def _wide_linear_blas(candidate: _KernelMatch) -> bool:
     return params.get("a_dtype") == fp32 or (bf16_input and m * k <= 8 * 1024 * 1024)
 
 
-def _specialization(candidate: _KernelMatch) -> tuple[int, int, int, int, int]:
+def _specialization(candidate: _KernelMatch) -> tuple[int, int, int, int, int, int]:
     kernel = candidate.kernel
     hardware = kernel.capabilities & 0xFFFFFFFF
+    avx512 = kernel.backend == "x86" and bool(hardware & _CAPABILITY_FLAGS["x86"]["avx512f"])
     blas = kernel.capabilities & (
         _SOFTWARE_CAPABILITIES["openblas"] | _SOFTWARE_CAPABILITIES["accelerate"]
     )
@@ -119,6 +120,7 @@ def _specialization(candidate: _KernelMatch) -> tuple[int, int, int, int, int]:
         hardware.bit_count(),
         -varying_dtypes,
         (kernel.capabilities >> 32).bit_count(),
+        int(avx512),
     )
 
 

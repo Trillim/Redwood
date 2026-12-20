@@ -159,6 +159,9 @@ REDWOOD_KERNEL RedwoodStatus redwood_scalar_select(
     void *const *outputs, const void *const *inputs, void *scratch,
     const void *parameters, const RedwoodKernelContext *context
 ) {
+    if (context->is_cancelled(context->cancellation_context)) {
+        return REDWOOD_CANCELLED;
+    }
     (void)scratch;
     const RedwoodSelectParameters *p = (const RedwoodSelectParameters *)parameters;
     RedwoodSelectionTask task = {outputs[0], inputs, p, context, 0, 0};

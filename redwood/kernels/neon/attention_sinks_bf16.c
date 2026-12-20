@@ -360,12 +360,6 @@ static RedwoodStatus apply_values(const Task *task, const uint16_t *v, const flo
     return REDWOOD_OK;
 }
 
-static bool default_fpcr(void) {
-    uint64_t fpcr;
-    __asm__ volatile("mrs %0, fpcr" : "=r"(fpcr));
-    return fpcr == 0;
-}
-
 static RedwoodStatus attention(void *opaque, size_t index, size_t worker) {
     (void)worker;
     const Task *task = opaque;
@@ -489,7 +483,7 @@ static RedwoodStatus grouped_values(const Task *task, const uint16_t *values, fl
     /* NaN payload choice can depend on how the compiler orders FMA operands. */
     uint32x4_t magnitude = vdupq_n_u32(0);
     const uint32x4_t absolute = vdupq_n_u32(0x7fffffff);
-    bool ordinary = default_fpcr();
+    bool ordinary = true;
     for (size_t head = 0; head < 4; ++head) {
         size_t key = 0;
         for (; p->length - key >= 4; key += 4) {
@@ -551,7 +545,6 @@ static RedwoodStatus grouped_attention_rows(void *opaque, size_t index, size_t w
     const Parameters *p = task->p;
     float storage[4][GROUPED_KEYS];
     float *scores[4] = {storage[0], storage[1], storage[2], storage[3]};
-    bool ordinary = default_fpcr();
     size_t group = p->heads / p->kv_heads;
     size_t work = p->heads / 4 * task->tiles;
     size_t slots = work < MAX_TASKS ? work : MAX_TASKS;
@@ -572,7 +565,7 @@ static RedwoodStatus grouped_attention_rows(void *opaque, size_t index, size_t w
             size_t begin = p->windowed && position >= 0 && (size_t)position + 1 > p->window ?
                 (size_t)position + 1 - p->window : 0;
             const uint16_t *q = task->q + first_head * p->q_strides[0] + row * p->q_strides[1];
-            RedwoodStatus grouped = ordinary ? grouped_scores(task, q, k, begin, end, scale, scores) : REDWOOD_ERROR;
+            RedwoodStatus grouped = grouped_scores(task, q, k, begin, end, scale, scores);
             if (grouped == REDWOOD_CANCELLED) {
                 return grouped;
             }

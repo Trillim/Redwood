@@ -1,5 +1,4 @@
 #include "common.h"
-#include <fenv.h>
 #include <math.h>
 
 #if defined(__clang__)
@@ -61,10 +60,6 @@ static inline RedwoodStatus packed_activation_row(void *opaque, size_t row, size
     size_t group = a->width / a->groups;
     float *scales = a->scales + row * a->groups;
     int8_t *codes = a->codes + row * a->width;
-    if (fegetround() != FE_TONEAREST) {
-        scales[0] = NAN;
-        return REDWOOD_OK;
-    }
     for (size_t g = 0; g < a->groups; ++g) {
         if (g % 4 == 0 && a->context->is_cancelled(a->context->cancellation_context)) {
             return REDWOOD_CANCELLED;
@@ -330,7 +325,7 @@ static RedwoodStatus run(const Task *task, void *workspace) {
     size_t group = 32;
     if (workspace != NULL && (task->tokens == 1 || task->tokens >= PACKED_ACTIVATION_TILE) &&
         task->width >= group && task->width <= 65536 && task->width % group == 0 &&
-        task->outputs >= 16 && fegetround() == FE_TONEAREST) {
+        task->outputs >= 16) {
         size_t row_groups = task->width / group;
         size_t row_bytes = task->width + row_groups * sizeof(float);
         size_t space = packed_activation_space(task->tokens, task->width, task->outputs);

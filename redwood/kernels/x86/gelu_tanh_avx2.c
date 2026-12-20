@@ -267,8 +267,7 @@ REDWOOD_KERNEL RedwoodStatus redwood_x86_gelu_tanh_avx2(
     }
     Task task = {outputs[0], inputs[0], p, context, NULL};
     size_t tiles = p->count / 1024 + (p->count % 1024 != 0);
-    if (p->input_dtype == REDWOOD_BF16 && p->output_dtype == REDWOOD_FP32 && p->count >= 256 * 1024 &&
-        (_mm_getcsr() & 0xffc0) == 0x1f80) {
+    if (p->input_dtype == REDWOOD_BF16 && p->output_dtype == REDWOOD_FP32 && p->count >= 256 * 1024) {
         return lookup_tiles(&task, tiles);
     }
     if (tiles == 1) {

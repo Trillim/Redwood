@@ -1844,12 +1844,6 @@ static inline int32x4_t routed_dot(int32x4_t sum, int8x16_t a, int8x16_t b) {
     return sum;
 }
 
-static inline bool routed_matmul_default_fpcr(void) {
-    uint64_t fpcr;
-    __asm__ volatile("mrs %0, fpcr" : "=r"(fpcr));
-    return fpcr == 0;
-}
-
 static inline int8x16_t quantize_16(float32x4x4_t x, float inverse) {
     int32x4_t q0 = vcvtnq_s32_f32(vmulq_n_f32(x.val[0], inverse));
     int32x4_t q1 = vcvtnq_s32_f32(vmulq_n_f32(x.val[1], inverse));
@@ -2070,7 +2064,7 @@ static RedwoodStatus routed_matmul_project(void *opaque, size_t tile, size_t wor
         return status;
     }
 
-    if (!bounded && task->doubled_columns && routed_matmul_default_fpcr()) {
+    if (!bounded && task->doubled_columns) {
         /* An exceptional scale only disables Q8 for its original narrower tile. */
         size_t columns = task->columns / 2;
         for (size_t column = first; column < end; column += columns) {
@@ -2090,7 +2084,7 @@ static RedwoodStatus routed_matmul_project(void *opaque, size_t tile, size_t wor
         }
         return REDWOOD_OK;
     }
-    if (task->quantized != NULL && bounded && routed_matmul_default_fpcr()) {
+    if (task->quantized != NULL && bounded) {
         if (p->tokens == 1 && count == 1 && p->n % 4 == 0) {
             return project_int8_decode(task, expert, first, end, slots[0]);
         }
@@ -2142,9 +2136,8 @@ static RedwoodStatus routed_matmul_prefill(void *opaque, size_t tile, size_t wor
         return status;
     }
 
-    bool quantized = routed_matmul_default_fpcr();
     /* Keep exceptional scales on the same fallback tiles as the narrow path. */
-    bool split = quantized && !bounded && task->doubled_columns && end - first > task->columns / 2;
+    bool split = !bounded && task->doubled_columns && end - first > task->columns / 2;
     size_t columns = split ? task->columns / 2 : end - first;
     for (size_t column = first; column < end; column += columns) {
         size_t limit = end - column < columns ? end : column + columns;
@@ -2154,12 +2147,11 @@ static RedwoodStatus routed_matmul_prefill(void *opaque, size_t tile, size_t wor
                 return status;
             }
         }
-        bool use_q8 = quantized && bounded;
-        size_t step = use_q8 ? Q8_ROUTES_PER_TILE : ROUTES_PER_TILE;
+        size_t step = bounded ? Q8_ROUTES_PER_TILE : ROUTES_PER_TILE;
         for (size_t row = offset; row < end_slot; row += step) {
             size_t count = end_slot - row < step ? end_slot - row : step;
             const size_t *slots = task->slots + row;
-            status = use_q8 ? project_prefill_int8(task, expert, column, limit, slots, count)
+            status = bounded ? project_prefill_int8(task, expert, column, limit, slots, count)
                             : project_routed_fp32(task, expert, column, limit, slots, count);
             if (status != REDWOOD_OK) {
                 return status;
@@ -2252,7 +2244,7 @@ static RedwoodStatus routed_matmul_run(
     const uint8_t *codes = inputs[1];
     const uint8_t *scales = codes + p->experts * p->n * (p->k / 32) * 16;
     RoutedMatmulTask task = {outputs[0], inputs[0], codes, scales, p, context, offsets, tiles, slots, columns, column_tiles, NULL, false};
-    if (p->n >= 16 && p->k <= Q8_MAX_WIDTH && routed_matmul_default_fpcr()) {
+    if (p->n >= 16 && p->k <= Q8_MAX_WIDTH) {
         bool handled = false;
         status = try_routed_int8(&task, (RoutedQ8 *)(slots + p->tokens * p->routes), &handled);
         if (status != REDWOOD_OK || handled) {
@@ -2399,12 +2391,6 @@ static RedwoodStatus apply(void *opaque, size_t row, size_t worker) {
     return REDWOOD_OK;
 }
 
-static inline bool interleaved_clipped_swiglu_default_fpcr(void) {
-    uint64_t fpcr;
-    __asm__ volatile("mrs %0, fpcr" : "=r"(fpcr));
-    return fpcr == 0;
-}
-
 static RedwoodStatus interleaved_clipped_swiglu_run(
     void *const *outputs, const void *const *inputs, void *scratch,
     const void *parameters, const RedwoodKernelContext *context
@@ -2419,7 +2405,7 @@ static RedwoodStatus interleaved_clipped_swiglu_run(
     }
     InterleavedClippedSwigluTask task = {outputs[0], inputs[0], p, context};
     bool decode_parallel = p->rows == 4 && p->width >= 2048 &&
-        context->thread_pool->worker_count >= 4 && interleaved_clipped_swiglu_default_fpcr();
+        context->thread_pool->worker_count >= 4;
     if (decode_parallel || (p->rows > 4 && p->rows > 16384 / p->width)) {
         return context->thread_pool->run(context->thread_pool->context, p->rows, apply, &task);
     }

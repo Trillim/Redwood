@@ -375,7 +375,7 @@ REDWOOD_KERNEL RedwoodStatus redwood_x86_linear_bf16_blas_avx2_amd(
     if (prefill_shape(p)) {
         size_t reserved = scratch_lanes(p);
         task.lanes = workers && workers < reserved ? workers : reserved;
-        return pool->run(pool->context, task.lanes, prefill, &task);
+        return redwood_run_blas(context, task.lanes, prefill, &task);
     }
     if (p->rows == 1 && p->width >= 8 && p->width <= 1536 && pool->worker_count) {
         size_t share = ceil_div(p->columns, pool->worker_count);

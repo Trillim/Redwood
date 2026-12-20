@@ -109,6 +109,8 @@ Declare every feature the implementation can use. For example, put a Metal 3.0 k
 
 The compiler checks `(required & available) == required` before matching a kernel. The worker validates the selected kernel's requirements when loading the model. ABI v1 keeps the device capability mask out of the kernel execution context.
 
+Declare only the capabilities the implementation needs. Never add a bit to raise selection priority. A new capability requires matching definitions in `redwood/kernels/common.h` and `redwood/compiler/kernels/native.py`, plus detection in the relevant backend. Use the same bit for a given feature on every platform that supports that backend.
+
 Metadata functions and memory callbacks must run on the baseline architecture. Apply target attributes only to computation functions. Scalar kernels use portable code without explicit SIMD.
 
 ## CPU library functions
@@ -120,13 +122,15 @@ Declare `REDWOOD_CAP_PLATFORM_BLAS` for portable BLAS calls or `REDWOOD_CAP_ACCE
 | Table field | Library function | Availability |
 | --- | --- | --- |
 | `sgemm` | `cblas_sgemm` for FP32 matrix multiplication | Guaranteed when the declared BLAS provider is available |
-| `get_threading` | `BLASGetThreading` | Optional on Accelerate |
+| `get_threading` | `BLASGetThreading` or a single-thread check using `openblas_get_num_threads` | Optional on Accelerate and OpenBLAS |
 | `set_threading` | `BLASSetThreading` | Optional on Accelerate |
 | `vector_exp` | `vvexpf` for elementwise exponentials | Optional on Accelerate |
 | `matmul_workspace` | `BNNSMatMulWorkspaceSize` | Optional on Accelerate |
 | `matmul` | `BNNSMatMul` | Optional on Accelerate |
 
 Call `sgemm` directly. Optional pointers are `NULL` when the provider lacks that function. Check every pointer a path needs and provide a fallback. For example, check both threading callbacks before changing a setting you need to restore. Cast the BNNS pointers to their SDK signatures before calling them.
+
+Use `redwood_run_blas(context, count, task, data)` for independent tasks that call BLAS. It temporarily selects single-threaded Accelerate on each worker and restores the previous mode when the task returns. With single-threaded OpenBLAS it uses the pool directly. If BLAS can use multiple threads and lacks per-thread controls, or its mode is unknown, the caller runs the tasks sequentially. Redwood leaves process-wide OpenBLAS settings unchanged.
 
 ### Exposing another function
 

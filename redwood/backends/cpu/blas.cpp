@@ -57,17 +57,26 @@ RedwoodBlasProvider load_blas() {
         }
         uint64_t capabilities = REDWOOD_CAP_PLATFORM_BLAS;
 #ifdef __APPLE__
-        api.get_threading = lookup<decltype(api.get_threading)>(library, "BLASGetThreading");
         api.set_threading = lookup<decltype(api.set_threading)>(library, "BLASSetThreading");
+        if (api.set_threading) {
+            api.get_threading = lookup<decltype(api.get_threading)>(library, "BLASGetThreading");
+        }
         api.vector_exp = lookup<decltype(api.vector_exp)>(library, "vvexpf");
         api.matmul_workspace = lookup<decltype(api.matmul_workspace)>(library, "BNNSMatMulWorkspaceSize");
         api.matmul = lookup<decltype(api.matmul)>(library, "BNNSMatMul");
-#elif defined(__x86_64__) || defined(__i386__)
+#else
+        // OpenBLAS configuration is process-wide. Never change it from a pool task.
+        static const auto threads = lookup<int (*)()>(library, "openblas_get_num_threads");
+        if (threads) {
+            api.get_threading = []() -> unsigned { return threads() == 1 ? 1 : 0; };
+        }
+#if defined(__x86_64__) || defined(__i386__)
         const auto core_name = lookup<const char *(*)()>(library, "openblas_get_corename");
         const char *core = core_name ? core_name() : nullptr;
         if (core && (std::strcmp(core, "Haswell") == 0 || std::strcmp(core, "Zen") == 0)) {
             capabilities |= REDWOOD_CAP_OPENBLAS_PACKED;
         }
+#endif
 #endif
         // Keep the selected library loaded for the lifetime of the worker.
         return {api, capabilities};

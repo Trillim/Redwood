@@ -38,12 +38,6 @@ FHM static inline float32x4_t fhm_high(float32x4_t sum, float16x8_t a, float16x8
 }
 #endif
 
-static bool fhm_default_fpcr(void) {
-    uint64_t fpcr;
-    __asm__ volatile("mrs %0, fpcr" : "=r"(fpcr));
-    return fpcr == 0;
-}
-
 typedef struct {
     size_t tokens, width, outputs;
     uint32_t input_dtype, weight_dtype, output_dtype;
@@ -771,9 +765,6 @@ FHM static RedwoodStatus project_fhm_int4(void *opaque, size_t tile, size_t work
     FhmTask *fhm = opaque;
     const LinearTask *task = &fhm->projection;
     const LinearParameters *p = task->p;
-    if (!fhm_default_fpcr()) {
-        return project_factored_int4(&fhm->projection, tile, worker);
-    }
     size_t first = tile * task->columns;
     size_t end = p->outputs - first < task->columns ? p->outputs : first + task->columns;
     size_t groups = p->width / 32;
@@ -829,9 +820,6 @@ FHM static RedwoodStatus project_fhm_int4(void *opaque, size_t tile, size_t work
 
 static __attribute__((noinline)) RedwoodStatus run_fhm_int4(const LinearTask *task, size_t tiles, bool *handled) {
     *handled = false;
-    if (!fhm_default_fpcr()) {
-        return REDWOOD_OK;
-    }
     /* Widening FMA uses the half-width activations only after a bit-exact round trip. */
     uint16_t input[MAX_FHM_WIDTH];
     FhmTask fhm = {*task, task->input};
@@ -1028,10 +1016,6 @@ static RedwoodStatus NAME(void *opaque, size_t tile, size_t worker) { \
     if (!atomic_load_explicit(&job->ordinary, memory_order_relaxed)) { \
         return REDWOOD_OK; \
     } \
-    if (!fhm_default_fpcr()) { \
-        atomic_store_explicit(&job->ordinary, false, memory_order_relaxed); \
-        return REDWOOD_OK; \
-    } \
     unsigned previous = job->blas->get_threading(); \
     if (previous != 1 && job->blas->set_threading(1) != 0) { \
         atomic_store_explicit(&job->ordinary, false, memory_order_relaxed); \
@@ -1105,7 +1089,7 @@ static RedwoodStatus try_packed_prefill(const LinearTask *task, bool *handled) {
     }
     RedwoodTask operation = packed_prefill_operation(p->weight_dtype);
     const RedwoodBlas *blas = redwood_blas(task->context);
-    if (operation == NULL || !fhm_default_fpcr() || blas->get_threading == NULL || blas->set_threading == NULL) {
+    if (operation == NULL || blas->get_threading == NULL || blas->set_threading == NULL) {
         return REDWOOD_OK;
     }
     size_t columns = p->outputs / pool->worker_count / 16 * 16;
@@ -1768,7 +1752,7 @@ static __attribute__((noinline)) RedwoodStatus try_int8_projection(
     }
     if (p->output_dtype != REDWOOD_FP32 || p->width < 32 ||
         p->width > INT8_ACTIVATION_MAX_WIDTH || p->outputs < 16 ||
-        !redwood_float(p->input_dtype) || !fhm_default_fpcr()) {
+        !redwood_float(p->input_dtype)) {
         return REDWOOD_OK;
     }
     const size_t width = p->weight_dtype == REDWOOD_DUBGRP_INT6 ? 256 : 32;
@@ -2297,7 +2281,7 @@ static RedwoodStatus project_hidden(void *opaque, size_t tile, size_t worker) {
         return status;
     }
     bool factored = up_bounded && gate_bounded;
-    bool fhm = factored && task->half != NULL && fhm_default_fpcr();
+    bool fhm = factored && task->half != NULL;
     float up[MAX_TILE], gate[MAX_TILE];
     for (size_t column = 0; column < count; column += 2) {
         if (task->context->is_cancelled(task->context->cancellation_context)) {
@@ -2408,8 +2392,7 @@ REDWOOD_KERNEL RedwoodStatus redwood_neon_packed_gelu_ffn_dotprod_fhm(
         columns = columns < 16 ? 16 : columns > MAX_TILE ? MAX_TILE : columns / 4 * 4;
         size_t tiles = p->hidden / columns + (p->hidden % columns != 0);
         Task task = {hidden, inputs[0], inputs[1], inputs[2], p, context, columns, NULL};
-        RedwoodStatus status = p->width <= MAX_FHM_WIDTH && p->hidden >= 1152 &&
-            fhm_default_fpcr()
+        RedwoodStatus status = p->width <= MAX_FHM_WIDTH && p->hidden >= 1152
             ? run_hidden_fhm(&task, tiles) : run_hidden(&task, tiles);
         if (status != REDWOOD_OK) {
             return status;

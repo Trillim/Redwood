@@ -250,12 +250,8 @@ REDWOOD_KERNEL RedwoodStatus redwood_neon_silu_mul(void *const *outputs, const v
 #if defined(__APPLE__)
     if (p->input_dtype == REDWOOD_BF16 && p->count >= 256 &&
         (((uintptr_t)task.gate | (uintptr_t)task.up | (uintptr_t)task.output) & 3) == 0) {
-        uint64_t fpcr;
-        __asm__ volatile("mrs %0, fpcr" : "=r"(fpcr));
-        if (fpcr == 0) {
-            pthread_once(&silu_once, initialize_silu);
-            multiply = multiply_bf16;
-        }
+        pthread_once(&silu_once, initialize_silu);
+        multiply = multiply_bf16;
     }
 #endif
     size_t tiles = p->count / 4096 + (p->count % 4096 != 0);

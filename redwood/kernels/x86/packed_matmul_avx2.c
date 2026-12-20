@@ -1,5 +1,4 @@
 #include "common.h"
-#include <fenv.h>
 #include <immintrin.h>
 #include <math.h>
 
@@ -150,10 +149,6 @@ REDWOOD_AVX2 static inline RedwoodStatus packed_activation_row(void *opaque, siz
     size_t group = a->width / a->groups;
     float *scales = a->scales + row * a->groups;
     int8_t *codes = a->codes + row * a->width;
-    if (fegetround() != FE_TONEAREST) {
-        scales[0] = NAN;
-        return REDWOOD_OK;
-    }
     const RedwoodMatmulParameters *p = a->p;
     size_t input_row = a->first_row + row;
     size_t offset = redwood_offset(input_row / p->m, p->rank, p->batch_shape, p->a_batch_strides) +
@@ -191,8 +186,7 @@ REDWOOD_AVX2 static inline RedwoodStatus packed_activation_prepare(
 ) {
     size_t width = p->k;
     size_t group = packed_activation_group(p->b_dtype);
-    if (scratch == NULL || !group || width < group || width > 65536 || width % group || p->n < 16 ||
-        fegetround() != FE_TONEAREST) {
+    if (scratch == NULL || !group || width < group || width > 65536 || width % group || p->n < 16) {
         return REDWOOD_OK;
     }
     size_t groups = width / group;
@@ -793,8 +787,7 @@ REDWOOD_AVX2 REDWOOD_KERNEL RedwoodStatus redwood_x86_block_matmul(
     size_t panel_tiles = row_tiles;
     size_t group = packed_activation_group(p->b_dtype);
     if (p->a_col_stride == 1 && p->out_dtype == REDWOOD_FP32 && scratch != NULL && group != 0 &&
-        p->k >= group && p->k <= 65536 && p->k % group == 0 && p->n >= 16 &&
-        fegetround() == FE_TONEAREST) {
+        p->k >= group && p->k <= 65536 && p->k % group == 0 && p->n >= 16) {
         size_t capacity = PACKED_ACTIVATION_MAX_BYTES / (p->k / group * sizeof(float) + p->k);
         if (p->batches * p->m > capacity) {
             panel_tiles = capacity / PACKED_ACTIVATION_TILE;

@@ -1,5 +1,4 @@
 #include "common.h"
-#include <fenv.h>
 #include <immintrin.h>
 
 #if defined(__clang__)
@@ -180,10 +179,6 @@ AVX2 static inline __m128 dot4(WeightPair w0, WeightPair w1, WeightPair w2, Weig
     return _mm_add_ps(_mm256_castps256_ps128(scaled), _mm256_extractf128_ps(scaled, 1));
 }
 
-static bool default_floating_point(void) {
-    return (_mm_getcsr() & 0xe040) == 0 && fegetround() == FE_TONEAREST;
-}
-
 static bool quantize_q8_group(const void *data, size_t offset, uint32_t dtype, RoutedQ8Pair *output, size_t half) {
     float values[Q8_GROUP];
     if (!load_activation(data, offset, dtype, values)) {
@@ -330,7 +325,7 @@ static RedwoodStatus project(void *opaque, size_t tile, size_t worker) {
     size_t groups = p->k / 32;
     size_t first = tile % task->tiles * task->columns;
     size_t end = p->n - first < task->columns ? p->n : first + task->columns;
-    if (task->quantized != NULL && default_floating_point()) {
+    if (task->quantized != NULL) {
         const uint8_t *scales = task->scales + (expert * p->n + first) * groups;
         bool bounded;
         RedwoodStatus status = check_int8_scales(scales, (end - first) * groups, context, &bounded);
@@ -401,19 +396,17 @@ static RedwoodStatus project_expert(void *opaque, size_t tile, size_t worker) {
     const ExpertTile *batch = grouped->batches + tile / task->tiles;
     const size_t *items = grouped->items + batch->first;
     size_t column_tile = tile % task->tiles;
-    if (default_floating_point()) {
-        size_t first = column_tile * task->columns;
-        size_t end = p->n - first < task->columns ? p->n : first + task->columns;
-        size_t groups = p->k / Q8_GROUP;
-        const uint8_t *scales = task->scales + (batch->expert * p->n + first) * groups;
-        bool bounded;
-        RedwoodStatus status = check_int8_scales(scales, (end - first) * groups, task->context, &bounded);
-        if (status != REDWOOD_OK) {
-            return status;
-        }
-        if (bounded) {
-            return project_int8(task, items, batch->count, batch->expert, first, end);
-        }
+    size_t first = column_tile * task->columns;
+    size_t end = p->n - first < task->columns ? p->n : first + task->columns;
+    size_t groups = p->k / Q8_GROUP;
+    const uint8_t *scales = task->scales + (batch->expert * p->n + first) * groups;
+    bool bounded;
+    RedwoodStatus status = check_int8_scales(scales, (end - first) * groups, task->context, &bounded);
+    if (status != REDWOOD_OK) {
+        return status;
+    }
+    if (bounded) {
+        return project_int8(task, items, batch->count, batch->expert, first, end);
     }
     for (size_t row = 0; row < batch->count; ++row) {
         RedwoodStatus status = project(task, items[row] * task->tiles + column_tile, worker);
@@ -536,12 +529,10 @@ static inline RedwoodStatus routed_matmul(
     const uint8_t *scales = weight + p->experts * p->n * (p->k / 32) * 16;
     RoutedTask task = {output, activation, weight, scales, indices, p, context, columns, tiles, NULL};
     size_t tasks = items * tiles;
-    if (default_floating_point()) {
-        bool handled = false;
-        RedwoodStatus status = try_routed_int8(&task, tasks, scratch, &handled);
-        if (status != REDWOOD_OK || handled) {
-            return status;
-        }
+    bool handled = false;
+    RedwoodStatus status = try_routed_int8(&task, tasks, scratch, &handled);
+    if (status != REDWOOD_OK || handled) {
+        return status;
     }
     return run_tiles(&task, tasks);
 }

@@ -1,6 +1,5 @@
 
 #include "common.h"
-#include <fenv.h>
 #include <immintrin.h>
 #include <math.h>
 
@@ -215,10 +214,6 @@ REDWOOD_AVX2 static inline RedwoodStatus packed_activation_row(void *opaque, siz
     size_t row_start = (a->first_row + row) * a->width;
     float *scales = a->scales + row * a->groups;
     int8_t *codes = a->codes + row * a->width;
-    if (fegetround() != FE_TONEAREST) {
-        scales[0] = NAN;
-        return REDWOOD_OK;
-    }
     for (size_t g = 0; g < a->groups; ++g) {
         if (g % 4 == 0 && a->context->is_cancelled(a->context->cancellation_context)) {
             return REDWOOD_CANCELLED;
@@ -252,8 +247,7 @@ REDWOOD_AVX2 static inline RedwoodStatus packed_activation_prepare(
 ) {
     *a = (PackedActivation){0};
     size_t group = packed_activation_group(weight_dtype);
-    if (scratch == NULL || !group || width < group || width > 65536 || width % group || columns < 16 ||
-        fegetround() != FE_TONEAREST) {
+    if (scratch == NULL || !group || width < group || width > 65536 || width % group || columns < 16) {
         return REDWOOD_OK;
     }
     size_t groups = width / group;

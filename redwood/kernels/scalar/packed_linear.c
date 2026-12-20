@@ -1,5 +1,4 @@
 #include "common.h"
-#include <fenv.h>
 #include <math.h>
 
 #if defined(__clang__)
@@ -84,10 +83,6 @@ static inline RedwoodStatus packed_activation_row(void *opaque, size_t row, size
     size_t group = a->width / a->groups;
     float *scales = a->scales + row * a->groups;
     int8_t *codes = a->codes + row * a->width;
-    if (fegetround() != FE_TONEAREST) {
-        scales[0] = NAN;
-        return REDWOOD_OK;
-    }
     for (size_t g = 0; g < a->groups; ++g) {
         if (g % 4 == 0 && a->context->is_cancelled(a->context->cancellation_context)) {
             return REDWOOD_CANCELLED;
@@ -120,8 +115,7 @@ static inline RedwoodStatus packed_activation_prepare(
     size_t rows, size_t width, size_t stride, size_t columns, const RedwoodKernelContext *context, void *scratch
 ) {
     size_t group = packed_activation_group(weight_dtype);
-    if (scratch == NULL || !group || !rows || width < group || width > 65536 || width % group || columns < 16 ||
-        fegetround() != FE_TONEAREST) {
+    if (scratch == NULL || !group || !rows || width < group || width > 65536 || width % group || columns < 16) {
         return REDWOOD_OK;
     }
     size_t groups = width / group;
@@ -592,8 +586,7 @@ REDWOOD_KERNEL RedwoodStatus redwood_scalar_block_linear(
     size_t capacity = p->tokens;
     size_t group = packed_activation_group(p->weight_dtype);
     if (p->output_dtype == REDWOOD_FP32 && scratch != NULL && group != 0 &&
-        p->width >= group && p->width <= 65536 && p->width % group == 0 && p->outputs >= 16 &&
-        fegetround() == FE_TONEAREST) {
+        p->width >= group && p->width <= 65536 && p->width % group == 0 && p->outputs >= 16) {
         capacity = PACKED_ACTIVATION_MAX_BYTES / (p->width / group * sizeof(float) + p->width);
         if (capacity < p->tokens) {
             capacity = capacity / PACKED_ACTIVATION_TILE * PACKED_ACTIVATION_TILE;

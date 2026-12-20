@@ -515,32 +515,13 @@ static RedwoodStatus project_wide(const BlasTask *job, size_t lane) {
     return task->context->is_cancelled(task->context->cancellation_context) ? REDWOOD_CANCELLED : REDWOOD_OK;
 }
 
-static RedwoodStatus project_impl(void *opaque, size_t index, size_t worker) {
+static RedwoodStatus project(void *opaque, size_t index, size_t worker) {
     const BlasTask *job = opaque;
     if (wide_projection(job->task.p)) {
         return project_wide(job, index);
     }
     return job->row_reuse > 1 ? grouped_project_impl(opaque, index, worker) :
         ungrouped_project_impl(opaque, index, worker);
-}
-
-static RedwoodStatus project(void *opaque, size_t index, size_t worker) {
-#ifdef __APPLE__
-    const BlasTask *job = opaque;
-    const RedwoodBlas *blas = redwood_blas(job->task.context);
-    if (blas->get_threading != NULL && blas->set_threading != NULL) {
-        unsigned previous = blas->get_threading();
-        if (previous != 1) {
-            if (blas->set_threading(1) != 0) {
-                return REDWOOD_ERROR;
-            }
-            RedwoodStatus status = project_impl(opaque, index, worker);
-            (void)blas->set_threading(previous);
-            return status;
-        }
-    }
-#endif
-    return project_impl(opaque, index, worker);
 }
 
 REDWOOD_KERNEL RedwoodStatus redwood_scalar_blas_linear(void *const *outputs, const void *const *inputs,
@@ -573,8 +554,7 @@ REDWOOD_KERNEL RedwoodStatus redwood_scalar_blas_linear(void *const *outputs, co
         size_t count = p->m / height + (p->m % height != 0);
         size_t lanes = context->thread_pool->worker_count == 1 ? 1 : (count < LANES ? count : LANES);
         BlasTask task = {{outputs[0], inputs[0], inputs[1], p, context}, scratch, count, lanes, 1};
-        return lanes == 1 ? project(&task, 0, 0) :
-            context->thread_pool->run(context->thread_pool->context, lanes, project, &task);
+        return redwood_run_blas(context, lanes, project, &task);
     }
     size_t rows = p->m / block_m(p) + (p->m % block_m(p) != 0);
     size_t columns = p->n / block_n(p) + (p->n % block_n(p) != 0);
@@ -583,7 +563,7 @@ REDWOOD_KERNEL RedwoodStatus redwood_scalar_blas_linear(void *const *outputs, co
     size_t count = p->batches * groups * columns;
     size_t lanes = count < LANES ? count : LANES;
     BlasTask task = {{outputs[0], inputs[0], inputs[1], p, context}, scratch, count, lanes, reuse};
-    return context->thread_pool->run(context->thread_pool->context, lanes, project, &task);
+    return redwood_run_blas(context, lanes, project, &task);
 }
 
 REDWOOD_KERNEL const char *redwood_scalar_blas_linear_rdl(void) {

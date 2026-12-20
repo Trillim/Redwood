@@ -1,5 +1,4 @@
 #include "common.h"
-#include <fenv.h>
 
 #if defined(__clang__)
 #pragma clang fp contract(off)
@@ -60,10 +59,6 @@ static inline RedwoodStatus packed_activation_row(void *opaque, size_t row, size
     size_t group = a->width / a->groups;
     float *scales = a->scales + row * a->groups;
     int8_t *codes = a->codes + row * a->width;
-    if (fegetround() != FE_TONEAREST) {
-        scales[0] = NAN;
-        return REDWOOD_OK;
-    }
     for (size_t g = 0; g < a->groups; ++g) {
         if (g % 4 == 0 && a->context->is_cancelled(a->context->cancellation_context)) {
             return REDWOOD_CANCELLED;
@@ -98,8 +93,7 @@ static RedwoodStatus packed_activation_prepare(
 ) {
     size_t group = 256;
     if (workspace == NULL || rows != 1 ||
-        width < group || width > 65536 || width % group != 0 || columns < 16 ||
-        fegetround() != FE_TONEAREST) {
+        width < group || width > 65536 || width % group != 0 || columns < 16) {
         return REDWOOD_OK;
     }
     size_t groups = width / group;

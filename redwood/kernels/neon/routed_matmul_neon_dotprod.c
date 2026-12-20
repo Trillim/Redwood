@@ -300,12 +300,6 @@ static inline int32x4_t routed_dot(int32x4_t sum, int8x16_t a, int8x16_t b) {
     return sum;
 }
 
-static inline bool default_fpcr(void) {
-    uint64_t fpcr;
-    __asm__ volatile("mrs %0, fpcr" : "=r"(fpcr));
-    return fpcr == 0;
-}
-
 static inline int8x16_t quantize_16(float32x4x4_t x, float inverse) {
     int32x4_t q0 = vcvtnq_s32_f32(vmulq_n_f32(x.val[0], inverse));
     int32x4_t q1 = vcvtnq_s32_f32(vmulq_n_f32(x.val[1], inverse));
@@ -511,7 +505,7 @@ static RedwoodStatus project(void *opaque, size_t tile, size_t worker) {
         return status;
     }
 
-    if (!bounded && task->doubled_columns && default_fpcr()) {
+    if (!bounded && task->doubled_columns) {
         /* An exceptional scale only disables Q8 for its original narrower tile. */
         size_t columns = task->columns / 2;
         for (size_t column = first; column < end; column += columns) {
@@ -531,7 +525,7 @@ static RedwoodStatus project(void *opaque, size_t tile, size_t worker) {
         }
         return REDWOOD_OK;
     }
-    if (task->quantized != NULL && bounded && default_fpcr()) {
+    if (task->quantized != NULL && bounded) {
         if (p->tokens == 1 && count == 1 && p->n % 4 == 0) {
             return project_int8_decode(task, expert, first, end, slots[0]);
         }
@@ -628,7 +622,7 @@ REDWOOD_KERNEL RedwoodStatus redwood_neon_routed_matmul_dotprod(
     const uint8_t *codes = inputs[1];
     const uint8_t *scales = codes + p->experts * p->n * (p->k / 32) * 16;
     Task task = {outputs[0], inputs[0], codes, scales, p, context, offsets, tiles, slots, columns, column_tiles, NULL, false};
-    if (p->n >= 16 && p->k <= Q8_MAX_WIDTH && default_fpcr()) {
+    if (p->n >= 16 && p->k <= Q8_MAX_WIDTH) {
         bool handled = false;
         status = try_routed_int8(&task, (RoutedQ8 *)(slots + p->tokens * p->routes), &handled);
         if (status != REDWOOD_OK || handled) {

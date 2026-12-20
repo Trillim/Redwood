@@ -47,6 +47,9 @@ REDWOOD_KERNEL RedwoodStatus redwood_scalar_iota(
     void *const *outputs, const void *const *inputs, void *scratch,
     const void *parameters, const RedwoodKernelContext *context
 ) {
+    if (context->is_cancelled(context->cancellation_context)) {
+        return REDWOOD_CANCELLED;
+    }
     (void)inputs;
     (void)scratch;
     const RedwoodIotaParameters *p = (const RedwoodIotaParameters *)parameters;
