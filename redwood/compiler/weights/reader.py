@@ -50,8 +50,13 @@ def _load_checkpoint(name: str, location: Path) -> _Checkpoint:
     location = location.absolute()
     is_directory = location.is_dir()
     directory = location if is_directory else location.parent
-    if not is_directory and location.suffix.lower() == ".gguf":
-        return _load_gguf(name, location)
+    if not is_directory:
+        if location.suffix.lower() == ".gguf":
+            return _load_gguf(name, location)
+        if location.is_file() and location.suffix not in (".safetensors", ".json"):
+            with location.open("rb") as file:
+                if file.read(4) == b"GGUF":
+                    return _load_gguf(name, location)
     index_path = (
         location
         if location.name.endswith(".index.json")
@@ -73,12 +78,10 @@ def _load_checkpoint(name: str, location: Path) -> _Checkpoint:
     else:
         paths = sorted(directory.glob("*.safetensors"))
         if not paths and is_directory:
-            gguf = list(directory.glob("*.gguf", case_sensitive=False))
-            if len(gguf) == 1:
-                return _load_gguf(name, gguf[0])
+            return _load_gguf(name, directory)
         if len(paths) != 1:
             raise ValueError(
-                f"checkpoint needs one GGUF or safetensors file or an explicit shard index: {location}"
+                f"checkpoint needs one safetensors file or an explicit shard index: {location}"
             )
     config_path = directory / "config.json"
     config = _json_object(config_path.read_bytes()) if config_path.is_file() else {}

@@ -15,7 +15,7 @@ from ...rdl.core.graph import Graph
 from ...rdl.core.types import DType
 from .. import dtype as _codec
 from ..passes.walk import _walk
-from .gguf import _gguf_parts
+from .gguf import _GGUF_BLOCKS, _gguf_parts, _gguf_scales
 from .packing import _repack_row_int8, _validate_packing
 from .reader import (
     _CHUNK_BYTES,
@@ -50,11 +50,16 @@ _LOGICAL_DTYPES: dict[_SourceDType, DType] = {
     "BF16": "bf16",
     "F32": "fp32",
     "F8_E4M3": "fp8_e4m3",
+    "TQ1_0": "grp_ternary",
+    "TQ2_0": "grp_ternary",
+    "PTQ1_0": "grp_ternary",
     "Q1_0": "grp_binary",
     "Q4_0": "grp_int4",
     "Q5_0": "grp_int5",
     "Q6_K": "dubgrp_int6",
     "Q8_0": "grp_int8",
+    "Q8_1": "grp_int8",
+    "Q8_K": "grp_int8",
     "MXFP4": "mxfp4",
 }
 
@@ -73,6 +78,17 @@ def _canonical_name(checkpoint: _Checkpoint, name: str) -> str:
 def _entry(
     checkpoint: _Checkpoint, name: str, config: _CheckpointConfig
 ) -> _WeightEntry:
+    if checkpoint.gguf:
+        source = checkpoint.tensors.get(name)
+        if source is None:
+            raise ValueError(f"checkpoint {checkpoint.name!r} has no tensor {name!r}")
+        return _WeightEntry(
+            f"{checkpoint.name}.{name}",
+            source.shape,
+            _LOGICAL_DTYPES[source.dtype],
+            source,
+            "native" if source.dtype in _SOURCE_DTYPES else "gguf",
+        )
     canonical = _canonical_name(checkpoint, name)
     related = {canonical}
     pending = [canonical]
@@ -250,7 +266,6 @@ def _entry(
         source.shape,
         _LOGICAL_DTYPES[source.dtype],
         source,
-        "native" if source.dtype in _SOURCE_DTYPES else "gguf",
         aliases=aliases,
         tied_sources=tied,
     )
@@ -334,6 +349,8 @@ def _read_values(source: _WeightSource, start: int, count: int) -> NDArray[np.ge
     values = np.frombuffer(
         _read_bytes(source, start * dtype.itemsize, count * dtype.itemsize), dtype=dtype
     )
+    if source.big_endian and dtype.itemsize > 1:
+        values = values.byteswap()
     if source.dtype == "BF16":
         return (values.astype(np.uint32) << 16).view(np.float32)
     if source.dtype == "F8_E4M3":
@@ -404,13 +421,12 @@ def _bitnet_scale(entry: _WeightEntry) -> tuple[np.float32, np.float32]:
 def _gguf_sections(
     entry: _WeightEntry, start: int, count: int
 ) -> tuple[NDArray[np.uint8], ...]:
-    group = _codec._GROUP_SIZES[entry.dtype]
+    group, width = _GGUF_BLOCKS[entry.source.dtype]
     if start % group or count % group:
         raise ValueError(f"GGUF import slices must align to groups of {group}")
-    width = entry.source.size // (math.prod(entry.shape) // group)
     groups = count // group
     raw = _read_bytes(entry.source, start // group * width, groups * width)
-    return _gguf_parts(entry.dtype, raw, groups)
+    return _gguf_parts(entry.source, raw)
 
 
 def _effective(
@@ -426,8 +442,8 @@ def _effective(
         if entry.dtype == "mxfp4":
             packed = _codec._pack(entry.dtype, values, scales)
             return _codec._decode(packed, (1, count)).reshape(-1)
-        # Decode with unit scales so dtype overrides retain full FP16 scale precision.
-        factors = scales.view("<f2").astype(np.float32)
+        # Decode with unit scales so overrides retain the source scale precision.
+        factors = _gguf_scales(entry.source, scales)
         units = _codec._bf16_bits(np.ones_like(factors))
         packed = _codec._pack(entry.dtype, values, units, *extra)
         codes = _codec._decode(packed, (len(factors), _codec._GROUP_SIZES[entry.dtype]))
@@ -522,14 +538,18 @@ def _mlx_ternary(
     return codes, scales
 
 
+def _source_alignment(entry: _WeightEntry) -> int:
+    if entry.method == "gguf":
+        return _GGUF_BLOCKS[entry.source.dtype][0]
+    return _codec._GROUP_SIZES.get(entry.dtype, 1)
+
+
 def _chunks(entry: _WeightEntry, target: DType) -> Iterator[tuple[int, int, int, int]]:
     rows, columns = _matrix(entry.shape)
     if rows == 0 or columns == 0:
         return
     limit = _CHUNK_BYTES // 8
-    alignment = math.lcm(
-        _codec._GROUP_SIZES.get(target, 1), _codec._GROUP_SIZES.get(entry.dtype, 1)
-    )
+    alignment = math.lcm(_codec._GROUP_SIZES.get(target, 1), _source_alignment(entry))
     if columns <= limit:
         batch = max(1, limit // columns)
         for row in range(0, rows, batch):
@@ -542,11 +562,17 @@ def _chunks(entry: _WeightEntry, target: DType) -> Iterator[tuple[int, int, int,
 
 
 def _raw_chunks(source: _WeightSource, offset: int = 0) -> Iterator[tuple[int, bytes]]:
-    for start in range(0, source.size, _CHUNK_BYTES):
-        yield (
-            offset + start,
-            _read_bytes(source, start, min(_CHUNK_BYTES, source.size - start)),
-        )
+    width = np.dtype(_SOURCE_DTYPES[source.dtype]).itemsize if source.big_endian else 1
+    step = max(width, _CHUNK_BYTES // width * width)
+    for start in range(0, source.size, step):
+        raw = _read_bytes(source, start, min(step, source.size - start))
+        if width > 1:
+            raw = (
+                np.frombuffer(raw, dtype=_SOURCE_DTYPES[source.dtype])
+                .byteswap()
+                .tobytes()
+            )
+        yield offset + start, raw
 
 
 def _row_tiles(
@@ -566,7 +592,7 @@ def _row_tiles(
             ),
         )
         return
-    alignment = math.lcm(128, _codec._GROUP_SIZES.get(entry.dtype, 1))
+    alignment = math.lcm(128, _source_alignment(entry))
     step = max(alignment, limit // alignment * alignment)
     for column in range(0, columns, step):
         width = min(step, columns - column)
@@ -604,7 +630,17 @@ def _encoded_chunks(
         return
     if packing == "canonical" and target == "fp8_e4m3":
         rows, columns = _matrix(entry.shape)
-        if entry.method == "fp8_e4m3":
+        if entry.method == "native" and entry.source.dtype == "F8_E4M3":
+            # GGML stores unscaled E4M3 codes. Redwood requires a scale per tile.
+            yield from _raw_chunks(entry.source)
+            tiles = ((rows + 127) // 128) * ((columns + 127) // 128)
+            step = max(1, _CHUNK_BYTES // 4)
+            for start in range(0, tiles, step):
+                yield (
+                    rows * columns + start * 4,
+                    np.ones(min(step, tiles - start), dtype="<f4").tobytes(),
+                )
+        elif entry.method == "fp8_e4m3":
             yield from _raw_chunks(entry.source)
             source_scales = entry.components[0]
             values = _read_values(
@@ -687,12 +723,14 @@ def _encoded_chunks(
                 entry, row * columns + column, count_rows * count
             )
             if target != "mxfp4":
-                factors = _codec._bf16_bits(
-                    factors.view("<f2").astype(np.float32)
-                ).view(np.uint8)
+                factors = _codec._bf16_bits(_gguf_scales(entry.source, factors)).view(
+                    np.uint8
+                )
             for index, part in enumerate((codes, factors, *extra)):
                 yield positions[index], part.tobytes()
                 positions[index] += part.nbytes
+        if positions != ends:
+            raise RuntimeError(f"GGUF section lengths disagree: {entry.identity}")
         return
     _, columns = _matrix(entry.shape)
     gamma = scale[1] if target == "mat_ternary" and scale is not None else np.float32(0)
@@ -722,11 +760,12 @@ def _encoded_chunks(
         elif target == "row_int8" and columns > _CHUNK_BYTES // 8:
             if column == 0:
                 row_maximum = np.float32(1e-5)
-                for begin in range(0, columns, _CHUNK_BYTES // 8):
+                step = count
+                for begin in range(0, columns, step):
                     scan = _effective(
                         entry,
                         row * columns + begin,
-                        min(_CHUNK_BYTES // 8, columns - begin),
+                        min(step, columns - begin),
                         scale,
                     ).astype(np.float32)
                     if not np.isfinite(scan).all():
