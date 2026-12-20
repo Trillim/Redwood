@@ -115,7 +115,7 @@ def _load_gguf(name: str, path: Path) -> _Checkpoint:
             if tensor in tensors:
                 raise ValueError(f"duplicate checkpoint tensor: {tensor}")
             rank = _uint(data, 4)
-            if not 1 <= rank <= 4:
+            if rank > 4:
                 raise ValueError(f"invalid GGUF rank: {tensor}")
             # GGML lists the contiguous dimension first.
             shape = tuple(_uint(data, 8) for _ in range(rank))[::-1]
@@ -123,7 +123,8 @@ def _load_gguf(name: str, path: Path) -> _Checkpoint:
             if type_id not in _TYPES:
                 raise ValueError(f"unsupported GGUF tensor type {type_id}: {tensor}")
             dtype, group, width = _TYPES[type_id]
-            if 0 in shape or shape[-1] % group:
+            width_in_elements = shape[-1] if shape else 1
+            if 0 in shape or width_in_elements % group:
                 raise ValueError(f"invalid GGUF shape for {dtype}: {tensor}")
             offset = _uint(data, 8)
             size = math.prod(shape) // group * width

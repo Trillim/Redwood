@@ -12,7 +12,7 @@ from redwood.compiler.weights.resolve import _resolve_weights
 from redwood.rdl import Constant, Graph, Output, Weight
 from redwood.rdl.core.types import DType
 
-from .helpers import payload
+from .helpers import checkpoint, payload
 
 
 def _string(value: str) -> bytes:
@@ -22,6 +22,25 @@ def _string(value: str) -> bytes:
 
 def _tensor(name: str, columns: int, kind: int, offset: int = 0) -> bytes:
     return _string(name) + struct.pack("<IQQIQ", 2, columns, 2, kind, offset)
+
+
+def test_explicit_gguf_scalar_beside_safetensors(tmp_path: Path) -> None:
+    header = (
+        struct.pack("<4sIQQ", b"GGUF", 3, 1, 0)
+        + _string("gain")
+        + struct.pack("<IIQ", 0, 0, 0)
+    )
+    path = tmp_path / "weights.GGUF"
+    path.write_bytes(header + bytes(-len(header) % 32) + struct.pack("<f", 3.5))
+    assert _load_checkpoint("Model", tmp_path).tensors["gain"].shape == ()
+    checkpoint(tmp_path / "model.safetensors", {"other": ("F32", (), bytes(4))})
+    with Graph() as graph:
+        gain = Constant(Weight("Model.gain", dtype="fp16"))
+        Output(gain, name="gain")
+    index = _resolve_weights(graph, {"Model": path})
+    entry = index.bindings[gain].source
+    assert entry.shape == ()
+    assert payload(entry, "fp16") == struct.pack("<e", 3.5)
 
 
 def test_gguf_alignment_and_dimensions(tmp_path: Path) -> None:
@@ -105,6 +124,7 @@ def test_gguf_import_and_override(
         (_tensor("other", 32, 0, 32), "duplicate checkpoint tensor"),
         (_tensor("overlap", 32, 0), "invalid GGUF tensor offset"),
         (_tensor("partial", 16, 2, 32), "invalid GGUF shape"),
+        (_string("scalar") + struct.pack("<IIQ", 0, 2, 32), "invalid GGUF shape"),
     ],
 )
 def test_gguf_rejects_invalid_tensor_directory(

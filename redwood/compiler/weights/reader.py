@@ -48,8 +48,9 @@ def _json_object(data: bytes) -> dict[str, JsonValue]:
 
 def _load_checkpoint(name: str, location: Path) -> _Checkpoint:
     location = location.absolute()
-    directory = location if location.is_dir() else location.parent
-    if location.is_file() and location.suffix == ".gguf":
+    is_directory = location.is_dir()
+    directory = location if is_directory else location.parent
+    if not is_directory and location.suffix.lower() == ".gguf":
         return _load_gguf(name, location)
     index_path = (
         location
@@ -71,8 +72,8 @@ def _load_checkpoint(name: str, location: Path) -> _Checkpoint:
         paths = [directory / "model.safetensors"]
     else:
         paths = sorted(directory.glob("*.safetensors"))
-        if not paths and location.is_dir():
-            gguf = list(directory.glob("*.gguf"))
+        if not paths and is_directory:
+            gguf = list(directory.glob("*.gguf", case_sensitive=False))
             if len(gguf) == 1:
                 return _load_gguf(name, gguf[0])
         if len(paths) != 1:
