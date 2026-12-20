@@ -79,6 +79,9 @@ static RedwoodStatus convolve(void *opaque, size_t tile, size_t worker) {
 }
 REDWOOD_KERNEL RedwoodStatus redwood_scalar_conv1d(void *const *outputs, const void *const *inputs, void *scratch,
                                                      const void *parameters, const RedwoodKernelContext *context) {
+    if (context->is_cancelled(context->cancellation_context)) {
+        return REDWOOD_CANCELLED;
+    }
     (void)scratch;
     const Parameters *p = parameters;
     Task task = {outputs[0], inputs[0], inputs[1], inputs[2], p, context};
