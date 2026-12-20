@@ -597,6 +597,8 @@ REDWOOD_KERNEL const char *redwood_x86_conv_nd_bias_f16c_rdl(void) {
            "    for t in (o,c.inputs['bias']):\n"
            "        if t.dtype not in ('fp16','bf16','fp32') or (t.strides or _contiguous_strides(t.shape))!=_contiguous_strides(t.shape):\n"
            "            raise ValueError('convolution requires contiguous floating tensors')\n"
+           "    if n==2 and x.dtype!='fp16' and w.dtype!='fp16':\n"
+           "        raise ValueError('F16C requires half-precision data')\n"
            "    xs=x.strides or _contiguous_strides(x.shape)\n"
            "    os=o.strides or _contiguous_strides(o.shape)\n"
            "    return dict(output_channel_stride=os[0],output_strides=os[1:],channel_stride=xs[0],input_strides=xs[1:],dimensions=n,channels=x.shape[0],outputs=out,groups=g,input_shape=x.shape[1:],output_shape=o.shape[1:],kernel=k,stride=s,padding=p,dilation=d,output_padding=e,input_dtype=_DTYPE_IDS[x.dtype],weight_dtype=_DTYPE_IDS[w.dtype],output_dtype=_DTYPE_IDS[o.dtype],bias_dtype=_DTYPE_IDS[c.inputs['bias'].dtype])\n";
