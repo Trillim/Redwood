@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import shutil
 import tempfile
+import warnings
 from collections.abc import Callable
 from dataclasses import replace
 from pathlib import Path
@@ -9,6 +10,7 @@ from pathlib import Path
 from .. import _VERSION_ROOT
 from .artifacts.artifact_pydantic_models import _ExecutableManifest
 from .bench.tune import _tune
+from .compiler_dataclasses import _DryRun
 from .compiler_pydantic_models import _CompileRequest
 from .kernels.catalog import _discover
 from .kernels.kernel_dataclasses import _Backend
@@ -23,7 +25,7 @@ from .passes.schedule import _schedule
 from .passes.select import _select
 from .passes.trace import _trace
 from .passes.validate import _validate
-from .passes.verify import _verify
+from .passes.verify import _verify, _verify_plan
 from .passes.walk import _collect_checkpoints
 from .weights.bundle import _compact_weights, _write_weights
 from .weights.resolve import _resolve_payloads, _resolve_weights
@@ -31,17 +33,28 @@ from .weights.weights_dataclasses import _WeightRequest
 
 
 def _compile_model(
-    request: _CompileRequest, *, progress: Callable[[str], None] | None = None
+    request: _CompileRequest,
+    *,
+    progress: Callable[[str], None] | None = None,
+    dry_run: _DryRun | None = None,
 ) -> _ExecutableManifest:
     model_name = request.rdl_path.stem
     if len(request.checkpoints) == 1:
         checkpoint = next(iter(request.checkpoints.values())).resolve()
         model_name = checkpoint.parent.name if checkpoint.is_file() else checkpoint.name
     output = (request.output or _VERSION_ROOT / "compiled" / model_name).resolve()
-    if output.exists():
-        raise FileExistsError(f"output directory already exists: {output}")
-    output.parent.mkdir(parents=True, exist_ok=True)
-    temporary = Path(tempfile.mkdtemp(prefix=f".{output.name}-", dir=output.parent))
+    if dry_run is not None:
+        if request.depth != "none":
+            warnings.warn("--dry-run always uses --depth none", stacklevel=2)
+            request = request.model_copy(update={"depth": "none"})
+        if output.exists():
+            warnings.warn(f"output directory already exists: {output}", stacklevel=2)
+        temporary = dry_run
+    else:
+        if output.exists():
+            raise FileExistsError(f"output directory already exists: {output}")
+        output.parent.mkdir(parents=True, exist_ok=True)
+        temporary = Path(tempfile.mkdtemp(prefix=f".{output.name}-", dir=output.parent))
 
     def report(message: str) -> None:
         if progress is not None:
@@ -93,7 +106,11 @@ def _compile_model(
         if request.depth == "high":
             report("Exploring algebraic fusion alternatives")
             all_matches = _match(graph, kernels, inference, algebraic=True)
-        report("Writing model weights")
+        report(
+            "Planning weight storage"
+            if dry_run is not None
+            else "Writing model weights"
+        )
         representations = None
         if request.depth != "none":
             formats = {
@@ -109,23 +126,30 @@ def _compile_model(
                 _WeightRequest(logical, dtype, packing, f"{logical}@{dtype}@{packing}")
                 for logical, dtype, packing in sorted(formats)
             ]
-        bundle = temporary / "weights.bin"
-        manifest = _write_weights(_resolve_payloads(weights, representations), bundle)
+        bundle = temporary / "weights.bin" if isinstance(temporary, Path) else None
+        payloads = _resolve_payloads(
+            weights, representations, dry_run=dry_run is not None
+        )
+        manifest = _write_weights(payloads, bundle)
+        if dry_run is not None:
+            dry_run.peak = (
+                dry_run.compiled + manifest.data_start + manifest.payload_size
+            )
         if request.depth != "none":
             report("Benchmarking representative kernel workloads")
-        tuning = _tune(
-            graph,
-            all_matches,
-            inference,
-            weights,
-            manifest,
-            bundle,
-            request,
-            selection,
-            structural,
-        )
-        selection = tuning.selection
-        if request.depth != "none":
+            assert bundle is not None
+            tuning = _tune(
+                graph,
+                all_matches,
+                inference,
+                weights,
+                manifest,
+                bundle,
+                request,
+                selection,
+                structural,
+            )
+            selection = tuning.selection
             report(
                 f"Measured {tuning.measured} fresh kernel workloads; "
                 f"accepted {tuning.accepted} region improvements "
@@ -155,7 +179,7 @@ def _compile_model(
             for buffer in used:
                 assert buffer.source is not None
                 buffer.offset = manifest.entries[buffer.source].offset
-        report("Writing and verifying executable manifest")
+        report("Preparing and verifying executable manifest")
         executable = _emit(graph, layout, selection, request, temporary)
         workload = next(
             (
@@ -170,7 +194,20 @@ def _compile_model(
         executable = executable.model_copy(
             update={"processing": processing, "workload": workload}
         )
-        (temporary / "executable.json").write_text(executable.model_dump_json() + "\n")
+        serialized = executable.model_dump_json() + "\n"
+        if isinstance(temporary, _DryRun):
+            temporary.weights = manifest.payload_size
+            temporary.constants = len(layout.constants)
+            temporary.compiled += (
+                manifest.data_start
+                + temporary.weights
+                + temporary.constants
+                + len(serialized.encode())
+            )
+            temporary.peak = max(temporary.peak, temporary.compiled)
+            _verify_plan(executable, None, manifest, temporary.constants)
+            return executable
+        (temporary / "executable.json").write_text(serialized)
         _verify(temporary)
         if output.exists():
             raise FileExistsError(
@@ -180,5 +217,5 @@ def _compile_model(
         report(f"Compiled model written to {output}")
         return executable
     finally:
-        if temporary.exists():
+        if isinstance(temporary, Path) and temporary.exists():
             shutil.rmtree(temporary)

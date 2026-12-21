@@ -105,3 +105,9 @@ class _WeightManifest(BaseModel):
     endian: Literal["little"] = "little"
     data_start: int = Field(ge=8)
     entries: dict[str, _WeightRecord]
+
+    @property
+    def payload_size(self) -> int:
+        return max(
+            (entry.offset + entry.size for entry in self.entries.values()), default=0
+        )

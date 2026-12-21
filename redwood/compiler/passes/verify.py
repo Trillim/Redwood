@@ -356,7 +356,7 @@ def _program(
 
 def _verify_plan(
     manifest: _ExecutableManifest,
-    directory: Path,
+    directory: Path | None,
     weights: _WeightManifest,
     constant_size: int,
 ) -> None:
@@ -461,7 +461,7 @@ def _verify_plan(
         filename = kernel.get("library")
         if (
             not isinstance(filename, str)
-            or not (directory / filename).is_file()
+            or (directory is not None and not (directory / filename).is_file())
             or Path(filename).is_absolute()
             or ".." in Path(filename).parts
         ):

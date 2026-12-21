@@ -31,7 +31,7 @@ from ..artifacts import transfers as _transfers
 from ..artifacts.artifact_dataclasses import _JSON, _Expressions, _Layout
 from ..artifacts.artifact_pydantic_models import _ExecutableManifest
 from ..artifacts.expressions import _align, _byte_size, _number, _references, _serialize
-from ..compiler_dataclasses import _ShapeConstraint, _ShapeExpression
+from ..compiler_dataclasses import _DryRun, _ShapeConstraint, _ShapeExpression
 from ..compiler_pydantic_models import _CompileRequest
 from ..kernels.kernel_dataclasses import _ParameterValue
 from ..kernels.native import _CAPABILITY_FLAGS
@@ -462,15 +462,15 @@ def _emit(
     layout: _Layout,
     selection: _Selection,
     request: _CompileRequest,
-    destination: Path,
+    destination: Path | _DryRun,
 ) -> _ExecutableManifest:
     if graph._region is None:
         raise ValueError("graph is not complete")
     expressions = _Expressions()
     names = {tensor: buffer.name for tensor, buffer in layout.buffers.items()}
     kernels: dict[str, _JSON] = {}
-    destination.mkdir(parents=True, exist_ok=True)
-    (destination / "kernels").mkdir(exist_ok=True)
+    if isinstance(destination, Path):
+        (destination / "kernels").mkdir(parents=True, exist_ok=True)
     libraries: dict[Path, str] = {}
     used_kernels = {call.kernel.name: call.kernel for call in selection.calls.values()}
     if layout.transfer_kernel is not None:
@@ -480,7 +480,10 @@ def _emit(
             filename = f"kernels/{kernel.backend}.so"
             if filename in libraries.values():
                 filename = f"kernels/{kernel.backend}-{len(libraries)}.so"
-            shutil.copyfile(kernel.library, destination / filename)
+            if isinstance(destination, _DryRun):
+                destination.compiled += kernel.library.stat().st_size
+            else:
+                shutil.copyfile(kernel.library, destination / filename)
             libraries[kernel.library] = filename
         schema = kernel.parameter_schema
         kernels[kernel.name] = {
@@ -581,6 +584,7 @@ def _emit(
         }
     )
     manifest = _cleanup(manifest)
-    (destination / "constants.bin").write_bytes(layout.constants)
-    (destination / "executable.json").write_text(manifest.model_dump_json() + "\n")
+    if isinstance(destination, Path):
+        (destination / "constants.bin").write_bytes(layout.constants)
+        (destination / "executable.json").write_text(manifest.model_dump_json() + "\n")
     return manifest

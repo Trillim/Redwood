@@ -358,12 +358,16 @@ def _read_values(source: _WeightSource, start: int, count: int) -> NDArray[np.ge
     return cast(NDArray[np.generic], values)
 
 
-def _provenance(source: _WeightSource) -> _SourceProvenance:
-    _unchanged(source)
-    digest = hashlib.sha256()
-    for start, size in _chunks(source.size):
-        digest.update(_read_bytes(source, start, size))
-    _unchanged(source)
+def _provenance(source: _WeightSource, *, dry_run: bool) -> _SourceProvenance:
+    # Reserve the digest's header space without reading tensor data.
+    checksum = "0" * 64
+    if not dry_run:
+        _unchanged(source)
+        digest = hashlib.sha256()
+        for start, size in _chunks(source.size):
+            digest.update(_read_bytes(source, start, size))
+        _unchanged(source)
+        checksum = digest.hexdigest()
     return _SourceProvenance(
         checkpoint=source.checkpoint,
         tensor=source.tensor,
@@ -372,7 +376,7 @@ def _provenance(source: _WeightSource) -> _SourceProvenance:
         shape=list(source.shape),
         offset=source.offset,
         size=source.size,
-        sha256=digest.hexdigest(),
+        sha256=checksum,
     )
 
 
@@ -750,6 +754,8 @@ def _encoded_chunks(
 def _resolve_payloads(
     index: _WeightIndex,
     requests: Sequence[_WeightRequest] | None = None,
+    *,
+    dry_run: bool = False,
 ) -> Iterator[_ResolvedWeight]:
     if requests is None:
         targets: dict[str, set[tuple[DType, str]]] = {}
@@ -780,27 +786,30 @@ def _resolve_payloads(
         )
         for source in sources:
             if source not in fingerprints:
-                fingerprints[source] = _provenance(source)
-        for tied in entry.tied_sources:
-            if fingerprints[tied].sha256 != fingerprints[entry.source].sha256:
-                raise ValueError(
-                    f"tied checkpoint weights have different values: {entry.identity}"
-                )
-        for component, other in entry.tied_components:
-            if (
-                component.dtype == other.dtype
-                and fingerprints[component].sha256 == fingerprints[other].sha256
-            ):
-                continue
-            count = math.prod(component.shape)
-            for start, size in _chunks(count, 16):
-                if not np.array_equal(
-                    _read_values(component, start, size).astype(np.float32, copy=False),
-                    _read_values(other, start, size).astype(np.float32, copy=False),
-                ):
+                fingerprints[source] = _provenance(source, dry_run=dry_run)
+        if not dry_run:
+            for tied in entry.tied_sources:
+                if fingerprints[tied].sha256 != fingerprints[entry.source].sha256:
                     raise ValueError(
-                        f"tied checkpoint components have different values: {component.tensor} and {other.tensor}"
+                        f"tied checkpoint weights have different values: {entry.identity}"
                     )
+            for component, other in entry.tied_components:
+                if (
+                    component.dtype == other.dtype
+                    and fingerprints[component].sha256 == fingerprints[other].sha256
+                ):
+                    continue
+                count = math.prod(component.shape)
+                for start, size in _chunks(count, 16):
+                    if not np.array_equal(
+                        _read_values(component, start, size).astype(
+                            np.float32, copy=False
+                        ),
+                        _read_values(other, start, size).astype(np.float32, copy=False),
+                    ):
+                        raise ValueError(
+                            f"tied checkpoint components have different values: {component.tensor} and {other.tensor}"
+                        )
         record = _WeightRecord(
             name=request.name or request.logical,
             logical=request.logical,
@@ -821,5 +830,7 @@ def _resolve_payloads(
             entry.identity,
             record,
             sources,
-            _encoded_chunks(entry, request.dtype, scales, request.packing),
+            iter(())
+            if dry_run
+            else _encoded_chunks(entry, request.dtype, scales, request.packing),
         )

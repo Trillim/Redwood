@@ -23,8 +23,17 @@ class _CompileArguments(Namespace):
     backend: str | None = None
     output: Path | None = None
     depth: str = "none"
+    dry_run: bool = False
     threads: int | None = None
     max_input_size: int = 4096
+
+
+@dataclass(slots=True)
+class _DryRun:
+    compiled: int = 0
+    peak: int = 0
+    weights: int = 0
+    constants: int = 0
 
 
 @dataclass(slots=True)
