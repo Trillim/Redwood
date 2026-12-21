@@ -1,8 +1,13 @@
 from __future__ import annotations
 
+import json
+import sys
+import warnings
 from argparse import ArgumentParser, ArgumentTypeError
 from collections.abc import Sequence
+from contextlib import redirect_stdout
 from pathlib import Path
+from typing import Never
 
 from pydantic import ValidationError
 
@@ -18,8 +23,15 @@ def _checkpoint(value: str) -> tuple[str, Path]:
     return name, Path(path)
 
 
-def _parse_args(args: Sequence[str] | None = None) -> _CompileRequest:
-    parser = ArgumentParser(prog="redwood compile")
+class _DryRunParser(ArgumentParser):
+    def error(self, message: str) -> Never:
+        print(json.dumps({"warnings": [], "errors": [message]}, indent=2))
+        raise SystemExit(1)
+
+
+def _parse_args(args: Sequence[str]) -> tuple[_CompileRequest, bool]:
+    parser_type = _DryRunParser if "--dry-run" in args else ArgumentParser
+    parser = parser_type(prog="redwood compile")
     parser.add_argument("rdl_path", type=Path)
     parser.add_argument(
         "checkpoints",
@@ -29,6 +41,11 @@ def _parse_args(args: Sequence[str] | None = None) -> _CompileRequest:
         help="bind each RDL checkpoint name to its weights file or directory",
     )
     parser.add_argument("--output", type=Path)
+    parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="validate and print JSON resource estimates at depth none without writing a model",
+    )
     parser.add_argument("--backend", choices=("scalar", "x86", "neon", "metal"))
     parser.add_argument("--depth", choices=("none", "low", "high"), default="none")
     parser.add_argument("--threads", type=int)
@@ -56,11 +73,40 @@ def _parse_args(args: Sequence[str] | None = None) -> _CompileRequest:
     if arguments.threads is not None:
         values["threads"] = arguments.threads
     try:
-        return _CompileRequest.model_validate(values)
+        return _CompileRequest.model_validate(values), arguments.dry_run
     except ValidationError as error:
         detail = error.errors()[0]
         field = ".".join(str(item) for item in detail["loc"])
         parser.error(f"{field}: {detail['msg']}")
+
+
+def _compile(args: Sequence[str]) -> None:
+    from .compile import _compile_model, _dry_run, _output_path
+
+    request, dry_run = _parse_args(args)
+    if not dry_run:
+        _compile_model(request, progress=print)
+        return
+
+    report: dict[str, object] = {}
+    notices: list[str] = []
+    errors: list[str] = []
+    with warnings.catch_warnings(record=True) as caught, redirect_stdout(sys.stderr):
+        try:
+            if request.depth != "none":
+                notices.append("--dry-run always uses --depth none")
+            output = _output_path(request)
+            if output.exists():
+                notices.append(f"output directory already exists: {output}")
+            report = _dry_run(request)
+        except Exception as error:  # noqa: BLE001 - RDL can raise arbitrary exceptions.
+            errors.append(str(error) or type(error).__name__)
+    notices.extend(str(item.message) for item in caught)
+    report["warnings"] = notices
+    report["errors"] = errors
+    print(json.dumps(report, indent=2))
+    if errors:
+        raise SystemExit(1)
 
 
 def _parse_kernel_args(args: Sequence[str] | None = None) -> _KernelRequest:

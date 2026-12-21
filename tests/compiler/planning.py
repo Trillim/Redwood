@@ -6,7 +6,7 @@ from redwood.compiler.artifacts.artifact_pydantic_models import _ExecutableManif
 from redwood.compiler.compiler_pydantic_models import _CompileRequest
 from redwood.compiler.kernels.kernel_dataclasses import _Kernel
 from redwood.compiler.passes.allocate import _allocate
-from redwood.compiler.passes.emit import _emit
+from redwood.compiler.passes.emit import _emit, _write_artifact
 from redwood.compiler.passes.infer import _infer
 from redwood.compiler.passes.match import _match
 from redwood.compiler.passes.optimize import _optimize
@@ -50,10 +50,13 @@ def emit(planned: PlannedCase) -> _ExecutableManifest:
     request = _CompileRequest(
         rdl_path=Path(__file__), backend="scalar", max_input_size=4, threads=1
     )
-    return _emit(
+    files: dict[str, Path] = {}
+    manifest = _emit(
         planned.case.graph,
         planned.layout,
         planned.selection,
         request,
-        planned.directory,
+        files,
     )
+    _write_artifact(planned.directory, manifest, planned.layout.constants, files)
+    return manifest

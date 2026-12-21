@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import shutil
 from collections.abc import Mapping
 from pathlib import Path
 
@@ -30,12 +29,12 @@ _ASSETS = {
 
 
 def _processing(
-    graph: Graph, checkpoints: Mapping[str, Path], destination: Path
+    graph: Graph, checkpoints: Mapping[str, Path], files: dict[str, Path]
 ) -> _ProcessingSpec | None:
     if graph._processing is None:
         return None
     spec = _ProcessingSpec.model_validate(graph._processing)
-    copied: dict[Path, str] = {}
+    directories: dict[Path, str] = {}
     assets: dict[str, str] = {}
     for name, checkpoint in spec.assets.items():
         if not name.isidentifier():
@@ -79,26 +78,23 @@ def _processing(
             raise ValueError(
                 f"missing {name} assets in {source}; supply an asset checkpoint binding or leave processing empty for custom callbacks"
             )
-        if source in copied:
-            assets[name] = copied[source]
+        if source in directories:
+            assets[name] = directories[source]
             continue
         relative = f"processing/{name}"
-        target = destination / relative
-        files = [
+        sources = [
             path for path in source.iterdir() if path.is_file() and path.name in _ASSETS
         ]
-        if not files:
+        if not sources:
             raise ValueError(
                 f"no processor assets found for {checkpoint!r} in {source}"
             )
-        target.mkdir(parents=True)
-        for path in files:
-            shutil.copyfile(path, target / path.name)
+        for path in sources:
+            files[f"{relative}/{path.name}"] = path
         templates = source / "chat_templates"
         if templates.is_dir():
-            (target / "chat_templates").mkdir()
             for path in templates.glob("*.jinja"):
-                shutil.copyfile(path, target / "chat_templates" / path.name)
-        copied[source] = relative
+                files[f"{relative}/chat_templates/{path.name}"] = path
+        directories[source] = relative
         assets[name] = relative
     return spec.model_copy(update={"assets": assets})

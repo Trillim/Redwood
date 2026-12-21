@@ -22,12 +22,47 @@ Supply each checkpoint as a named `NAME=PATH` argument.
 | `--output PATH` | New compiled model directory | Versioned `compiled/` directory |
 | `--backend scalar\|x86\|neon\|metal` | Target backend | Host backend |
 | `--depth none\|low\|high` | Kernel search effort | `none` |
+| `--dry-run` | Validate the model and print a JSON estimate at depth `none` | Off |
 | `--threads N` | Tuning threads and default execution threads | CPU count reported to Python |
 | `--max-input-size N` | Default bound for variable input dimensions | `4096` |
 
 The [Metal backend](installation.md#metal-on-apple-silicon) targets Apple silicon. Omit `--threads` for Metal during compilation and execution. The GPU manages its own threads.
 
 Compilation validates checkpoint paths early. Ctrl+C stops compilation and removes incomplete output. See [compiler](compiler.md) for bounds, search levels and artifacts.
+
+### Check a model before compiling
+
+```sh
+redwood compile model.rdl checkpoint=/path/to/model --dry-run
+```
+
+Redwood runs the RDL, checks checkpoint metadata and processing assets, selects kernels and plans memory. It always uses `--depth none`, even if you supply another depth. It skips benchmarks, weight conversion and model writes.
+
+Read the JSON object from stdout. Exit code 0 means planning succeeded. On failure, the command exits with code 1 and returns `errors` and `warnings` without estimates. A successful plan can still fail during compilation, for example if two copies of a tied weight contain different values.
+
+All sizes are in bytes.
+
+| Field | Estimate |
+| --- | --- |
+| `disk.compiled` | Final model files, including headers, processing assets, kernel libraries and the executable manifest |
+| `disk.peak` | Largest amount of additional disk space used during compilation, including weights before compaction |
+| `memory.weights` | Packed weight data, including alignment gaps and counting shared data once |
+| `memory.constants` | Constant tensor storage |
+| `memory.cache` | Persistent cache at full capacity |
+| `memory.arena` | Intermediate tensors and kernel scratch space after buffer reuse |
+| `memory.total` | Sum of the four memory fields for one session |
+
+The disk estimates exclude the original checkpoint and filesystem overhead. Session memory excludes runtime overhead, processing and external input and output arrays. Peak compiler memory depends on graph construction and conversion buffers, so the report omits it.
+
+The report also includes `backend`, `threads` and the compiled `processing` specification, or `null` if none is declared. The `inputs` and `outputs` objects map tensor names to their dtype and maximum shape. For example, a variable-length token input with `--max-input-size 512` can appear as follows.
+
+```json
+{
+  "inputs": {
+    "tokens": {"dtype": "int32", "maximum_shape": [512]}
+  }
+}
+```
 
 ## `redwood run`
 

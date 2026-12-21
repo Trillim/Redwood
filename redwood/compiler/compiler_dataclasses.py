@@ -14,6 +14,8 @@ if TYPE_CHECKING:
     from ..rdl.core.operator import _Operator
     from ..rdl.core.tensor import Tensor
     from ..rdl.core.types import DType
+    from .artifacts.artifact_pydantic_models import _ExecutableManifest
+    from .weights.weights_pydantic_models import _WeightManifest
 
 
 @dataclass(slots=True)
@@ -23,8 +25,18 @@ class _CompileArguments(Namespace):
     backend: str | None = None
     output: Path | None = None
     depth: str = "none"
+    dry_run: bool = False
     threads: int | None = None
     max_input_size: int = 4096
+
+
+@dataclass(frozen=True, slots=True)
+class _CompilationPlan:
+    executable: _ExecutableManifest
+    weights: _WeightManifest
+    initial_bundle_size: int
+    constants: bytes
+    files: dict[str, Path]
 
 
 @dataclass(slots=True)

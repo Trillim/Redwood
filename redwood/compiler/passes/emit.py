@@ -462,15 +462,13 @@ def _emit(
     layout: _Layout,
     selection: _Selection,
     request: _CompileRequest,
-    destination: Path,
+    files: dict[str, Path],
 ) -> _ExecutableManifest:
     if graph._region is None:
         raise ValueError("graph is not complete")
     expressions = _Expressions()
     names = {tensor: buffer.name for tensor, buffer in layout.buffers.items()}
     kernels: dict[str, _JSON] = {}
-    destination.mkdir(parents=True, exist_ok=True)
-    (destination / "kernels").mkdir(exist_ok=True)
     libraries: dict[Path, str] = {}
     used_kernels = {call.kernel.name: call.kernel for call in selection.calls.values()}
     if layout.transfer_kernel is not None:
@@ -480,7 +478,7 @@ def _emit(
             filename = f"kernels/{kernel.backend}.so"
             if filename in libraries.values():
                 filename = f"kernels/{kernel.backend}-{len(libraries)}.so"
-            shutil.copyfile(kernel.library, destination / filename)
+            files[filename] = kernel.library
             libraries[kernel.library] = filename
         schema = kernel.parameter_schema
         kernels[kernel.name] = {
@@ -580,7 +578,19 @@ def _emit(
             else None,
         }
     )
-    manifest = _cleanup(manifest)
-    (destination / "constants.bin").write_bytes(layout.constants)
+    return _cleanup(manifest)
+
+
+def _write_artifact(
+    destination: Path,
+    manifest: _ExecutableManifest,
+    constants: bytes,
+    files: Mapping[str, Path],
+) -> None:
+    (destination / "kernels").mkdir(exist_ok=True)
+    for filename, source in files.items():
+        target = destination / filename
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(source, target)
+    (destination / manifest.constants).write_bytes(constants)
     (destination / "executable.json").write_text(manifest.model_dump_json() + "\n")
-    return manifest
