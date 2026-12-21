@@ -4,7 +4,11 @@ from pathlib import Path
 
 import pytest
 
-from redwood.compiler.weights.resolve import _resolve_payloads, _resolve_weights
+from redwood.compiler.weights.resolve import (
+    _plan_weights,
+    _resolve_payloads,
+    _resolve_weights,
+)
 from redwood.rdl import Constant, Graph, Output, Weight
 
 from .helpers import FIXTURES, PROJECTION
@@ -21,7 +25,7 @@ def test_binding_preserves_source_dtype_and_explicit_override() -> None:
     assert overridden.dtype == "fp16"
     assert native.shape is not None and native.shape.dimensions == (32, 32)
     assert index.bindings[native].source is index.bindings[overridden].source
-    resolved = list(_resolve_payloads(index))
+    resolved = list(_resolve_payloads(index, _plan_weights(index)))
     assert {weight.record.dtype for weight in resolved} == {"bf16", "fp16"}
     assert all("@" in weight.record.name for weight in resolved)
 
@@ -61,7 +65,7 @@ def test_tied_metadata_rejects_changed_real_copy(tmp_path: Path) -> None:
         Output(Constant(Weight("Model.head")), name="head")
     index = _resolve_weights(graph, {"Model": path})
     with pytest.raises(ValueError, match="different values"):
-        list(_resolve_payloads(index))
+        list(_resolve_payloads(index, _plan_weights(index)))
 
 
 def test_config_embedding_tie_and_shape_mismatch(tmp_path: Path) -> None:

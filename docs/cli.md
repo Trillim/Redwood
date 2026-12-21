@@ -45,7 +45,7 @@ All sizes are in bytes.
 | Field | Estimate |
 | --- | --- |
 | `disk.compiled` | Final model files, including headers, processing assets, kernel libraries and the executable manifest |
-| `disk.peak` | Largest amount of additional disk space used during compilation, including weights before compaction |
+| `disk.peak` | Additional disk space needed at depth `none`. Redwood writes only selected weights and renames the finished directory, so this equals `disk.compiled` |
 | `memory.weights` | Packed weight data, including alignment gaps and counting shared data once |
 | `memory.constants` | Constant tensor storage |
 | `memory.cache` | Persistent cache at full capacity |

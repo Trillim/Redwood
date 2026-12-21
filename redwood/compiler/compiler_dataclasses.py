@@ -9,11 +9,17 @@ if TYPE_CHECKING:
     import numpy as np
     from numpy.typing import NDArray
 
+    from ..processing.processing_pydantic_models import _ProcessingSpec
     from ..rdl.core.core_dataclasses import _CacheSpec
     from ..rdl.core.graph import Graph
     from ..rdl.core.operator import _Operator
     from ..rdl.core.tensor import Tensor
     from ..rdl.core.types import DType
+    from .artifacts.artifact_pydantic_models import _ExecutableManifest
+    from .compiler_pydantic_models import _CompileRequest
+    from .passes.passes_dataclasses import _MatchSet, _Selection
+    from .weights.weights_dataclasses import _WeightIndex
+    from .weights.weights_pydantic_models import _WeightManifest
 
 
 @dataclass(slots=True)
@@ -29,11 +35,39 @@ class _CompileArguments(Namespace):
 
 
 @dataclass(slots=True)
-class _DryRun:
-    compiled: int = 0
-    peak: int = 0
-    weights: int = 0
-    constants: int = 0
+class _PreparedModel:
+    request: _CompileRequest
+    graph: Graph
+    inference: _Inference
+    weights: _WeightIndex
+    selection: _Selection
+    structural: _MatchSet
+    matches: _MatchSet
+    processing: _ProcessingSpec | None
+    files: dict[str, Path]
+
+
+@dataclass(frozen=True, slots=True)
+class _CompilationPlan:
+    executable: _ExecutableManifest
+    weights: _WeightManifest
+    index: _WeightIndex
+    constants: bytes
+    files: dict[str, Path]
+
+    @property
+    def executable_bytes(self) -> bytes:
+        return self.executable.model_dump_json().encode() + b"\n"
+
+    @property
+    def disk_size(self) -> int:
+        return (
+            self.weights.data_start
+            + self.weights.payload_size
+            + len(self.constants)
+            + len(self.executable_bytes)
+            + sum(source.stat().st_size for source in self.files.values())
+        )
 
 
 @dataclass(slots=True)

@@ -139,7 +139,6 @@ class _WeightRequest:
 
 @dataclass(frozen=True, slots=True)
 class _ResolvedWeight:
-    identity: str
     record: _WeightRecord
     sources: tuple[_WeightSource, ...]
     chunks: Iterator[tuple[int, bytes]]

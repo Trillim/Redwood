@@ -235,7 +235,8 @@ def test_strided_fingerprint_and_conversion_bound_reads(
     monkeypatch.setattr(streaming, "_CHUNK_BYTES", limit)
     monkeypatch.setattr(resolve, "_read_bytes", bounded_read)
     destination = tmp_path / "weights.bin"
-    weights = resolve._resolve_payloads(index, [_WeightRequest("weight", "fp16")])
+    plan = resolve._plan_weights(index, [_WeightRequest("weight", "fp16")])
+    weights = resolve._resolve_payloads(index, plan)
     manifest = _write_weights(weights, destination)
     record = manifest.entries["weight"]
     assert record.provenance[0].sha256 == hashlib.sha256(bits.tobytes()).hexdigest()

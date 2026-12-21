@@ -4,7 +4,6 @@ import struct
 from collections.abc import Iterable
 from pathlib import Path
 
-from ...rdl.core.types import DType
 from .. import dtype as _codec
 from .packing import _validate_packing
 from .reader import _unchanged
@@ -27,36 +26,18 @@ def _header(records: dict[str, _WeightRecord]) -> tuple[_WeightManifest, bytes]:
 
 def _write_weights(
     weights: Iterable[_ResolvedWeight],
-    destination: Path | None,
+    destination: Path,
 ) -> _WeightManifest:
-    """Lay out the weight bundle and write it when given a destination."""
+    """Stream each distinct payload to its planned offset."""
     records: dict[str, _WeightRecord] = {}
-    work: dict[tuple[str, DType, str], tuple[_ResolvedWeight, int]] = {}
-    offsets: dict[tuple[str, DType, str], int] = {}
-    names_by_key: dict[tuple[str, DType, str], list[str]] = {}
-    sources: dict[_WeightSource, None] = {}
-    total = 0
+    work: dict[tuple[int, int], _ResolvedWeight] = {}
+    sources: set[_WeightSource] = set()
     for weight in weights:
         record = weight.record
-        key = weight.identity, record.dtype, record.layout
-        if record.name in records:
-            raise ValueError(f"duplicate weight representation name: {record.name}")
-        names_by_key.setdefault(key, []).append(record.name)
-        if key not in offsets:
-            total = (total + 63) // 64 * 64
-            offsets[key] = total
-            work[key] = weight, total
-            total += record.size
-        records[record.name] = record.model_copy(update={"offset": offsets[key]})
-        sources.update(dict.fromkeys(weight.sources))
-    for names in names_by_key.values():
-        for name in names:
-            records[name] = records[name].model_copy(
-                update={"aliases": [alias for alias in names if alias != name]}
-            )
+        records[record.name] = record
+        work.setdefault((record.offset, record.size), weight)
+        sources.update(weight.sources)
     manifest, header = _header(records)
-    if destination is None:
-        return manifest
     destination = destination.resolve()
     source_paths = {source.path for source in sources}
     temporary = destination.with_suffix(destination.suffix + ".partial")
@@ -66,8 +47,8 @@ def _write_weights(
     try:
         with temporary.open("w+b", buffering=_CHUNK_BYTES) as output:
             output.write(header)
-            output.truncate(manifest.data_start + total)
-            for weight, offset in work.values():
+            output.truncate(manifest.data_start + manifest.payload_size)
+            for (offset, _), weight in work.items():
                 for position, data in weight.chunks:
                     if position < 0 or position + len(data) > weight.record.size:
                         raise RuntimeError(
@@ -83,10 +64,10 @@ def _write_weights(
     return manifest
 
 
-def _compact_weights(
-    bundle: Path | None, manifest: _WeightManifest, names: set[str]
-) -> _WeightManifest:
-    """Keep only selected payloads in the compiler's temporary bundle."""
+def _select_weights(manifest: _WeightManifest, names: set[str]) -> _WeightManifest:
+    """Lay out the live representations in their original order."""
+    if names == manifest.entries.keys():
+        return manifest
     records: dict[str, _WeightRecord] = {}
     offsets: dict[tuple[int, int], int] = {}
     total = 0
@@ -104,9 +85,20 @@ def _compact_weights(
                 "aliases": [alias for alias in entry.aliases if alias in names],
             }
         )
-    compact, header = _header(records)
-    if bundle is None:
-        return compact
+    return _header(records)[0]
+
+
+def _compact_weights(
+    bundle: Path, manifest: _WeightManifest, compact: _WeightManifest
+) -> None:
+    """Reuse the packed benchmark weights without converting them again."""
+    if compact is manifest:
+        return
+    _, header = _header(compact.entries)
+    offsets = {
+        (manifest.entries[r.name].offset, r.size): r.offset
+        for r in compact.entries.values()
+    }
     # The header and offsets only shrink, so moving in source order is overlap-safe.
     with bundle.open("r+b") as file:
         file.write(header)
@@ -122,8 +114,7 @@ def _compact_weights(
                     raise ValueError("truncated weight bundle during compaction")
                 file.seek(destination + start)
                 file.write(data)
-        file.truncate(compact.data_start + total)
-    return compact
+        file.truncate(compact.data_start + compact.payload_size)
 
 
 def _read_manifest(bundle: Path) -> _WeightManifest:

@@ -117,9 +117,12 @@ Measurements use the selected machine and thread count. Exact workloads and sear
 RDL + checkpoints
       -> validate references and infer shapes/dtypes
       -> simplify computation and select kernels
-      -> pack weights and plan execution/memory
+      -> plan execution, memory and weight storage
+      -> write the selected weights, constants, kernels and processing assets
       -> verify and publish a compiled directory
 ```
+
+At depth `none`, `--dry-run` stops after planning. A full compile writes only the weights used by that plan. At depths `low` and `high`, tuning packs candidate weights in a temporary bundle for measurements. The writer keeps the selected representations and compacts the bundle in place.
 
 Kernel selection considers the computation, supported dtypes/layouts and available hardware/software. It can retain different choices for different workload sizes. Memory planning reuses intermediate storage after its consumers finish; caches remain persistent state.
 

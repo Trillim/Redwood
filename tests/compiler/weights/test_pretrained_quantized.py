@@ -10,7 +10,7 @@ import pytest
 
 from redwood.compiler.weights.bundle import _read_manifest, _write_weights
 from redwood.compiler.weights.reader import _load_checkpoint, _read_bytes
-from redwood.compiler.weights.resolve import _entry, _resolve_payloads
+from redwood.compiler.weights.resolve import _entry, _plan_weights, _resolve_payloads
 from redwood.compiler.weights.weights_dataclasses import _WeightIndex, _WeightRequest
 from redwood.compiler.weights.weights_pydantic_models import _CheckpointConfig
 
@@ -77,7 +77,8 @@ def test_original_packed_checkpoint_bytes(model: str, tmp_path: Path) -> None:
         _WeightRequest(entry.identity, "fp32", name=entry.identity + "@fp32"),
     ]
     destination = tmp_path / "weights.bin"
-    manifest = _write_weights(_resolve_payloads(index, requests), destination)
+    plan = _plan_weights(index, requests)
+    manifest = _write_weights(_resolve_payloads(index, plan), destination)
     assert _read_manifest(destination) == manifest
     converted = next(r for r in manifest.entries.values() if r.dtype == "fp32")
     with destination.open("rb") as file:

@@ -7,7 +7,7 @@ from pathlib import Path
 import pytest
 
 from redwood.compiler.weights.bundle import _read_manifest, _write_weights
-from redwood.compiler.weights.resolve import _resolve_payloads
+from redwood.compiler.weights.resolve import _plan_weights, _resolve_payloads
 from redwood.compiler.weights.weights_dataclasses import _WeightIndex, _WeightRequest
 
 from .helpers import payload, raw, source
@@ -22,7 +22,8 @@ def test_bundle_alignment_aliases_conversion_and_provenance(tmp_path: Path) -> N
         _WeightRequest("projection", "fp32", name="float"),
     ]
     path = tmp_path / "weights.bin"
-    manifest = _write_weights(_resolve_payloads(index, requests), path)
+    plan = _plan_weights(index, requests)
+    manifest = _write_weights(_resolve_payloads(index, plan), path)
     assert _read_manifest(path) == manifest
     data = path.read_bytes()
     assert struct.unpack("<Q", data[:8])[0] == manifest.data_start - 8
@@ -55,7 +56,7 @@ def test_failed_write_preserves_existing_destination(tmp_path: Path) -> None:
     destination = tmp_path / "weights.bin"
     original = raw(entry)
     destination.write_bytes(original)
-    resolved = list(_resolve_payloads(index, requests))
+    resolved = list(_resolve_payloads(index, _plan_weights(index, requests)))
     from dataclasses import replace
 
     broken = replace(resolved[0], chunks=iter([(resolved[0].record.size, original)]))
@@ -64,20 +65,16 @@ def test_failed_write_preserves_existing_destination(tmp_path: Path) -> None:
     assert destination.read_bytes() == original
     assert not destination.with_suffix(".bin.partial").exists()
     with pytest.raises(ValueError, match="duplicate"):
-        _write_weights(_resolve_payloads(index, requests * 2), destination)
+        _plan_weights(index, requests * 2)
 
 
 @pytest.mark.parametrize("damage", ["short", "length", "trailing", "truncated_payload"])
 def test_bundle_rejects_corruption(tmp_path: Path, damage: str) -> None:
     entry = source()
     destination = tmp_path / "weights.bin"
-    _write_weights(
-        _resolve_payloads(
-            _WeightIndex(sources={"projection": entry}),
-            [_WeightRequest("projection", "bf16")],
-        ),
-        destination,
-    )
+    index = _WeightIndex(sources={"projection": entry})
+    plan = _plan_weights(index, [_WeightRequest("projection", "bf16")])
+    _write_weights(_resolve_payloads(index, plan), destination)
     data = destination.read_bytes()
     if damage == "short":
         data = data[:4]

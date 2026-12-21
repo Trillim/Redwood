@@ -9,6 +9,8 @@ from numpy.typing import NDArray
 from redwood.compiler.artifacts.artifact_dataclasses import _Layout
 from redwood.compiler.compiler_dataclasses import _Inference
 from redwood.compiler.passes.passes_dataclasses import _Selection
+from redwood.compiler.weights.weights_dataclasses import _WeightIndex
+from redwood.compiler.weights.weights_pydantic_models import _WeightManifest
 from redwood.rdl import Graph
 
 
@@ -27,3 +29,5 @@ class PlannedCase:
     selection: _Selection
     layout: _Layout
     directory: Path
+    weights: _WeightIndex
+    manifest: _WeightManifest

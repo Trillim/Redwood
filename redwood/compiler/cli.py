@@ -11,7 +11,7 @@ from typing import Never
 
 from pydantic import ValidationError
 
-from .compiler_dataclasses import _CompileArguments, _DryRun, _KernelArguments
+from .compiler_dataclasses import _CompileArguments, _KernelArguments
 from .compiler_pydantic_models import _CompileRequest
 from .kernels.kernel_pydantic_models import _KernelRequest
 
@@ -80,6 +80,40 @@ def _parse_args(args: Sequence[str]) -> tuple[_CompileRequest, bool]:
         parser.error(f"{field}: {detail['msg']}")
 
 
+def _estimate(request: _CompileRequest) -> dict[str, object]:
+    from .compile import _output_path, _plan, _prepare
+
+    if request.depth != "none":
+        warnings.warn("--dry-run always uses --depth none", stacklevel=2)
+        request = request.model_copy(update={"depth": "none"})
+    output = _output_path(request)
+    if output.exists():
+        warnings.warn(f"output directory already exists: {output}", stacklevel=2)
+
+    plan = _plan(_prepare(request))
+    model = plan.executable
+    memory = {
+        "weights": plan.weights.payload_size,
+        "constants": len(plan.constants),
+        "cache": model.cache_size,
+        "arena": model.arena_size,
+    }
+    compiled = plan.disk_size
+    result: dict[str, object] = {
+        "backend": model.backend,
+        "threads": model.threads,
+        "disk": {"compiled": compiled, "peak": compiled},
+        "memory": {**memory, "total": sum(memory.values())},
+        "processing": model.processing.model_dump() if model.processing else None,
+    }
+    for key, tensors in (("inputs", model.inputs), ("outputs", model.outputs)):
+        result[key] = {
+            name: model.buffers[buffer].model_dump(include={"dtype", "maximum_shape"})
+            for name, buffer in tensors.items()
+        }
+    return result
+
+
 def _compile(args: Sequence[str]) -> None:
     from .compile import _compile_model
 
@@ -87,35 +121,13 @@ def _compile(args: Sequence[str]) -> None:
     if not dry_run:
         _compile_model(request, progress=print)
         return
-    sizes = _DryRun()
     errors: list[str] = []
-    result: dict[str, object] = {}
     with warnings.catch_warnings(record=True) as caught, redirect_stdout(sys.stderr):
         try:
-            model = _compile_model(request, dry_run=sizes)
+            result = _estimate(request)
         except Exception as error:  # noqa: BLE001 - RDL can raise arbitrary exceptions.
             errors.append(str(error) or type(error).__name__)
-        else:
-            memory = {
-                "weights": sizes.weights,
-                "constants": sizes.constants,
-                "cache": model.cache_size,
-                "arena": model.arena_size,
-            }
-            result["backend"] = model.backend
-            result["threads"] = model.threads
-            result["processing"] = (
-                model.processing.model_dump() if model.processing else None
-            )
-            result["disk"] = {"compiled": sizes.compiled, "peak": sizes.peak}
-            result["memory"] = {**memory, "total": sum(memory.values())}
-            for key, tensors in (("inputs", model.inputs), ("outputs", model.outputs)):
-                result[key] = {
-                    name: model.buffers[buffer].model_dump(
-                        include={"dtype", "maximum_shape"}
-                    )
-                    for name, buffer in tensors.items()
-                }
+            result = {}
     result["warnings"] = [str(item.message) for item in caught]
     result["errors"] = errors
     print(json.dumps(result, indent=2))

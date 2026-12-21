@@ -1,12 +1,10 @@
 from __future__ import annotations
 
-import shutil
 from collections.abc import Mapping
 from pathlib import Path
 
 from ...processing.processing_pydantic_models import _ProcessingSpec
 from ...rdl.core.graph import Graph
-from ..compiler_dataclasses import _DryRun
 
 _ASSETS = {
     "normalizer.json",
@@ -31,12 +29,12 @@ _ASSETS = {
 
 
 def _processing(
-    graph: Graph, checkpoints: Mapping[str, Path], destination: Path | _DryRun
+    graph: Graph, checkpoints: Mapping[str, Path], assets_to_copy: dict[str, Path]
 ) -> _ProcessingSpec | None:
     if graph._processing is None:
         return None
     spec = _ProcessingSpec.model_validate(graph._processing)
-    copied: dict[Path, str] = {}
+    directories: dict[Path, str] = {}
     assets: dict[str, str] = {}
     for name, checkpoint in spec.assets.items():
         if not name.isidentifier():
@@ -80,8 +78,8 @@ def _processing(
             raise ValueError(
                 f"missing {name} assets in {source}; supply an asset checkpoint binding or leave processing empty for custom callbacks"
             )
-        if source in copied:
-            assets[name] = copied[source]
+        if source in directories:
+            assets[name] = directories[source]
             continue
         relative = f"processing/{name}"
         files = [
@@ -92,13 +90,8 @@ def _processing(
                 f"no processor assets found for {checkpoint!r} in {source}"
             )
         files.extend((source / "chat_templates").glob("*.jinja"))
-        if isinstance(destination, _DryRun):
-            destination.compiled += sum(path.stat().st_size for path in files)
-        else:
-            for path in files:
-                target = destination / relative / path.relative_to(source)
-                target.parent.mkdir(parents=True, exist_ok=True)
-                shutil.copyfile(path, target)
-        copied[source] = relative
+        for path in files:
+            assets_to_copy[f"{relative}/{path.relative_to(source).as_posix()}"] = path
+        directories[source] = relative
         assets[name] = relative
     return spec.model_copy(update={"assets": assets})
