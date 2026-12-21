@@ -36,11 +36,10 @@ def _main() -> None:
             print(_VERSION)
             return
         if arguments[0] == "compile":
-            from .compiler.cli import _parse_args
-            from .compiler.compile import _compile_model
+            from .compiler.cli import _compile
 
             try:
-                _compile_model(_parse_args(arguments[1:]), progress=print)
+                _compile(arguments[1:])
             except (OSError, ValueError, RuntimeError) as error:
                 print(f"Compilation failed: {error}", file=_sys.stderr)
                 raise SystemExit(1) from None

@@ -1,12 +1,17 @@
 from __future__ import annotations
 
+import json
+import sys
+import warnings
 from argparse import ArgumentParser, ArgumentTypeError
 from collections.abc import Sequence
+from contextlib import redirect_stdout
 from pathlib import Path
+from typing import Never
 
 from pydantic import ValidationError
 
-from .compiler_dataclasses import _CompileArguments, _KernelArguments
+from .compiler_dataclasses import _CompileArguments, _DryRun, _KernelArguments
 from .compiler_pydantic_models import _CompileRequest
 from .kernels.kernel_pydantic_models import _KernelRequest
 
@@ -18,8 +23,15 @@ def _checkpoint(value: str) -> tuple[str, Path]:
     return name, Path(path)
 
 
-def _parse_args(args: Sequence[str] | None = None) -> _CompileRequest:
-    parser = ArgumentParser(prog="redwood compile")
+class _DryRunParser(ArgumentParser):
+    def error(self, message: str) -> Never:
+        print(json.dumps({"warnings": [], "errors": [message]}, indent=2))
+        raise SystemExit(1)
+
+
+def _parse_args(args: Sequence[str]) -> tuple[_CompileRequest, bool]:
+    parser_type = _DryRunParser if "--dry-run" in args else ArgumentParser
+    parser = parser_type(prog="redwood compile")
     parser.add_argument("rdl_path", type=Path)
     parser.add_argument(
         "checkpoints",
@@ -29,6 +41,11 @@ def _parse_args(args: Sequence[str] | None = None) -> _CompileRequest:
         help="bind each RDL checkpoint name to its weights file or directory",
     )
     parser.add_argument("--output", type=Path)
+    parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="print JSON estimates at depth none without writing a model",
+    )
     parser.add_argument("--backend", choices=("scalar", "x86", "neon", "metal"))
     parser.add_argument("--depth", choices=("none", "low", "high"), default="none")
     parser.add_argument("--threads", type=int)
@@ -56,11 +73,50 @@ def _parse_args(args: Sequence[str] | None = None) -> _CompileRequest:
     if arguments.threads is not None:
         values["threads"] = arguments.threads
     try:
-        return _CompileRequest.model_validate(values)
+        return _CompileRequest.model_validate(values), arguments.dry_run
     except ValidationError as error:
         detail = error.errors()[0]
         field = ".".join(str(item) for item in detail["loc"])
         parser.error(f"{field}: {detail['msg']}")
+
+
+def _compile(args: Sequence[str]) -> None:
+    from .compile import _compile_model
+
+    request, dry_run = _parse_args(args)
+    if not dry_run:
+        _compile_model(request, progress=print)
+        return
+    sizes = _DryRun()
+    errors: list[str] = []
+    result: dict[str, object] = {}
+    with warnings.catch_warnings(record=True) as caught, redirect_stdout(sys.stderr):
+        try:
+            model = _compile_model(request, dry_run=sizes)
+        except Exception as error:  # noqa: BLE001 - RDL can raise arbitrary exceptions.
+            errors.append(str(error) or type(error).__name__)
+        else:
+            memory = {
+                "weights": sizes.weights,
+                "constants": sizes.constants,
+                "cache": model.cache_size,
+                "arena": model.arena_size,
+            }
+            result = model.model_dump(include={"backend", "threads", "processing"})
+            result["disk"] = {"compiled": sizes.compiled, "peak": sizes.peak}
+            result["memory"] = {**memory, "total": sum(memory.values())}
+            for key, tensors in (("inputs", model.inputs), ("outputs", model.outputs)):
+                result[key] = {
+                    name: model.buffers[buffer].model_dump(
+                        include={"dtype", "maximum_shape"}
+                    )
+                    for name, buffer in tensors.items()
+                }
+    result["warnings"] = [str(item.message) for item in caught]
+    result["errors"] = errors
+    print(json.dumps(result, indent=2))
+    if errors:
+        raise SystemExit(1)
 
 
 def _parse_kernel_args(args: Sequence[str] | None = None) -> _KernelRequest:
