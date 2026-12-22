@@ -6,6 +6,7 @@ from pathlib import Path
 
 from ...processing.processing_pydantic_models import _ProcessingSpec
 from ...rdl.core.graph import Graph
+from ..compiler_dataclasses import _DryRun
 
 _ASSETS = {
     "normalizer.json",
@@ -30,7 +31,7 @@ _ASSETS = {
 
 
 def _processing(
-    graph: Graph, checkpoints: Mapping[str, Path], destination: Path
+    graph: Graph, checkpoints: Mapping[str, Path], destination: Path | _DryRun
 ) -> _ProcessingSpec | None:
     if graph._processing is None:
         return None
@@ -83,7 +84,6 @@ def _processing(
             assets[name] = copied[source]
             continue
         relative = f"processing/{name}"
-        target = destination / relative
         files = [
             path for path in source.iterdir() if path.is_file() and path.name in _ASSETS
         ]
@@ -91,14 +91,14 @@ def _processing(
             raise ValueError(
                 f"no processor assets found for {checkpoint!r} in {source}"
             )
-        target.mkdir(parents=True)
-        for path in files:
-            shutil.copyfile(path, target / path.name)
-        templates = source / "chat_templates"
-        if templates.is_dir():
-            (target / "chat_templates").mkdir()
-            for path in templates.glob("*.jinja"):
-                shutil.copyfile(path, target / "chat_templates" / path.name)
+        files.extend((source / "chat_templates").glob("*.jinja"))
+        if isinstance(destination, _DryRun):
+            destination.compiled += sum(path.stat().st_size for path in files)
+        else:
+            for path in files:
+                target = destination / relative / path.relative_to(source)
+                target.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(path, target)
         copied[source] = relative
         assets[name] = relative
     return spec.model_copy(update={"assets": assets})

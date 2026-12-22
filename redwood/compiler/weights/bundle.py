@@ -9,7 +9,7 @@ from .. import dtype as _codec
 from .packing import _validate_packing
 from .reader import _unchanged
 from .streaming import _CHUNK_BYTES, _chunks
-from .weights_dataclasses import _ResolvedWeight, _WeightSource
+from .weights_dataclasses import _ResolvedWeight
 from .weights_pydantic_models import _WeightManifest, _WeightRecord
 
 
@@ -25,17 +25,13 @@ def _header(records: dict[str, _WeightRecord]) -> tuple[_WeightManifest, bytes]:
     return manifest, struct.pack("<Q", length) + header.ljust(length, b" ")
 
 
-def _write_weights(
+def _plan_weights(
     weights: Iterable[_ResolvedWeight],
-    destination: Path,
-) -> _WeightManifest:
-    """Write resolved tensor payloads into a version 1 weight bundle."""
-    destination = destination.resolve()
+) -> tuple[_WeightManifest, bytes, list[tuple[_ResolvedWeight, int]]]:
     records: dict[str, _WeightRecord] = {}
-    work: dict[tuple[str, DType, str], tuple[_ResolvedWeight, int]] = {}
+    work: list[tuple[_ResolvedWeight, int]] = []
     offsets: dict[tuple[str, DType, str], int] = {}
     names_by_key: dict[tuple[str, DType, str], list[str]] = {}
-    sources: dict[_WeightSource, None] = {}
     total = 0
     for weight in weights:
         record = weight.record
@@ -46,16 +42,26 @@ def _write_weights(
         if key not in offsets:
             total = (total + 63) // 64 * 64
             offsets[key] = total
-            work[key] = weight, total
+            work.append((weight, total))
             total += record.size
         records[record.name] = record.model_copy(update={"offset": offsets[key]})
-        sources.update(dict.fromkeys(weight.sources))
     for names in names_by_key.values():
         for name in names:
             records[name] = records[name].model_copy(
                 update={"aliases": [alias for alias in names if alias != name]}
             )
     manifest, header = _header(records)
+    return manifest, header, work
+
+
+def _write_weights(
+    weights: Iterable[_ResolvedWeight],
+    destination: Path,
+) -> _WeightManifest:
+    weights = list(weights)
+    manifest, header, work = _plan_weights(weights)
+    destination = destination.resolve()
+    sources = {source for weight in weights for source in weight.sources}
     source_paths = {source.path for source in sources}
     temporary = destination.with_suffix(destination.suffix + ".partial")
     if destination in source_paths or temporary in source_paths:
@@ -64,8 +70,8 @@ def _write_weights(
     try:
         with temporary.open("w+b", buffering=_CHUNK_BYTES) as output:
             output.write(header)
-            output.truncate(manifest.data_start + total)
-            for weight, offset in work.values():
+            output.truncate(manifest.data_start + manifest.payload_size)
+            for weight, offset in work:
                 for position, data in weight.chunks:
                     if position < 0 or position + len(data) > weight.record.size:
                         raise RuntimeError(
@@ -82,7 +88,7 @@ def _write_weights(
 
 
 def _compact_weights(
-    bundle: Path, manifest: _WeightManifest, names: set[str]
+    bundle: Path | None, manifest: _WeightManifest, names: set[str]
 ) -> _WeightManifest:
     """Keep only selected payloads in the compiler's temporary bundle."""
     records: dict[str, _WeightRecord] = {}
@@ -103,6 +109,8 @@ def _compact_weights(
             }
         )
     compact, header = _header(records)
+    if bundle is None:
+        return compact
     # The header and offsets only shrink, so moving in source order is overlap-safe.
     with bundle.open("r+b") as file:
         file.write(header)
@@ -167,12 +175,6 @@ def _read_manifest(bundle: Path) -> _WeightManifest:
         if begin < end:
             raise ValueError("overlapping weight bundle entries")
         end = stop
-    if (
-        max(
-            (entry.offset + entry.size for entry in manifest.entries.values()),
-            default=0,
-        )
-        != size
-    ):
+    if manifest.payload_size != size:
         raise ValueError("unreferenced weight bundle bytes")
     return manifest

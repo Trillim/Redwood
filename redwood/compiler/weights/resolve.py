@@ -358,12 +358,16 @@ def _read_values(source: _WeightSource, start: int, count: int) -> NDArray[np.ge
     return cast(NDArray[np.generic], values)
 
 
-def _provenance(source: _WeightSource) -> _SourceProvenance:
+def _checksum(source: _WeightSource) -> str:
     _unchanged(source)
     digest = hashlib.sha256()
     for start, size in _chunks(source.size):
         digest.update(_read_bytes(source, start, size))
     _unchanged(source)
+    return digest.hexdigest()
+
+
+def _provenance(source: _WeightSource, metadata_only: bool) -> _SourceProvenance:
     return _SourceProvenance(
         checkpoint=source.checkpoint,
         tensor=source.tensor,
@@ -372,7 +376,8 @@ def _provenance(source: _WeightSource) -> _SourceProvenance:
         shape=list(source.shape),
         offset=source.offset,
         size=source.size,
-        sha256=digest.hexdigest(),
+        # Keep the serialized header size unchanged without reading the tensor.
+        sha256="0" * 64 if metadata_only else _checksum(source),
     )
 
 
@@ -750,6 +755,8 @@ def _encoded_chunks(
 def _resolve_payloads(
     index: _WeightIndex,
     requests: Sequence[_WeightRequest] | None = None,
+    *,
+    metadata_only: bool = False,
 ) -> Iterator[_ResolvedWeight]:
     if requests is None:
         targets: dict[str, set[tuple[DType, str]]] = {}
@@ -780,14 +787,17 @@ def _resolve_payloads(
         )
         for source in sources:
             if source not in fingerprints:
-                fingerprints[source] = _provenance(source)
+                fingerprints[source] = _provenance(source, metadata_only)
         for tied in entry.tied_sources:
-            if fingerprints[tied].sha256 != fingerprints[entry.source].sha256:
+            if (
+                not metadata_only
+                and fingerprints[tied].sha256 != fingerprints[entry.source].sha256
+            ):
                 raise ValueError(
                     f"tied checkpoint weights have different values: {entry.identity}"
                 )
         for component, other in entry.tied_components:
-            if (
+            if metadata_only or (
                 component.dtype == other.dtype
                 and fingerprints[component].sha256 == fingerprints[other].sha256
             ):
@@ -821,5 +831,7 @@ def _resolve_payloads(
             entry.identity,
             record,
             sources,
-            _encoded_chunks(entry, request.dtype, scales, request.packing),
+            iter(())
+            if metadata_only
+            else _encoded_chunks(entry, request.dtype, scales, request.packing),
         )

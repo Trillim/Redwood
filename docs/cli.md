@@ -21,6 +21,7 @@ Supply each checkpoint as a named `NAME=PATH` argument.
 | `NAME=PATH` | A checkpoint or processing-asset binding | As required by the RDL |
 | `--output PATH` | New compiled model directory | Versioned `compiled/` directory |
 | `--backend scalar\|x86\|neon\|metal` | Target backend | Host backend |
+| `--dry-run` | Print validation results and byte estimates as JSON | Off |
 | `--depth none\|low\|high` | Kernel search effort | `none` |
 | `--threads N` | Tuning threads and default execution threads | CPU count reported to Python |
 | `--max-input-size N` | Default bound for variable input dimensions | `4096` |
@@ -28,6 +29,19 @@ Supply each checkpoint as a named `NAME=PATH` argument.
 The [Metal backend](installation.md#metal-on-apple-silicon) targets Apple silicon. Omit `--threads` for Metal during compilation and execution. The GPU manages its own threads.
 
 Compilation validates checkpoint paths early. Ctrl+C stops compilation and removes incomplete output. See [compiler](compiler.md) for bounds, search levels and artifacts.
+
+### Estimate resources before compiling
+
+```sh
+redwood compile model.rdl checkpoint=/path/to/weights --dry-run
+```
+
+A dry run always uses `--depth none`. It validates the graph and matches kernels without benchmarking, reading weight values or writing a model. Checks that compare tensor values still require a full compile.
+
+The JSON includes the backend, threads, processing specification, input and output dtypes and maximum shapes, warnings and errors. Validation errors give exit code 1.
+
+- `disk.compiled` includes weights, constants, processing assets, kernels and the executable manifest. `disk.peak` also accounts for temporary weight storage before compaction.
+- `memory.total` sums packed weights, constants, cache and arena for one session. All sizes are in bytes.
 
 ## `redwood run`
 
