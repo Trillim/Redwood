@@ -112,70 +112,63 @@ static void spin_pause(void) {
 #endif
 }
 
-static RedwoodStatus execute_tasks(
-    RedwoodCpuWorker *worker, RedwoodTask task,
-    void *task_context, size_t task_count, bool parallel
-) {
-    RedwoodCpuContext *backend = worker->backend;
+static void execute_tasks(RedwoodCpuContext *backend, size_t worker) {
     size_t completed = 0;
-    RedwoodStatus status = REDWOOD_OK;
-    while (!is_cancelled(backend)) {
-        size_t index = parallel
-            ? std::atomic_fetch_add_explicit(&backend->next_task, 1, std::memory_order_relaxed)
-            : completed;
-        if (index >= task_count) {
-            break;
+    size_t available = backend->unclaimed.load(std::memory_order_relaxed);
+    while (available) {
+        /* A late worker can join a newer dispatch. Claim before reading its borrowed data. */
+        if (!backend->unclaimed.compare_exchange_weak(
+                available, available - 1, std::memory_order_acquire, std::memory_order_relaxed)) {
+            continue;
         }
-        status = task(task_context, index, worker->index);
         ++completed;
+        const size_t index = backend->task_count - available;
+        const auto status = is_cancelled(backend)
+            ? REDWOOD_CANCELLED
+            : backend->task(backend->task_context, index, worker);
         if (status != REDWOOD_OK) {
-            std::atomic_store_explicit(&backend->cancelled, true, std::memory_order_relaxed);
+            if (status != REDWOOD_CANCELLED) {
+                backend->failed.store(true, std::memory_order_relaxed);
+            }
+            redwood_cancel(backend);
+            /* Retire unclaimed tasks now. Other workers still own their in-flight tasks. */
+            completed += backend->unclaimed.exchange(0, std::memory_order_relaxed);
             break;
         }
+        available = backend->unclaimed.load(std::memory_order_relaxed);
     }
-    return status == REDWOOD_OK || status == REDWOOD_CANCELLED ? status : REDWOOD_ERROR;
+    if (completed) {
+        /* Publish all of this worker's writes once, after its last use of the task data. */
+        backend->pending.fetch_sub(completed, std::memory_order_release);
+    }
 }
 
-static void worker_main(void *context) {
-    auto *worker = static_cast<RedwoodCpuWorker *>(context);
-    RedwoodCpuContext *backend = worker->backend;
-    size_t generation = 0;
-    for (;;) {
-        uint64_t start = monotonic_nanoseconds();
-        size_t next = std::atomic_load_explicit(&backend->generation, std::memory_order_acquire);
-        while (!std::atomic_load_explicit(&backend->shutdown, std::memory_order_relaxed)
-               && generation == next) {
-            for (size_t pause = 0; pause < 1024 && generation == next; ++pause) {
-                spin_pause();
-                next = std::atomic_load_explicit(&backend->generation, std::memory_order_acquire);
-            }
-            if (generation != next) {
-                break;
-            }
-            uint64_t now = monotonic_nanoseconds();
-            if (now == 0 || now - start >= 10000000) {
-                /* Register and recheck under the dispatcher's wake-up mutex. */
-                std::unique_lock lock(backend->mutex);
-                ++backend->sleepers;
-                while (!std::atomic_load_explicit(&backend->shutdown, std::memory_order_relaxed)
-                       && generation == std::atomic_load_explicit(
-                           &backend->generation, std::memory_order_acquire)) {
-                    backend->work_ready.wait(lock);
-                }
-                --backend->sleepers;
-                next = std::atomic_load_explicit(&backend->generation, std::memory_order_acquire);
-            }
+static void worker_main(RedwoodCpuContext *backend, size_t worker) {
+    uint64_t idle_since = monotonic_nanoseconds();
+    size_t spins = 0;
+    while (!backend->shutdown.load(std::memory_order_relaxed)) {
+        if (backend->unclaimed.load(std::memory_order_relaxed)) {
+            execute_tasks(backend, worker);
+            idle_since = monotonic_nanoseconds();
+            spins = 0;
+            continue;
         }
-        if (std::atomic_load_explicit(&backend->shutdown, std::memory_order_relaxed)) {
-            break;
+        spin_pause();
+        if (++spins < 1024) {
+            continue;
         }
-        generation = next;
-        RedwoodTask task = backend->task;
-        void *task_context = backend->task_context;
-        size_t task_count = backend->task_count;
-        worker->status = execute_tasks(worker, task, task_context, task_count, true);
-        /* Publish task status and output writes before acknowledging this dispatch. */
-        std::atomic_store_explicit(&worker->generation, generation, std::memory_order_release);
+        spins = 0;
+        const uint64_t now = monotonic_nanoseconds();
+        if (now && now - idle_since < 10000000) {
+            continue;
+        }
+        std::unique_lock lock(backend->mutex);
+        ++backend->sleepers;
+        backend->work_ready.wait(lock, [backend] {
+            return backend->shutdown.load(std::memory_order_relaxed) ||
+                   backend->unclaimed.load(std::memory_order_relaxed);
+        });
+        --backend->sleepers;
     }
 }
 
@@ -186,76 +179,64 @@ static RedwoodStatus run(
     if (task_count == 0) {
         return REDWOOD_OK;
     }
-    backend->mutex.lock();
-    /* Every worker can claim one index past the end. */
-    if (backend->task != nullptr || task == nullptr ||
-        std::atomic_load_explicit(&backend->shutdown, std::memory_order_relaxed) ||
-        task_count > SIZE_MAX - backend->services.pool.worker_count) {
-        backend->mutex.unlock();
+    std::unique_lock lock(backend->mutex);
+    if (backend->task != nullptr || task == nullptr || backend->shutdown.load(std::memory_order_relaxed)) {
         return REDWOOD_ERROR;
     }
     if (is_cancelled(backend)) {
-        backend->mutex.unlock();
         return REDWOOD_CANCELLED;
     }
-    std::atomic_store_explicit(&backend->next_task, 0, std::memory_order_relaxed);
     backend->task_count = task_count;
     backend->task = task;
     backend->task_context = task_context;
-    bool parallel = task_count > 1 && backend->services.pool.worker_count > 1;
-    size_t generation = 0;
+    const bool parallel = task_count > 1 && backend->services.pool.worker_count > 1;
     if (parallel) {
-        generation = std::atomic_load_explicit(&backend->generation, std::memory_order_relaxed) + 1;
-        std::atomic_store_explicit(&backend->generation, generation, std::memory_order_release);
+        backend->pending.store(task_count, std::memory_order_relaxed);
+        backend->unclaimed.store(task_count, std::memory_order_release);
         if (backend->sleepers != 0) {
             backend->work_ready.notify_all();
         }
     }
-    backend->mutex.unlock();
-    RedwoodStatus status = execute_tasks(
-        &backend->workers[0], task, task_context, task_count, parallel);
+    lock.unlock();
+    RedwoodStatus status = REDWOOD_OK;
     if (parallel) {
-        /* Cancellation still drains every worker before releasing borrowed task data. */
-        for (size_t index = 1; index < backend->services.pool.worker_count; ++index) {
-            RedwoodCpuWorker *worker = &backend->workers[index];
-            while (std::atomic_load_explicit(&worker->generation, std::memory_order_acquire) != generation) {
-                spin_pause();
-            }
-            if (worker->status == REDWOOD_ERROR) {
-                status = REDWOOD_ERROR;
-            } else if (status == REDWOOD_OK && worker->status == REDWOOD_CANCELLED) {
-                status = REDWOOD_CANCELLED;
+        execute_tasks(backend, 0);
+        while (backend->pending.load(std::memory_order_acquire)) {
+            spin_pause();
+        }
+        if (backend->failed.load(std::memory_order_relaxed)) {
+            status = REDWOOD_ERROR;
+        }
+    } else {
+        for (size_t index = 0; index < task_count && !is_cancelled(backend); ++index) {
+            status = task(task_context, index, 0);
+            if (status != REDWOOD_OK) {
+                redwood_cancel(backend);
+                break;
             }
         }
     }
     if (status == REDWOOD_OK && is_cancelled(backend)) {
         status = REDWOOD_CANCELLED;
     }
-    backend->mutex.lock();
+    lock.lock();
     backend->task = nullptr;
     backend->task_context = nullptr;
-    backend->mutex.unlock();
-    return status;
+    return status == REDWOOD_OK || status == REDWOOD_CANCELLED ? status : REDWOOD_ERROR;
 }
 
 RedwoodBackend *redwood_create(size_t worker_count) {
-    if (worker_count == 0 || worker_count > SIZE_MAX / sizeof(RedwoodCpuWorker)) {
+    if (worker_count == 0) {
         return nullptr;
     }
     RedwoodCpuContext *backend = nullptr;
     try {
         backend = new RedwoodCpuContext{};
-        backend->services = {{backend, 0, run}, &blas_provider().functions};
+        backend->services = {{backend, worker_count, run}, &blas_provider().functions};
         backend->context = {&backend->services.pool, is_cancelled, backend, nullptr};
-        backend->workers = new RedwoodCpuWorker[worker_count]{};
-        for (size_t index = 0; index < worker_count; ++index) {
-            auto &worker = backend->workers[index];
-            worker.backend = backend;
-            worker.index = index;
-            if (index != 0) {
-                worker.thread = std::thread(worker_main, &worker);
-            }
-            ++backend->services.pool.worker_count;
+        backend->workers.reserve(worker_count - 1);
+        for (size_t index = 1; index < worker_count; ++index) {
+            backend->workers.emplace_back(worker_main, backend, index);
         }
     } catch (...) {
         if (backend) {
@@ -273,9 +254,8 @@ void redwood_destroy(RedwoodBackend *context) {
     backend->cancelled.store(true, std::memory_order_relaxed);
     backend->work_ready.notify_all();
     backend->mutex.unlock();
-    for (size_t index = 1; index < backend->services.pool.worker_count; ++index) {
-        backend->workers[index].thread.join();
+    for (auto &worker : backend->workers) {
+        worker.join();
     }
-    delete[] backend->workers;
     delete backend;
 }
