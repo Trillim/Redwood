@@ -6,6 +6,7 @@
 #include <condition_variable>
 #include <mutex>
 #include <thread>
+#include <vector>
 
 struct RedwoodBlasProvider {
     RedwoodBlas functions;
@@ -14,27 +15,19 @@ struct RedwoodBlasProvider {
 
 const RedwoodBlasProvider &blas_provider();
 
-struct RedwoodCpuContext;
-struct RedwoodCpuWorker {
-    alignas(64) std::atomic_size_t generation;
-    RedwoodStatus status;
-    RedwoodCpuContext *backend;
-    std::thread thread;
-    size_t index;
-};
-
 struct RedwoodCpuContext : RedwoodBackend {
     RedwoodCpuServices services;
-    RedwoodCpuWorker *workers;
+    std::vector<std::thread> workers;
     std::mutex mutex;
     std::condition_variable work_ready;
     std::atomic_bool shutdown;
     size_t sleepers;
-    alignas(64) std::atomic_size_t generation;
-    alignas(64) std::atomic_size_t next_task;
     size_t task_count;
     RedwoodTask task;
     void *task_context;
+    std::atomic_bool failed;
+    alignas(128) std::atomic_size_t unclaimed;
+    alignas(128) std::atomic_size_t pending;
 };
 
 #endif
