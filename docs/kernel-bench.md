@@ -33,12 +33,30 @@ redwood bench model ./bundle steps/*.npz --timing-only --save-outputs candidate 
 
 Use zero-padded filenames so the shell passes requests in order. `--timing-only` skips the second pass. `--save-outputs DIR` writes first-pass tensors to a new directory as `000000.npz`, `000001.npz` and so on. To measure numerical drift, replay identical tokens and compare logits at the same positions.
 
-* `arena_bytes` and `cache_bytes` come from the compiled memory plan. Weight and constant sizes are file lengths. These numbers do not measure peak resident memory.
-* Each step records input shapes, host copy volume and `wall_ms` around `Runtime.run`, excluding input loading, hashing and saving outputs. Use `steps[i].execute_ms` for the unprofiled worker time, including output materialization. Each pass starts cold. You can include an initial request to warm the model if the resulting cache state suits your workload.
+* `arena_bytes` and `cache_bytes` come from the compiled memory plan. Weight and constant sizes are file lengths. `largest_weight_bytes` lists the five largest named weight buffers in the base plan. These may share storage. These numbers do not measure peak resident memory.
+* Each step records input shapes, host copy volume and `wall_ms` around `Runtime.run`, excluding input loading, hashing and saving outputs. Use `steps[i].execute_ms` for the unprofiled worker time, including output materialization. Each pass starts with a fresh worker and empty session state. The OS file cache may still be warm. You can include an initial request to warm the model if the resulting cache state suits your workload.
 * For models with sampling events, `first_sample_ms` measures time to the first event. `decode_per_second` measures subsequent sample intervals. Both are null when the required events are absent.
 * `kernels` lists the executed kernels by total profiled time. Each row includes the call count, total and mean microseconds per call, and share of profiled native time (`native_pct`). Each step also gives the total `native_calls` and `profiling_slowdown_x` (profiled worker time divided by ordinary worker time). Per-call synchronization can exaggerate short Metal dispatches. When the ratio is large, compare call counts and confirm any change using unprofiled time.
 * `native_savings_pct_at_2x` estimates the percentage of profiled native time saved if just that kernel took half as long. A kernel with a 30% share would save 15% of native time. The estimate excludes time outside kernels. Use the unprofiled step time to measure end-to-end changes.
 * After recompiling, replay the same files and compare the output fingerprints in `steps[i].outputs` and the selected kernel names. A fingerprint change calls for a numerical or task-specific comparison.
+
+### Compare execution paths
+
+Use `--timing-only` first. If latency changes at a context boundary, profile steps with the same input shapes on both sides and one more step after it. Include the prefix in both runs. On each profiled step, `compared_step` points to the previous profiled step with matching input names and shapes. `kernel_call_deltas` gives signed changes, including kernels that disappeared. Matching shapes can still have different data and cache lengths. A change in call count identifies a change in work. Measure its cost separately.
+
+* `caches` lists the compiled dtype, capacity shape, size in bytes and update mode by RDL name. A kernel name alone can be misleading about storage precision.
+* `cache_copies` gives the profiled host copy count, bytes and total copy time in microseconds by `read:NAME` or `write:NAME`. These count nonempty copies. The worker's broader `profiled_host_copy_us` includes cache instruction overhead. Use the ordinary pass's `host_copy_bytes` to check whether the same volume moved without profiling.
+* On Metal, `metal_sync_sites` counts executed `if_predicates` and nonempty `cache_snapshots`. Both paths request synchronization before host access. These counts cover two potential sources of waits. A request may find an empty queue, and several requests can share a single wait. The counts exclude the profiler's per-call fences, loop conditions and other synchronization. Copy time alone cannot tell you how long the GPU stalled.
+
+### Isolate first use
+
+`runtime_open_ms` measures construction of the first runtime, including worker startup. Compare it with `steps[0].wall_ms` and later steps of the same shape. A new worker can pay for its first use of a large mapped buffer inside the first request.
+
+```sh
+redwood bench model ./metal steps/*.npz --timing-only --probe-metal-weights
+```
+
+After replay, this optional macOS probe uses Clang and a separate process. It times a four-byte Metal copy from a small buffer (`metal_weights_probe.control_ms`), then from a fresh mapping of the entire bundle weights file (`first_ms`), then from that same mapping again (`repeat_ms`). Each duration runs from command submission through completion. The probe can take seconds on large bundles. It measures first use independently and leaves the replay timings untouched. File residency and system load can vary. Do not subtract the probe from model latency.
 
 Bundles requiring a custom weight loader need their own model driver. You can still time their C files with the kernel commands below.
 

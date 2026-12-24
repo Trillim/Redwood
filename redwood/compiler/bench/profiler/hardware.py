@@ -80,7 +80,7 @@ def _environment(req: _Request) -> _Environment:
     return _Environment(harness, features, _discover(tuple(backends)))
 
 
-def _hardware(env: _Environment, req: _Request) -> _Hardware:
+def _device() -> str:
     device = platform.processor() or platform.machine()
     if platform.system() == "Darwin":
         device = subprocess.check_output(
@@ -91,8 +91,12 @@ def _hardware(env: _Environment, req: _Request) -> _Hardware:
             if line.startswith("model name"):
                 device = line.partition(":")[2].strip()
                 break
+    return device
+
+
+def _hardware(env: _Environment, req: _Request) -> _Hardware:
     return _Hardware(
-        device,
+        _device(),
         platform.platform(),
         os.cpu_count(),
         req.backend,

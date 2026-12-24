@@ -117,6 +117,7 @@ class _ModelRequest(BaseModel):
     inputs: list[FilePath] = Field(min_length=1)
     threads: int | None = Field(ge=1, le=65536)
     output: _NewFile | None
+    probe_metal_weights: bool = False
     timing_only: bool
     profile_steps: tuple[int, ...] | None
     save_outputs: Path | None
@@ -139,7 +140,15 @@ class _ModelRequest(BaseModel):
         return self
 
 
+class _CopyStats(BaseModel):
+    ns: int
+    count: int
+    bytes: int
+
+
 class _RunStats(BaseModel):
+    instruction_ns: dict[str, tuple[int, int]] = Field(default_factory=dict)
+    copy_by_cache: dict[str, _CopyStats] = Field(default_factory=dict)
     execute_ns: int
     host_copy_bytes: int
     host_copy_ns: int = 0
