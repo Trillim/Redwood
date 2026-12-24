@@ -9,7 +9,7 @@ from pathlib import Path
 import numpy as np
 from pydantic import JsonValue
 
-from ....rdl import Gelu, Silu
+from ....rdl import Construct, Gelu, Silu
 from ....rdl.core import Graph, Input, Output, Tensor
 from ...artifacts.expressions import _byte_size
 from ...artifacts.parameters import _requirements
@@ -97,7 +97,9 @@ def _workload(
         signature = inspect.signature(kernel.pattern)
         bound = signature.bind(**tensors, **kwargs)
         bound.apply_defaults()
-        outputs = kernel.pattern(**bound.arguments)
+        # Preserve explicit attributes for matching even when they become literals in the body.
+        pattern = Construct(kernel.pattern) if attrs else kernel.pattern
+        outputs = pattern(**bound.arguments)
         for i, tensor in enumerate(outputs):
             Output(tensor, name=f"output_{i}")
     assert graph._region is not None
