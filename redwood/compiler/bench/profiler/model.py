@@ -1,16 +1,26 @@
 from __future__ import annotations
 
 import hashlib
+import subprocess
+from heapq import nlargest
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from time import perf_counter_ns
 from zipfile import BadZipFile, ZipFile
 
 import numpy as np
 from numpy.typing import NDArray
 
-from .... import _VERSION
+from .... import _VERSION, _VERSION_ROOT
 from ....runtime import Runtime
-from .profiler_dataclasses import _KernelTime, _ModelReport, _Step
+from .hardware import _device
+from .profiler_dataclasses import (
+    _CacheCopy,
+    _KernelTime,
+    _MetalWeights,
+    _ModelReport,
+    _Step,
+)
 from .profiler_pydantic_models import _ModelRequest, _RunStats
 
 
@@ -31,18 +41,97 @@ def _fingerprint(array: NDArray[np.generic]) -> str:
     return digest.hexdigest()
 
 
+def _probe_weights(path: Path) -> _MetalWeights:
+    root = _VERSION_ROOT / "bench"
+    root.mkdir(parents=True, exist_ok=True)
+    with TemporaryDirectory(dir=root) as folder:
+        binary = Path(folder) / "probe"
+        source = Path(__file__).with_name("metal_weights.m")
+        try:
+            subprocess.run(
+                [
+                    "clang",
+                    "-fobjc-arc",
+                    "-framework",
+                    "Foundation",
+                    "-framework",
+                    "Metal",
+                    str(source),
+                    "-o",
+                    str(binary),
+                ],
+                check=True,
+            )
+            result = subprocess.check_output([binary, path], text=True)
+        except (OSError, subprocess.CalledProcessError) as exc:
+            raise RuntimeError(f"Metal weights probe failed for {path}: {exc}") from exc
+    control, first, repeat = map(float, result.split())
+    return _MetalWeights(control, first, repeat)
+
+
+def _record_profile(
+    step: _Step, stats: _RunStats, before_step: _Step | None, *, metal: bool
+) -> None:
+    step.profiled_execute_ms = stats.execute_ns / 1e6
+    if step.execute_ms:
+        step.profiling_slowdown_x = step.profiled_execute_ms / step.execute_ms
+    step.profiled_host_copy_us = stats.host_copy_ns / 1e3
+    step.cache_copies = {
+        key: _CacheCopy(value.count, value.bytes, value.ns / 1e3)
+        for key, value in stats.copy_by_cache.items()
+    }
+    if metal:
+        # A host predicate or snapshot asks for a fence even if the queue is empty.
+        step.metal_sync_sites = {
+            "if_predicates": stats.instruction_ns.get("if", (0, 0))[1],
+            "cache_snapshots": sum(
+                copy.count
+                for key, copy in step.cache_copies.items()
+                if key.startswith("read:")
+            ),
+        }
+    timings = stats.native_by_kernel
+    if before_step is not None:
+        before = {row.kernel: row.calls for row in before_step.kernels}
+        for name in sorted(before.keys() | timings.keys()):
+            delta = timings.get(name, (0, 0))[1] - before.get(name, 0)
+            if delta:
+                step.kernel_call_deltas[name] = delta
+    step.native_calls = sum(calls for _, calls in timings.values())
+    total = sum(ns for ns, _ in timings.values())
+    for name, (ns, calls) in sorted(timings.items(), key=lambda pair: -pair[1][0]):
+        share = 100 * ns / total if total else 0.0
+        step.kernels.append(
+            _KernelTime(
+                kernel=name,
+                calls=calls,
+                total_us=ns / 1e3,
+                mean_us=ns / (calls * 1e3) if calls else 0.0,
+                native_pct=share,
+                native_savings_pct_at_2x=share / 2,
+            )
+        )
+
+
 def _replay(req: _ModelRequest) -> _ModelReport:
     steps: list[_Step] = []
+    previous: dict[tuple[tuple[str, tuple[int, ...]], ...], int] = {}
+    runtime_open_ms = 0.0
     selected = set(
         req.profile_steps if req.profile_steps is not None else range(len(req.inputs))
     )
-    if req.save_outputs:
-        req.save_outputs.expanduser().mkdir()
     # Replay the prefix from an empty cache. Only the selected steps need per-call fences.
     for replay in (False,) if req.timing_only else (False, True):
+        opened = perf_counter_ns()
         with Runtime(req.directory, threads=req.threads) as runtime:
+            if not replay:
+                runtime_open_ms = (perf_counter_ns() - opened) / 1e6
             worker = runtime._backend
             manifest = worker.manifest
+            if req.probe_metal_weights and manifest.backend != "metal":
+                raise ValueError("--probe-metal-weights requires a Metal bundle")
+            if not replay and req.save_outputs:
+                req.save_outputs.expanduser().mkdir()
             paths = req.inputs[: max(selected) + 1] if replay else req.inputs
             for i, path in enumerate(paths):
                 worker._profile = replay and i in selected
@@ -82,31 +171,23 @@ def _replay(req: _ModelRequest) -> _ModelReport:
                     )
                     continue
                 step = steps[i]
-                step.profiled_execute_ms = stats.execute_ns / 1e6
-                if step.execute_ms:
-                    step.profiling_slowdown_x = (
-                        step.profiled_execute_ms / step.execute_ms
-                    )
-                step.profiled_host_copy_us = stats.host_copy_ns / 1e3
+                shape = tuple(sorted(step.input_shapes.items()))
+                prior = previous.get(shape)
+                previous[shape] = i
+                step.compared_step = prior
                 step.profiled_outputs_match = digests == step.outputs
-                timings = stats.native_by_kernel
-                step.native_calls = sum(calls for _, calls in timings.values())
-                total = sum(ns for ns, _ in timings.values())
-                for name, (ns, calls) in sorted(
-                    timings.items(), key=lambda pair: -pair[1][0]
-                ):
-                    share = 100 * ns / total if total else 0.0
-                    step.kernels.append(
-                        _KernelTime(
-                            kernel=name,
-                            calls=calls,
-                            total_us=ns / 1e3,
-                            mean_us=ns / (calls * 1e3) if calls else 0.0,
-                            native_pct=share,
-                            native_savings_pct_at_2x=share / 2,
-                        )
-                    )
+                _record_profile(
+                    step,
+                    stats,
+                    steps[prior] if prior is not None else None,
+                    metal=manifest.backend == "metal",
+                )
     threads = None if manifest.backend == "metal" else req.threads or manifest.threads
+    weights = {
+        buffer.source: buffer.size
+        for buffer in manifest.buffers.values()
+        if buffer.storage == "weight" and buffer.source
+    }
     return _ModelReport(
         _VERSION,
         str(req.directory),
@@ -116,5 +197,19 @@ def _replay(req: _ModelRequest) -> _ModelReport:
         manifest.cache_size,
         (req.directory / manifest.weights).stat().st_size,
         (req.directory / manifest.constants).stat().st_size,
+        runtime_open_ms,
+        _device(),
+        {name: weights[name] for name in nlargest(5, weights, key=weights.__getitem__)},
+        {
+            name: {
+                key: entry[key]
+                for key in ("dtype", "shape", "size", "mode")
+                if key in entry
+            }
+            for name, entry in manifest.caches.items()
+        },
+        _probe_weights(req.directory / manifest.weights)
+        if req.probe_metal_weights
+        else None,
         steps,
     )

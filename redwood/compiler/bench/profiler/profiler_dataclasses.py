@@ -3,6 +3,8 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from pydantic import JsonValue
+
 from ...kernels.kernel_dataclasses import _Backend, _Kernel
 from ..bench_dataclasses import _ConcreteParameter, _Invocation
 
@@ -97,6 +99,20 @@ class _KernelTime:
     native_savings_pct_at_2x: float
 
 
+@dataclass(frozen=True, slots=True)
+class _CacheCopy:
+    count: int
+    bytes: int
+    total_us: float
+
+
+@dataclass(frozen=True, slots=True)
+class _MetalWeights:
+    control_ms: float
+    first_ms: float
+    repeat_ms: float
+
+
 @dataclass(slots=True)
 class _Step:
     inputs: str
@@ -113,6 +129,10 @@ class _Step:
     native_calls: int | None = None
     profiled_host_copy_us: float | None = None
     profiled_outputs_match: bool | None = None
+    cache_copies: dict[str, _CacheCopy] = field(default_factory=dict)
+    metal_sync_sites: dict[str, int] | None = None
+    compared_step: int | None = None
+    kernel_call_deltas: dict[str, int] = field(default_factory=dict)
     kernels: list[_KernelTime] = field(default_factory=list)
 
 
@@ -126,4 +146,9 @@ class _ModelReport:
     cache_bytes: int
     weights_file_bytes: int
     constants_file_bytes: int
+    runtime_open_ms: float
+    device: str
+    largest_weight_bytes: dict[str, int]
+    caches: dict[str, dict[str, JsonValue]]
+    metal_weights_probe: _MetalWeights | None
     steps: list[_Step]

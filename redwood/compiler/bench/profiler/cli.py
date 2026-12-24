@@ -180,6 +180,11 @@ def _bench(arguments: list[str]) -> None:
         parser.add_argument("directory", type=Path)
         parser.add_argument("inputs", nargs="+", type=Path, metavar="STEP.npz")
         parser.add_argument("--threads", type=int)
+        parser.add_argument(
+            "--probe-metal-weights",
+            action="store_true",
+            help="after replay, time first and repeated GPU reads of a fresh weights mapping",
+        )
         profiling = parser.add_mutually_exclusive_group()
         profiling.add_argument(
             "--profile-steps",
