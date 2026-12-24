@@ -71,9 +71,9 @@ def _probe_weights(path: Path) -> _MetalWeights:
             private_result = subprocess.check_output([binary, path, "private"])
         except (OSError, subprocess.CalledProcessError) as exc:
             raise RuntimeError(f"Metal weights probe failed for {path}: {exc}") from exc
-    control, first, repeat = map(float, result.split())
-    _, private, again = map(float, private_result.split())
-    return _MetalWeights(control, first, repeat, private, again)
+    return _MetalWeights(
+        *map(float, result.split()), *map(float, private_result.split())
+    )
 
 
 def _record_profile(

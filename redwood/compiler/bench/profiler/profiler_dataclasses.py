@@ -109,8 +109,13 @@ class _CacheCopy:
 @dataclass(frozen=True, slots=True)
 class _MetalWeights:
     control_ms: float
+    map_ms: float
+    bind_ms: float
     first_ms: float
     repeat_ms: float
+    private_control_ms: float
+    private_map_ms: float
+    private_bind_ms: float
     private_first_ms: float
     private_repeat_ms: float
 
