@@ -44,6 +44,7 @@ class _Request(BaseModel):
     variant: int = Field(ge=0)
     attrs: dict[str, JsonValue]
     sweep: str | None
+    cases: tuple[str, ...] = ()
     against: str | None
     reference: str | None
     random_bits: tuple[str, ...]
@@ -96,9 +97,12 @@ class _Request(BaseModel):
             raise ValueError("Metal manages its own threads")
         if (self.profile or self.trace) and not self.target.endswith(".c"):
             raise ValueError("profiling requires a .c source")
-        if self.trace and self.sweep:
+        if self.target in ("list", "calibrate") and (self.sweep or self.cases):
+            raise ValueError("--case and --sweep require a kernel")
+        multiple = self.sweep is not None or len(self.cases) > 1
+        if self.trace and multiple:
             raise ValueError("capture a trace for one shape at a time")
-        if (self.flops or self.traffic) and self.sweep:
+        if (self.flops or self.traffic) and multiple:
             raise ValueError("--flops and --bytes require a single shape")
         if self.no_roof and (self.peak or self.bandwidth):
             raise ValueError("roof overrides cannot be used with --no-roof")
@@ -124,12 +128,16 @@ class _ModelRequest(BaseModel):
     output: _NewFile | None
     replace: tuple[FilePath, ...] = ()
     probe_metal_weights: bool = False
+    token_input: str | None = Field(default=None, min_length=1)
+    token_axis: int = Field(default=0, ge=0)
     timing_only: bool
     profile_steps: tuple[int, ...] | None
     save_outputs: Path | None
 
     @model_validator(mode="after")
     def _indices(self) -> Self:
+        if self.token_axis and self.token_input is None:
+            raise ValueError("--token-axis requires --token-input")
         if self.profile_steps is not None and any(
             i < 0 or i >= len(self.inputs) for i in self.profile_steps
         ):

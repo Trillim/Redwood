@@ -66,11 +66,14 @@ def _probe_weights(path: Path) -> _MetalWeights:
                 ],
                 check=True,
             )
-            result = subprocess.check_output([binary, path], text=True)
+            # A reused Metal process can hide the cost of the second mapping.
+            result = subprocess.check_output([binary, path, "shared"])
+            private_result = subprocess.check_output([binary, path, "private"])
         except (OSError, subprocess.CalledProcessError) as exc:
             raise RuntimeError(f"Metal weights probe failed for {path}: {exc}") from exc
     control, first, repeat = map(float, result.split())
-    return _MetalWeights(control, first, repeat)
+    _, private, again = map(float, private_result.split())
+    return _MetalWeights(control, first, repeat, private, again)
 
 
 def _record_profile(
@@ -96,11 +99,19 @@ def _record_profile(
         }
     timings = stats.native_by_kernel
     if before_step is not None:
-        before = {row.kernel: row.calls for row in before_step.kernels}
+        step.wall_delta_ms = step.wall_ms - before_step.wall_ms
+        before = {row.kernel: row for row in before_step.kernels}
+        changes: dict[str, float] = {}
         for name in sorted(before.keys() | timings.keys()):
-            delta = timings.get(name, (0, 0))[1] - before.get(name, 0)
+            ns, calls = timings.get(name, (0, 0))
+            prior = before.get(name)
+            delta = calls - (prior.calls if prior else 0)
             if delta:
                 step.kernel_call_deltas[name] = delta
+            changes[name] = ns / 1e3 - (prior.total_us if prior else 0.0)
+        step.kernel_time_deltas_us = dict(
+            sorted(changes.items(), key=lambda item: abs(item[1]), reverse=True)
+        )
     step.native_calls = sum(calls for _, calls in timings.values())
     total = sum(ns for ns, _ in timings.values())
     for name, (ns, calls) in sorted(timings.items(), key=lambda pair: -pair[1][0]):
@@ -162,6 +173,7 @@ def _measure_model(req: _ModelRequest) -> _ModelReport:
     steps: list[_Step] = []
     previous: dict[tuple[tuple[str, tuple[int, ...]], ...], int] = {}
     runtime_open_ms = 0.0
+    tokens_seen = 0
     selected = set(
         req.profile_steps if req.profile_steps is not None else range(len(req.inputs))
     )
@@ -181,6 +193,14 @@ def _measure_model(req: _ModelRequest) -> _ModelReport:
             for i, path in enumerate(paths):
                 worker._profile = replay and i in selected
                 inputs = _inputs(path)
+                if not replay and req.token_input is not None:
+                    tensor = inputs.get(req.token_input)
+                    if tensor is None or tensor.ndim <= req.token_axis:
+                        raise ValueError(
+                            f"{path}: missing token input {req.token_input!r} or axis {req.token_axis}"
+                        )
+                    count = tensor.shape[req.token_axis]
+                    tokens_seen += count
                 start = perf_counter_ns()
                 outputs = runtime.run(inputs)
                 wall_ms = (perf_counter_ns() - start) / 1e6
@@ -214,6 +234,10 @@ def _measure_model(req: _ModelRequest) -> _ModelReport:
                             stats.host_copy_bytes,
                         )
                     )
+                    if req.token_input is not None:
+                        steps[-1].input_tokens_seen = tokens_seen
+                        if wall_ms:
+                            steps[-1].input_tokens_per_second = 1000 * count / wall_ms
                     continue
                 step = steps[i]
                 shape = tuple(sorted(step.input_shapes.items()))

@@ -36,12 +36,18 @@ def test_replay_separates_cache_snapshots_and_compares_matching_shapes(
     _bench(["plan", str(tmp_path / "model.rdl"), "--backend", "scalar"])
     plan = json.loads(capsys.readouterr().out)
     assert plan["selected_kernels"]["redwood_scalar_mul"] == 1
-    _bench(["model", str(bundle), *paths])
+    _bench(["model", str(bundle), *paths, "--token-input", "x"])
     report = json.loads(capsys.readouterr().out)
     assert report["caches"]["history"]["dtype"] == "fp32"
     first, other, on, off = report["steps"]
     assert "read:history" not in first["cache_copies"]
+    assert [step["input_tokens_seen"] for step in report["steps"]] == [1, 3, 4, 5]
+    assert other["input_tokens_per_second"] == pytest.approx(2000 / other["wall_ms"])
     assert other["compared_step"] is None
+    assert other["wall_delta_ms"] is None
+    assert on["wall_delta_ms"] == pytest.approx(on["wall_ms"] - first["wall_ms"])
+    mul = next(row for row in on["kernels"] if row["kernel"] == "redwood_scalar_mul")
+    assert off["kernel_time_deltas_us"]["redwood_scalar_mul"] == -mul["total_us"]
     assert on["compared_step"] == 0
     assert on["cache_copies"]["read:history"]["bytes"] == 3 * 4
     assert on["kernel_call_deltas"]["redwood_scalar_mul"] == 1

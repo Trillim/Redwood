@@ -35,9 +35,11 @@ Bench runs the sequence in order in a single session, so later requests see earl
 For a long sequence, profile representative steps by zero-based index. The first pass times every request. The second pass replays the prefix up to the last selected step, collecting per-kernel timings only at the requested positions. Skipped steps have empty kernel lists and null profile fields.
 
 ```sh
-redwood bench model ./bundle steps/*.npz --profile-steps 2,11 -o profile.json
+redwood bench model ./bundle steps/*.npz --token-input tokens --profile-steps 2,11 -o profile.json
 redwood bench model ./bundle steps/*.npz --timing-only --save-outputs candidate -o timing.json
 ```
+
+Use `--token-input tokens` when each row along axis 0 represents a new token. For a batch of one with shape [1, length], add `--token-axis 1`. Each step then reports `input_tokens_seen` across the whole replay and `input_tokens_per_second` for that request. Counts include padding and repeated inputs. They do not account for prefix reuse or eviction.
 
 Use zero-padded filenames so the shell passes requests in order. `--timing-only` skips the second pass. `--save-outputs DIR` writes first-pass tensors to a new directory as `000000.npz`, `000001.npz` and so on. To measure numerical drift, replay identical tokens and compare logits at the same positions.
 
@@ -64,6 +66,8 @@ The worker checks the native schema and buffer requirements. It cannot tell whet
 
 ### Compare execution paths
 
+To find operations that get slower as the cache grows, profile two full chunks with identical input shapes, one early and one late. `compared_step` identifies the preceding profiled step of that shape. `wall_delta_ms` compares ordinary request times. `kernel_time_deltas_us` lists changes in instrumented totals in descending order of absolute change, even when the call counts stay fixed. Positive values mean more time. Missing calls count as zero. Per-call synchronization can alter the ranking, so verify changes with unprofiled runs.
+
 Use `--timing-only` first. If latency changes at a context boundary, profile steps with the same input shapes on both sides and one more step after it. Include the prefix in both runs. On each profiled step, `compared_step` points to the previous profiled step with matching input names and shapes. `kernel_call_deltas` gives signed changes, including kernels that disappeared. Matching shapes can still have different data and cache lengths. A change in call count identifies a change in work. Measure its cost separately.
 
 * `caches` lists the compiled dtype, capacity shape, size in bytes and update mode by RDL name. A kernel name alone can be misleading about storage precision.
@@ -78,7 +82,7 @@ Use `--timing-only` first. If latency changes at a context boundary, profile ste
 redwood bench model ./metal steps/*.npz --timing-only --probe-metal-weights
 ```
 
-After replay, this optional macOS probe uses Clang and a separate process. It times a four-byte Metal copy from a small buffer (`metal_weights_probe.control_ms`), then from a fresh mapping of the entire bundle weights file (`first_ms`), then from that same mapping again (`repeat_ms`). Each duration runs from command submission through completion. The probe can take seconds on large bundles. It measures first use independently and leaves the replay timings untouched. File residency and system load can vary. Do not subtract the probe from model latency.
+After replay, this optional macOS probe uses Clang and a separate process for each mapping. It times a four-byte Metal copy from a small buffer (`control_ms`), a fresh read-only shared mapping of the entire weights file (`first_ms`, `repeat_ms`) and a writable private mapping (`private_first_ms`, `private_repeat_ms`). The shared trial runs first. Each duration covers submission through completion. The probe runs independently of the worker, so check which mapping the installed worker uses. File residency can differ between trials. Never subtract the probe from model latency.
 
 Bundles requiring a custom weight loader need their own model driver. You can still time their C files with the kernel commands below.
 
@@ -114,6 +118,16 @@ redwood bench redwood_metal_matmul a=Mx256 b=256x256 --backend metal --sweep M=1
 ```
 
 Supply each input as `name=shape:dtype`. Use positive dimensions separated by `x`, or `scalar` for rank zero. The default dtype is `fp32`. One sweep variable can appear in multiple dimensions or inputs. Use `--variant N` for a zero-based pattern index and `--attrs` for a JSON object of keyword arguments. JSON arrays become tuples.
+
+Use repeated `--case` arguments when dimensions must change together. For example, four-token blocks require 7,854 scores at length 31,415. Bench applies the query sweep to each pair in order, reusing the same build and calibration.
+
+```sh
+redwood bench block_attention.c q=Mx16x256 k=Lx2x256 v=Lx2x256 scores=MxB \
+  --attrs '{"block":4,"keep":512}' --backend neon --threads 20 \
+  --case L=4096,B=1024 --case L=31415,B=7854 --sweep M=1,512 --no-check
+```
+
+Use a source supporting those lengths. This timing example assumes separate correctness checks.
 
 The CLI traces the chosen pattern to infer output shapes and binds the native kernel directly. It supports concrete, contiguous inputs and infers physical pointer order from metadata. Stateful patterns, model-specific input distributions and noncontiguous views need model-level checks. Run only trusted kernels. The subprocess isolates crashes and applies a timeout but executes native code and Python metadata.
 
