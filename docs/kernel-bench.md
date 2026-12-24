@@ -82,7 +82,12 @@ Use `--timing-only` first. If latency changes at a context boundary, profile ste
 redwood bench model ./metal steps/*.npz --timing-only --probe-metal-weights
 ```
 
-After replay, this optional macOS probe uses Clang and a separate process for each mapping. It times a four-byte Metal copy from a small buffer (`control_ms`), a fresh read-only shared mapping of the entire weights file (`first_ms`, `repeat_ms`) and a writable private mapping (`private_first_ms`, `private_repeat_ms`). The shared trial runs first. Each duration covers submission through completion. The probe runs independently of the worker, so check which mapping the installed worker uses. File residency can differ between trials. Never subtract the probe from model latency.
+After replay, this optional macOS probe runs a Clang-built helper in a separate process for each mapping. It measures a read-only shared mapping first, then a writable private mapping with the same fields prefixed by `private_`.
+
+* `map_ms` times the file mapping and `bind_ms` times the creation of a Metal buffer over those pages.
+* `control_ms` times a four-byte copy from a small buffer. `first_ms` and `repeat_ms` time the first and second four-byte copies from the mapped weights. Copy times cover submission through completion.
+
+Compare the sum of mapping, binding and first copy for each mode. On the same machine the private mapping overhead can move between `mmap` and the first GPU access. Check which mapping the installed worker uses. The probe runs independently, and file residency can vary. Never subtract the probe from model latency.
 
 Bundles requiring a custom weight loader need their own model driver. You can still time their C files with the kernel commands below.
 

@@ -30,7 +30,9 @@ int main(int argc, const char **argv) {
         size_t mask = getpagesize() - 1;
         size_t size = (info.st_size + mask) & ~mask;
         int protection = shared ? PROT_READ : PROT_READ | PROT_WRITE;
+        uint64_t start = clock_gettime_nsec_np(CLOCK_MONOTONIC);
         void *data = mmap(NULL, size, protection, shared ? MAP_SHARED : MAP_PRIVATE, fd, 0);
+        double map_ms = (clock_gettime_nsec_np(CLOCK_MONOTONIC) - start) / 1e6;
         close(fd);
         if (data == MAP_FAILED) return 1;
         id<MTLDevice> device = MTLCreateSystemDefaultDevice();
@@ -39,13 +41,15 @@ int main(int argc, const char **argv) {
         id<MTLBuffer> dst = [device newBufferWithLength:4 options:MTLResourceStorageModeShared];
         if (!small || !dst || !queue) return 1;
         double control = read_word(queue, small, dst);
+        start = clock_gettime_nsec_np(CLOCK_MONOTONIC);
         id<MTLBuffer> weights = [device newBufferWithBytesNoCopy:data length:size
             options:MTLResourceStorageModeShared deallocator:^(void *p, NSUInteger n) { munmap(p, n); }];
+        double bind_ms = (clock_gettime_nsec_np(CLOCK_MONOTONIC) - start) / 1e6;
         if (!weights) return 1;
         double first = read_word(queue, weights, dst);
         double repeat = read_word(queue, weights, dst);
         if (control < 0 || first < 0 || repeat < 0) return 1;
-        printf("%.6f %.6f %.6f\n", control, first, repeat);
+        printf("%.6f %.6f %.6f %.6f %.6f\n", control, map_ms, bind_ms, first, repeat);
         return 0;
     }
 }
