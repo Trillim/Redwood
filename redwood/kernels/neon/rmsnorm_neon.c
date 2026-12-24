@@ -387,17 +387,16 @@ static RedwoodStatus normalize_pair(void *opaque, size_t pair, size_t worker) {
 
 typedef struct {
     RedwoodRMSNormTask *task;
-    size_t grain;
-} PairBatch;
+    size_t grain, tasks;
+    RedwoodTask worker;
+} Batch;
 
-static RedwoodStatus normalize_pair_batch(void *opaque, size_t tile, size_t worker) {
-    const PairBatch *batch = opaque;
-    size_t rows = batch->task->parameters->rows;
-    size_t pairs = rows / 2 + (rows % 2 != 0);
+static RedwoodStatus normalize_batch(void *opaque, size_t tile, size_t worker) {
+    const Batch *batch = opaque;
     size_t first = tile * batch->grain;
-    size_t count = pairs - first < batch->grain ? pairs - first : batch->grain;
-    for (size_t pair = first; pair < first + count; ++pair) {
-        RedwoodStatus status = normalize_pair(batch->task, pair, worker);
+    size_t count = batch->tasks - first < batch->grain ? batch->tasks - first : batch->grain;
+    for (size_t i = first; i < first + count; ++i) {
+        RedwoodStatus status = batch->worker(batch->task, i, worker);
         if (status != REDWOOD_OK) {
             return status;
         }
@@ -514,12 +513,15 @@ REDWOOD_KERNEL RedwoodStatus redwood_neon_rmsnorm(
         }
         return REDWOOD_OK;
     }
-    if (worker == normalize_pair && workers != 0) {
+    if (workers != 0) {
         size_t grain = tasks / workers / 2;
+        if (grain > 512) {
+            grain = 512;
+        }
         if (grain > 1) {
-            PairBatch batch = {&task, grain};
+            Batch batch = {&task, grain, tasks, worker};
             size_t tiles = tasks / grain + (tasks % grain != 0);
-            return context->thread_pool->run(context->thread_pool->context, tiles, normalize_pair_batch, &batch);
+            return context->thread_pool->run(context->thread_pool->context, tiles, normalize_batch, &batch);
         }
     }
     return context->thread_pool->run(context->thread_pool->context, tasks, worker, &task);

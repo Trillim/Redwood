@@ -251,6 +251,11 @@ REDWOOD_KERNEL RedwoodStatus redwood_neon_reduce_sum(
         size_t tiles = columns / 64 + (columns % 64 != 0);
         size_t tasks = p->outputs / columns * tiles;
         size_t workers = context->thread_pool->worker_count;
+        if (p->input_dtype == REDWOOD_FP32 && p->output_dtype == REDWOOD_FP32 &&
+            p->reduce_rank == 1 && p->reduce_count <= 16384 / p->outputs) {
+            task.tiles_per_task = tasks;
+            return sum_columns(&task, 0, 0);
+        }
         if (workers && tasks / workers >= 8) {
             task.tiles_per_task = tasks / workers / 4;
             tasks = tasks / task.tiles_per_task + (tasks % task.tiles_per_task != 0);

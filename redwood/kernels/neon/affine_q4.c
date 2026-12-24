@@ -18,7 +18,9 @@ static inline int32x4_t affine_dot(int32x4_t sum, int8x16_t a, int8x16_t b) {
 
 enum {
     BLOCK = 64, PANEL = 131072, LANES = 32,
-    GROUP_WORK = 2 * PANEL + 64 * 256,
+    GROUP_PANEL = 256 * 1024, GROUP_COLUMNS = 512,
+    GROUP_WORK = GROUP_PANEL + PANEL + 64 * GROUP_COLUMNS,
+    GROUP_LANES = (34 * 1024 * 1024) / sizeof(float) / GROUP_WORK,
     PACK_BYTES = 16 * 1024 * 1024
 };
 
@@ -63,8 +65,8 @@ static RedwoodStatus requirements(const void *parameters, size_t *inputs, size_t
         *scratch = LANES * PANEL * sizeof(float);
     }
     if (use_groups(p)) {
-        size_t elements = p->tokens * p->routes + p->experts + 1;
-        size_t bytes = LANES * GROUP_WORK * sizeof(float);
+        size_t elements = p->tokens * p->routes + 2 * p->experts + 1;
+        size_t bytes = GROUP_LANES * GROUP_WORK * sizeof(float);
         if (elements > (SIZE_MAX - bytes) / sizeof(size_t)) {
             return REDWOOD_ERROR;
         }
@@ -83,7 +85,7 @@ typedef struct {
     float *output, *panel;
     size_t columns, tiles, first_row;
     Activation *packed;
-    size_t *offsets, *slots;
+    size_t *offsets, *slots, *order;
     atomic_size_t next_expert;
 } Task;
 
@@ -307,20 +309,32 @@ static RedwoodStatus group_routes(const Task *task) {
         size_t expert = (size_t)redwood_load(task->indices, i, REDWOOD_INT64).i;
         task->slots[--task->offsets[expert]] = i;
     }
+    /* Start large experts first to limit the wait for the last lane. */
+    size_t head = 0, end = p->experts;
+    for (size_t i = 0; i < p->experts; ++i) {
+        if ((i & 4095) == 0 && cancelled(task)) {
+            return REDWOOD_CANCELLED;
+        }
+        size_t count = task->offsets[i + 1] - task->offsets[i];
+        if (count >= 64) {
+            task->order[head++] = i;
+        } else {
+            task->order[--end] = i;
+        }
+    }
     return REDWOOD_OK;
 }
 
 static RedwoodStatus grouped(void *data, size_t lane, size_t worker) {
-    (void)worker;
     Task *task = data;
     const Parameters *p = task->p;
     const RedwoodBlas *blas = redwood_blas(task->context);
     float *weights = task->panel + lane * GROUP_WORK;
-    float *x = weights + PANEL;
+    float *x = weights + GROUP_PANEL;
     float *out = x + PANEL;
-    size_t columns = PANEL / p->k / 16 * 16;
-    if (columns > 256) {
-        columns = 256;
+    size_t columns = GROUP_PANEL / p->k / 16 * 16;
+    if (columns > GROUP_COLUMNS) {
+        columns = GROUP_COLUMNS;
     }
     size_t rows = PANEL / p->k;
     if (rows > 64) {
@@ -335,11 +349,34 @@ static RedwoodStatus grouped(void *data, size_t lane, size_t worker) {
         if (expert >= p->experts) {
             break;
         }
+        expert = task->order[expert];
         size_t end = task->offsets[expert + 1];
         for (size_t first = task->offsets[expert]; first < end; first += rows) {
             size_t m = end - first < rows ? end - first : rows;
             if (cancelled(task)) {
                 return REDWOOD_CANCELLED;
+            }
+            if (m <= 4) {
+                /* For very few rows, dot the packed weights directly. */
+                Task dot = {
+                    .p = p, .context = task->context, .x = task->x, .weight = task->weight,
+                    .scales = task->scales, .biases = task->biases, .indices = task->indices,
+                    .output = task->output, .columns = p->n, .tiles = 1, .packed = (Activation *)weights
+                };
+                for (size_t i = 0; i < m; ++i) {
+                    size_t slot = task->slots[first + i];
+                    size_t mult = p->routes / p->x_routes;
+                    dot.first_row = slot / mult;
+                    RedwoodStatus status = prepare(&dot, 0, worker);
+                    if (status != REDWOOD_OK) {
+                        return status;
+                    }
+                    status = project_packed(&dot, slot % mult, worker);
+                    if (status != REDWOOD_OK) {
+                        return status;
+                    }
+                }
+                continue;
             }
             for (size_t i = 0; i < m; ++i) {
                 size_t row = task->slots[first + i] / (p->routes / p->x_routes);
@@ -405,7 +442,7 @@ REDWOOD_KERNEL RedwoodStatus redwood_neon_affine_q4(
     if (status != REDWOOD_OK || !output) {
         return status;
     }
-    if (!pool->worker_count || pool->worker_count > SIZE_MAX / 8) {
+    if (!pool->worker_count) {
         return REDWOOD_ERROR;
     }
     Task task = {
@@ -415,28 +452,27 @@ REDWOOD_KERNEL RedwoodStatus redwood_neon_affine_q4(
     };
     if (use_groups(p)) {
         atomic_init(&task.next_expert, 0);
-        task.offsets = (size_t *)(task.panel + LANES * GROUP_WORK);
+        task.offsets = (size_t *)(task.panel + GROUP_LANES * GROUP_WORK);
         task.slots = task.offsets + p->experts + 1;
+        task.order = task.slots + p->tokens * p->routes;
         status = group_routes(&task);
         if (status != REDWOOD_OK) {
             return status;
         }
-        size_t lanes = p->experts < LANES ? p->experts : LANES;
+        size_t lanes = p->experts < GROUP_LANES ? p->experts : GROUP_LANES;
         return redwood_run_blas(context, lanes, grouped, &task);
     }
     if (!p->experts && p->tokens >= 16 && p->x_stride >= p->k && p->x_stride <= INT_MAX && p->n <= INT_MAX) {
-        task.columns = 16;
-        while (task.columns < 256 && task.columns * 2 <= PANEL / p->k && task.columns * 2 <= p->n / pool->worker_count) {
-            task.columns *= 2;
-        }
+        size_t workers = pool->worker_count < LANES ? pool->worker_count : LANES;
+        size_t columns = p->n / workers + (p->n % workers != 0);
+        task.columns = columns < 512 ? (columns + 15) / 16 * 16 : 512;
         size_t lanes = (p->n + task.columns - 1) / task.columns;
         return redwood_run_blas(context, lanes < LANES ? lanes : LANES, multiply, &task);
     }
     size_t slots = p->tokens * p->routes;
     /* Keep the number of tasks proportional to workers when routes already supply parallelism. */
-    size_t factor = p->n <= (3U << 20) / p->k / slots ? 2 : 4;
     size_t workers = pool->worker_count;
-    size_t tiles = workers * factor / slots + (workers * factor % slots != 0);
+    size_t tiles = workers / slots + (workers % slots != 0);
     size_t columns = p->n / tiles + (p->n % tiles != 0);
     task.columns = (columns + 15) / 16 * 16;
     task.tiles = (p->n + task.columns - 1) / task.columns;
