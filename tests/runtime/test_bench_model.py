@@ -48,6 +48,14 @@ def test_replay_separates_cache_snapshots_and_compares_matching_shapes(
     assert on["wall_delta_ms"] == pytest.approx(on["wall_ms"] - first["wall_ms"])
     mul = next(row for row in on["kernels"] if row["kernel"] == "redwood_scalar_mul")
     assert off["kernel_time_deltas_us"]["redwood_scalar_mul"] == -mul["total_us"]
+    assert on["instructions"]["if"]["count"] == 1
+    assert on["instructions"]["call"]["total_us"] >= mul["total_us"]
+    assert on["profiled_native_us"] == pytest.approx(
+        sum(row["total_us"] for row in on["kernels"])
+    )
+    assert on["profiled_native_us"] + on["profiled_non_kernel_us"] == pytest.approx(
+        on["profiled_execute_ms"] * 1000
+    )
     assert on["compared_step"] == 0
     assert on["cache_copies"]["read:history"]["bytes"] == 3 * 4
     assert on["kernel_call_deltas"]["redwood_scalar_mul"] == 1

@@ -167,6 +167,22 @@ def test_packed_and_index_fixtures_reach_reference_unchanged(
         _workload(env, add, inputs, {}, 1, 0, check=False, arrays=(f"b={path}",))
 
 
+def test_bf16_fixtures_preserve_the_recorded_words(
+    scalar_kernels: tuple[_Kernel, ...], tmp_path: Path
+) -> None:
+    add = next(k for k in scalar_kernels if k.name == "redwood_scalar_add")
+    env = _Environment({}, {"scalar": 0}, scalar_kernels)
+    inputs = _cases(["a=4:bf16", "b=4:bf16"], None)[0]
+    words = np.array([0x8000, 0x0001, 0x3F80, 0xBF80], dtype=np.uint16)
+    path = tmp_path / "values.npy"
+    np.save(path, words)
+    job = _workload(env, add, inputs, {}, 1, 0, check=False, arrays=(f"a={path}",))
+    assert job.target.inputs[0] == words.tobytes()
+    np.save(path, words.view(np.float16))
+    with pytest.raises(ValueError, match="requires .*uint16"):
+        _workload(env, add, inputs, {}, 1, 0, check=False, arrays=(f"a={path}",))
+
+
 def test_linked_dimensions_stay_paired_across_a_query_sweep() -> None:
     args = ["q=Mx16x256", "k=Lx2x256", "scores=MxB"]
     req = _parse(

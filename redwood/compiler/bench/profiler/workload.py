@@ -272,7 +272,7 @@ def _workload(
         if key in fixtures:
             raise ValueError(f"multiple fixtures for {name!r}")
         spec = inputs[name]
-        expected = _NATIVE_DTYPES.get(spec.dtype)
+        expected = _NATIVE_DTYPES.get("uint16" if spec.dtype == "bf16" else spec.dtype)
         if expected is None:
             raise ValueError(f"unsupported fixture dtype {spec.dtype}")
         with Path(path).expanduser().open("rb") as stream:
