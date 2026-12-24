@@ -16,7 +16,7 @@ inline float bf16(ushort bits) {
     return as_type<float>(uint(bits) << 16);
 }
 
-template<bool odd>
+template<bool odd, bool wide>
 kernel void vector_projection(
     device const float *x [[buffer(0)]], device const uint *w [[buffer(1)]],
     device const ushort *scales [[buffer(2)]], device const ushort *biases [[buffer(3)]],
@@ -64,20 +64,43 @@ kernel void vector_projection(
     biases += row * stride;
     bool tail = odd && col + 1 == p.n;
     if (tail) stride = 0;
-    for (uint i = lane * 8; i < k; i += 256) {
-        float4 lo = *reinterpret_cast<device const packed_float4 *>(x + i);
-        float4 hi = *reinterpret_cast<device const packed_float4 *>(x + i + 4);
-        float total = dot(lo + hi, float4(1));
-        // Fold the shifts into the activation so both weight words use masks only.
-        constexpr float4 adjust = float4(1, 0x1p-4f, 0x1p-8f, 0x1p-12f);
-        constexpr uint4 mask = uint4(15, 240, 3840, 61440);
-        lo *= adjust;
-        hi *= adjust;
-        for (uint j = 0; j < 2; ++j) {
-            size_t group = j * stride + i / 64;
-            uint bits = w[group * 8 + (i / 8) % 8];
-            float value = dot(lo, float4(bits & mask)) + dot(hi, float4((bits >> 16) & mask));
-            sum[j] += value * bf16(scales[group]) + total * bf16(biases[group]);
+    if (wide) {
+        for (uint i = lane * 16; i < k; i += 512) {
+            float4 x0 = *reinterpret_cast<device const packed_float4 *>(x + i);
+            float4 x1 = *reinterpret_cast<device const packed_float4 *>(x + i + 4);
+            float4 x2 = *reinterpret_cast<device const packed_float4 *>(x + i + 8);
+            float4 x3 = *reinterpret_cast<device const packed_float4 *>(x + i + 12);
+            float total = dot(x0 + x1 + x2 + x3, float4(1));
+            constexpr float4 adjust = float4(1, 0x1p-4f, 0x1p-8f, 0x1p-12f);
+            constexpr uint4 mask = uint4(15, 240, 3840, 61440);
+            x0 *= adjust;
+            x1 *= adjust;
+            x2 *= adjust;
+            x3 *= adjust;
+            for (uint j = 0; j < 2; ++j) {
+                size_t group = j * stride + i / 64;
+                uint2 bits = *reinterpret_cast<device const packed_uint2 *>(w + group * 8 + (i / 8) % 8);
+                float a = dot(x0, float4(bits.x & mask)) + dot(x1, float4((bits.x >> 16) & mask));
+                float b = dot(x2, float4(bits.y & mask)) + dot(x3, float4((bits.y >> 16) & mask));
+                sum[j] += (a + b) * bf16(scales[group]) + total * bf16(biases[group]);
+            }
+        }
+    } else {
+        for (uint i = lane * 8; i < k; i += 256) {
+            float4 lo = *reinterpret_cast<device const packed_float4 *>(x + i);
+            float4 hi = *reinterpret_cast<device const packed_float4 *>(x + i + 4);
+            float total = dot(lo + hi, float4(1));
+            // Fold the shifts into the activation so both weight words use masks only.
+            constexpr float4 adjust = float4(1, 0x1p-4f, 0x1p-8f, 0x1p-12f);
+            constexpr uint4 mask = uint4(15, 240, 3840, 61440);
+            lo *= adjust;
+            hi *= adjust;
+            for (uint j = 0; j < 2; ++j) {
+                size_t group = j * stride + i / 64;
+                uint bits = w[group * 8 + (i / 8) % 8];
+                float value = dot(lo, float4(bits & mask)) + dot(hi, float4((bits >> 16) & mask));
+                sum[j] += value * bf16(scales[group]) + total * bf16(biases[group]);
+            }
         }
     }
     sum = simd_sum(sum);
@@ -88,8 +111,10 @@ kernel void vector_projection(
     }
 }
 
-template [[host_name("vector_projection")]] kernel decltype(vector_projection<false>) vector_projection<false>;
-template [[host_name("odd_projection")]] kernel decltype(vector_projection<true>) vector_projection<true>;
+template [[host_name("vector_projection")]] kernel decltype(vector_projection<false, false>) vector_projection<false, false>;
+template [[host_name("odd_projection")]] kernel decltype(vector_projection<true, false>) vector_projection<true, false>;
+
+template [[host_name("wide_projection")]] kernel decltype(vector_projection<false, true>) vector_projection<false, true>;
 
 // One SIMD group per expert. The exclusive count of earlier slots partitions
 // order[], and adding one header per expert leaves room for each partial tile.
@@ -289,6 +314,7 @@ REDWOOD_KERNEL RedwoodStatus redwood_metal_affine_q4(
         size_t threads = split ? p->n * 128 : (p->n + 1) / 2 * 32;
         RedwoodMetalGrid grid = {{threads, slots, 1}, {128, 1, 1}};
         const char *entry = !split && p->n % 2 ? "odd_projection" : "vector_projection";
+        if (!split && !(p->n % 2) && p->k >= 2048) entry = "wide_projection";
         return REDWOOD_METAL_DISPATCH(context, redwood_metal_affine_q4, entry, bindings, grid);
     }
 
