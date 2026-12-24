@@ -22,6 +22,7 @@ typedef struct {
     const void *input;
     const RedwoodReductionParameters *parameters;
     const RedwoodKernelContext *context;
+    size_t tiles_per_task;
 } RedwoodReductionTask;
 
 static bool shape_product(size_t rank, const size_t *shape, size_t *product) {
@@ -143,16 +144,29 @@ static RedwoodStatus sum_float(void *opaque, size_t index, size_t worker) {
     return REDWOOD_OK;
 }
 
-static RedwoodStatus sum_columns(void *opaque, size_t tile, size_t worker) {
-    (void)worker;
-    const RedwoodReductionTask *task = opaque;
+static RedwoodStatus sum_tile(const RedwoodReductionTask *task, size_t tile, size_t columns, size_t tiles) {
     const RedwoodReductionParameters *p = task->parameters;
-    size_t columns = p->output_shape[p->output_rank - 1];
-    size_t tiles = columns / 64 + (columns % 64 != 0);
     size_t first = tile % tiles * 64;
     size_t count = columns - first < 64 ? columns - first : 64;
     size_t output = tile / tiles * columns + first;
     size_t base = redwood_offset(output, p->output_rank, p->output_shape, p->output_strides);
+    if (count == 64 && p->reduce_rank == 1 && p->input_dtype == REDWOOD_FP32 &&
+        p->output_dtype == REDWOOD_FP32 && p->reduce_count <= 128) {
+        if (task->context->is_cancelled(task->context->cancellation_context)) {
+            return REDWOOD_CANCELLED;
+        }
+        float32x4_t sums[16] = {0};
+        for (size_t k = 0; k < p->reduce_count; ++k) {
+            const float *row = (const float *)task->input + base + k * p->reduce_strides[0];
+            for (size_t lane = 0; lane < 16; ++lane) {
+                sums[lane] = vaddq_f32(sums[lane], vld1q_f32(row + lane * 4));
+            }
+        }
+        for (size_t lane = 0; lane < 16; ++lane) {
+            vst1q_f32((float *)task->output + output + lane * 4, sums[lane]);
+        }
+        return REDWOOD_OK;
+    }
     size_t vectors = count / 4;
     float32x4_t sums[16];
     float tail[3] = {0};
@@ -185,6 +199,24 @@ static RedwoodStatus sum_columns(void *opaque, size_t tile, size_t worker) {
     return REDWOOD_OK;
 }
 
+static RedwoodStatus sum_columns(void *opaque, size_t index, size_t worker) {
+    (void)worker;
+    const RedwoodReductionTask *task = opaque;
+    const RedwoodReductionParameters *p = task->parameters;
+    size_t columns = p->output_shape[p->output_rank - 1];
+    size_t tiles = columns / 64 + (columns % 64 != 0);
+    size_t total = p->outputs / columns * tiles;
+    size_t first = index * task->tiles_per_task;
+    size_t end = total - first < task->tiles_per_task ? total : first + task->tiles_per_task;
+    for (size_t tile = first; tile < end; ++tile) {
+        RedwoodStatus status = sum_tile(task, tile, columns, tiles);
+        if (status != REDWOOD_OK) {
+            return status;
+        }
+    }
+    return REDWOOD_OK;
+}
+
 enum { SUM_BATCH = 64 };
 
 static RedwoodStatus sum_batch(void *opaque, size_t tile, size_t worker) {
@@ -213,11 +245,16 @@ REDWOOD_KERNEL RedwoodStatus redwood_neon_reduce_sum(
     if (!p->outputs) {
         return REDWOOD_OK;
     }
-    RedwoodReductionTask task = {outputs[0], inputs[0], p, context};
+    RedwoodReductionTask task = {outputs[0], inputs[0], p, context, 1};
     if (p->output_rank && p->output_strides[p->output_rank - 1] == 1) {
         size_t columns = p->output_shape[p->output_rank - 1];
         size_t tiles = columns / 64 + (columns % 64 != 0);
         size_t tasks = p->outputs / columns * tiles;
+        size_t workers = context->thread_pool->worker_count;
+        if (workers && tasks / workers >= 8) {
+            task.tiles_per_task = tasks / workers / 4;
+            tasks = tasks / task.tiles_per_task + (tasks % task.tiles_per_task != 0);
+        }
         return tasks == 1 ? sum_columns(&task, 0, 0) :
             context->thread_pool->run(context->thread_pool->context, tasks, sum_columns, &task);
     }

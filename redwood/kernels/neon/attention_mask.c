@@ -96,10 +96,28 @@ typedef struct {
 
 #ifdef __APPLE__
 #define BLAS_QUERY_TILE 32
+#define BLAS_MAX_KEYS 65536
 #define BLAS_SLOTS 32
 #define BLAS_ROW_WORK_LIMIT (1024 * 1024)
 
+static bool direct_rows(const size_t *strides, size_t width) {
+    return strides[2] == 1 && strides[1] >= width && strides[1] <= INT32_MAX;
+}
+
+static bool fp32_attention(const RedwoodAttentionParameters *p) {
+    return p->output_dtype == REDWOOD_FP32 && p->q_dtype == REDWOOD_FP32 &&
+        p->k_dtype == REDWOOD_FP32 && p->v_dtype == REDWOOD_FP32 &&
+        p->queries > 0 && p->length >= BLAS_QUERY_TILE &&
+        !p->windowed && !p->softcapped;
+}
+
 static bool blas_shape(const RedwoodAttentionParameters *p) {
+    if (fp32_attention(p)) {
+        return p->length <= BLAS_MAX_KEYS && (!p->causal || p->queries <= p->length) &&
+            p->key_dim <= BLAS_ROW_WORK_LIMIT && p->value_dim <= BLAS_ROW_WORK_LIMIT &&
+            direct_rows(p->q_strides, p->key_dim) && direct_rows(p->k_strides, p->key_dim) &&
+            direct_rows(p->v_strides, p->value_dim) && p->heads <= INT32_MAX / p->value_dim;
+    }
     /* Bound work between cancellation checks around each matrix product. */
     return p->output_dtype == REDWOOD_BF16 && p->q_dtype == REDWOOD_FP32 &&
         p->k_dtype == REDWOOD_FP32 && p->v_dtype == REDWOOD_BF16 &&
@@ -116,9 +134,6 @@ static size_t blas_tiles(const RedwoodAttentionParameters *p) {
 static size_t blas_slots(const RedwoodAttentionParameters *p) {
     size_t jobs = p->heads * blas_tiles(p);
     return jobs < BLAS_SLOTS ? jobs : BLAS_SLOTS;
-}
-static bool direct_rows(const size_t *strides, size_t width) {
-    return strides[2] == 1 && strides[1] >= width && strides[1] <= INT32_MAX;
 }
 
 static size_t packed_rows(size_t heads, size_t rows, size_t width, const size_t *strides) {
@@ -197,6 +212,13 @@ static inline RedwoodStatus redwood_attention_requirements(const void *parameter
     outputs[0] = p->heads * p->queries * p->value_dim * redwood_itemsize(p->output_dtype);
     *scratch = p->heads * tiles * (p->value_dim + 64) * sizeof(float);
 #ifdef __APPLE__
+    if (fp32_attention(p)) {
+        size_t width = p->length < BLAS_MAX_KEYS ? p->length : BLAS_MAX_KEYS;
+        size_t bytes = blas_slots(p) * BLAS_QUERY_TILE * width * sizeof(float);
+        if (bytes > *scratch) {
+            *scratch = bytes;
+        }
+    }
     /* Reserve for smaller shapes even when the maximum exceeds the BLAS work limit. */
     if (p->output_dtype == REDWOOD_BF16 && p->q_dtype == REDWOOD_FP32 &&
         p->k_dtype == REDWOOD_FP32 && p->v_dtype == REDWOOD_BF16 &&
@@ -567,35 +589,46 @@ static RedwoodStatus pack_head_rows(void *opaque, size_t index, size_t worker) {
 }
 
 static void normalize_scores(float *scores, const void *mask, size_t mask_offset,
-                             const RedwoodAttentionParameters *p, float scale) {
+                             const RedwoodAttentionParameters *p, float scale, size_t length) {
     float maximum = -INFINITY;
-    for (size_t key = 0; key < p->length; ++key) {
-        float bias = redwood_load(mask, mask_offset + key * p->mask_strides[2], p->mask_dtype).f;
-        scores[key] = scores[key] * scale + bias;
-        maximum = fmaxf(maximum, scores[key]);
+    size_t i = 0;
+    if (p->output_dtype == REDWOOD_FP32 && p->mask_dtype == REDWOOD_FP32 && p->mask_strides[2] == 1) {
+        const float *bias = (const float *)mask + mask_offset;
+        float32x4_t peak = vdupq_n_f32(-INFINITY);
+        for (; length - i >= 4; i += 4) {
+            float32x4_t value = vfmaq_n_f32(vld1q_f32(bias + i), vld1q_f32(scores + i), scale);
+            vst1q_f32(scores + i, value);
+            peak = vmaxnmq_f32(peak, value);
+        }
+        maximum = vmaxnmvq_f32(peak);
+    }
+    for (; i < length; ++i) {
+        float bias = redwood_load(mask, mask_offset + i * p->mask_strides[2], p->mask_dtype).f;
+        scores[i] = scores[i] * scale + bias;
+        maximum = fmaxf(maximum, scores[i]);
     }
     if (maximum == -INFINITY) {
         maximum = 0;
     }
     float32x4_t sum = vdupq_n_f32(0);
     size_t key = 0;
-    for (; p->length - key >= 4; key += 4) {
+    for (; length - key >= 4; key += 4) {
         float32x4_t weight = exp_negative(vsubq_f32(vld1q_f32(scores + key), vdupq_n_f32(maximum)));
         vst1q_f32(scores + key, weight);
         sum = vaddq_f32(sum, weight);
     }
     float total = vaddvq_f32(sum);
-    for (; key < p->length; ++key) {
+    for (; key < length; ++key) {
         scores[key] = expf(scores[key] - maximum);
         total += scores[key];
     }
     if (total > 0) {
         float inverse = 1.0f / total;
         key = 0;
-        for (; p->length - key >= 4; key += 4) {
+        for (; length - key >= 4; key += 4) {
             vst1q_f32(scores + key, vmulq_n_f32(vld1q_f32(scores + key), inverse));
         }
-        for (; key < p->length; ++key) {
+        for (; key < length; ++key) {
             scores[key] *= inverse;
         }
     }
@@ -626,23 +659,52 @@ static RedwoodStatus blas_tile(const RedwoodAttentionTask *task, size_t index,
     const float *k = direct_k
         ? (const float *)task->keys + kv_head * p->k_strides[0]
         : task->scratch + values_count + queries_count + (kv_head * p->length) * p->key_dim;
-    const float *v = task->scratch + kv_head * p->length * p->value_dim;
+    bool fp32 = p->output_dtype == REDWOOD_FP32;
+    const float *v = fp32 ? (const float *)task->values + kv_head * p->v_strides[0] :
+        task->scratch + kv_head * p->length * p->value_dim;
     size_t query_stride = direct_q ? p->q_strides[1] : p->key_dim;
     size_t key_stride = direct_k ? p->k_strides[1] : p->key_dim;
-    blas->sgemm(101, 111, 112, (int)count, (int)p->length, (int)p->key_dim, 1.0f,
-                q, (int)query_stride, k, (int)key_stride, 0.0f, scores, (int)p->length);
+    size_t value_stride = fp32 ? p->v_strides[1] : p->value_dim;
+    size_t result_stride = fp32 ? p->heads * p->value_dim : p->value_dim;
+    if (fp32) {
+        result = (float *)task->output + (first * p->heads + head) * p->value_dim;
+    }
+    size_t length = p->causal ? p->length - p->queries + first + count : p->length;
+    size_t step = BLAS_ROW_WORK_LIMIT / (p->key_dim > p->value_dim ? p->key_dim : p->value_dim);
+    for (size_t j = 0; j < length; j += step) {
+        if (task->context->is_cancelled(task->context->cancellation_context)) {
+            return REDWOOD_CANCELLED;
+        }
+        size_t width = length - j < step ? length - j : step;
+        blas->sgemm(101, 111, 112, (int)count, (int)width, (int)p->key_dim, 1.0f,
+                    q, (int)query_stride, k + j * key_stride, (int)key_stride,
+                    0.0f, scores + j, (int)length);
+    }
     float scale = p->default_scale ? 1.0f / sqrtf((float)p->key_dim) : p->scale;
     for (size_t row = 0; row < count; ++row) {
         if (task->context->is_cancelled(task->context->cancellation_context)) {
             return REDWOOD_CANCELLED;
         }
         size_t offset = head * p->mask_strides[0] + (first + row) * p->mask_strides[1];
-        normalize_scores(scores + row * p->length, task->mask, offset, p, scale);
+        size_t visible = p->causal ? length - count + row + 1 : length;
+        float *line = scores + row * length;
+        normalize_scores(line, task->mask, offset, p, scale, visible);
+        memset(line + visible, 0, (length - visible) * sizeof(float));
     }
-    blas->sgemm(101, 111, 111, (int)count, (int)p->value_dim, (int)p->length, 1.0f,
-                scores, (int)p->length, v, (int)p->value_dim, 0.0f, result, (int)p->value_dim);
+    for (size_t j = 0; j < length; j += step) {
+        if (task->context->is_cancelled(task->context->cancellation_context)) {
+            return REDWOOD_CANCELLED;
+        }
+        size_t width = length - j < step ? length - j : step;
+        blas->sgemm(101, 111, 111, (int)count, (int)p->value_dim, (int)width, 1.0f,
+                    scores + j, (int)length, v + j * value_stride, (int)value_stride,
+                    j ? 1.0f : 0.0f, result, (int)result_stride);
+    }
     if (task->context->is_cancelled(task->context->cancellation_context)) {
         return REDWOOD_CANCELLED;
+    }
+    if (fp32) {
+        return REDWOOD_OK;
     }
     for (size_t row = 0; row < count; ++row) {
         uint16_t *dest = (uint16_t *)task->output + ((first + row) * p->heads + head) * p->value_dim;
@@ -659,23 +721,21 @@ static RedwoodStatus blas_task(void *opaque, size_t slot, size_t worker) {
     const RedwoodAttentionParameters *p = task->parameters;
     size_t slots = blas_slots(p);
     size_t jobs = p->heads * blas_tiles(p);
-    float *scores = task->scratch + p->kv_heads * p->length * p->value_dim +
-        packed_rows(p->heads, p->queries, p->key_dim, p->q_strides) +
-        packed_rows(p->kv_heads, p->length, p->key_dim, p->k_strides) +
-        slot * BLAS_QUERY_TILE * (p->length + p->value_dim);
-    float *result = scores + BLAS_QUERY_TILE * p->length;
-    const RedwoodBlas *blas = redwood_blas(task->context);
-    unsigned previous = blas->get_threading();
-    bool restore = previous != 1 && blas->set_threading(1) == 0;
+    float *scores = task->scratch + slot * BLAS_QUERY_TILE * p->length;
+    float *result = NULL;
+    if (p->output_dtype == REDWOOD_BF16) {
+        scores += p->kv_heads * p->length * p->value_dim +
+            packed_rows(p->heads, p->queries, p->key_dim, p->q_strides) +
+            packed_rows(p->kv_heads, p->length, p->key_dim, p->k_strides) +
+            slot * BLAS_QUERY_TILE * p->value_dim;
+        result = scores + BLAS_QUERY_TILE * p->length;
+    }
     RedwoodStatus status = REDWOOD_OK;
     for (size_t index = slot; index < jobs; index += slots) {
         status = blas_tile(task, index, scores, result);
         if (status != REDWOOD_OK) {
             break;
         }
-    }
-    if (restore) {
-        (void)blas->set_threading(previous);
     }
     return status;
 }
@@ -694,8 +754,10 @@ REDWOOD_KERNEL RedwoodStatus redwood_neon_attention_mask(
         HAS_SINKS ? inputs[3 + HAS_MASK] : NULL, scratch, p, context
     };
 #ifdef __APPLE__
-    const RedwoodBlas *blas = redwood_blas(context);
-    if (p->heads && blas_shape(p) && blas->get_threading && blas->set_threading) {
+    if (p->heads && blas_shape(p)) {
+        if (p->output_dtype == REDWOOD_FP32) {
+            return redwood_run_blas(context, blas_slots(p), blas_task, &task);
+        }
         const RedwoodThreadPool *pool = context->thread_pool;
         float *packed = scratch;
         PackTask values = {inputs[2], p->v_strides, packed, p->length, p->value_dim, p->v_dtype, context};
@@ -719,7 +781,7 @@ REDWOOD_KERNEL RedwoodStatus redwood_neon_attention_mask(
                 return status;
             }
         }
-        return context->thread_pool->run(context->thread_pool->context, blas_slots(p), blas_task, &task);
+        return redwood_run_blas(context, blas_slots(p), blas_task, &task);
     }
 #endif
     size_t tiles = p->queries / 16 + (p->queries % 16 != 0);

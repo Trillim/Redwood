@@ -11,13 +11,13 @@ typedef struct {
 
 #if defined(__METAL_VERSION__)
 
-// Keep one candidate per lane. Only the winning lane needs to rescan.
+template<bool sorting>
 kernel void rank_memory(device const float *x [[buffer(0)]], device float *values [[buffer(1)]],
                         device long *indices [[buffer(2)]], constant Parameters &p [[buffer(3)]],
                         uint row [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
                         uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]]) {
-    threadgroup float scores[16];
-    threadgroup uint ids[16];
+    threadgroup float scores[sorting ? 2048 : 16];
+    threadgroup uint ids[sorting ? 2048 : 16];
     // A NaN resets the ordered Argmax scan. Rank each following run before its predecessors.
     uint has_nan = 0;
     for (uint i = tid; i < p.width; i += 512) {
@@ -54,6 +54,38 @@ kernel void rank_memory(device const float *x [[buffer(0)]], device float *value
         }
         return;
     }
+    if (sorting) {
+        // Bitonic sort all candidates in shared memory. Prefer lower indices on ties.
+        uint n = 1u << (32 - clz(uint(p.width - 1)));
+        for (uint i = tid; i < n; i += 512) {
+            scores[i] = i < p.width ? x[row * p.width + i] : -INFINITY;
+            ids[i] = i;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint span = 2; span <= n; span *= 2) {
+            for (uint step = span / 2; step; step /= 2) {
+                for (uint pair = tid; pair < n / 2; pair += 512) {
+                    uint a = pair + (pair & ~(step - 1)), b = a + step;
+                    float va = scores[a], vb = scores[b];
+                    uint ia = ids[a], ib = ids[b];
+                    bool first = va > vb || (va == vb && ia < ib);
+                    if (first == bool(a & span)) {
+                        scores[a] = vb;
+                        scores[b] = va;
+                        ids[a] = ib;
+                        ids[b] = ia;
+                    }
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+            }
+        }
+        if (tid < p.k) {
+            values[row * p.k + tid] = scores[tid];
+            indices[row * p.k + tid] = ids[tid];
+        }
+        return;
+    }
+    // Keep one candidate per lane. Only the winning lane needs to rescan.
     uint4 used = 0;
     float best = -INFINITY, second = -INFINITY;
     uint next = UINT_MAX;
@@ -105,6 +137,9 @@ kernel void rank_memory(device const float *x [[buffer(0)]], device float *value
     }
 }
 
+template [[host_name("rank_memory")]] kernel decltype(rank_memory<false>) rank_memory<false>;
+template [[host_name("rank_sorted")]] kernel decltype(rank_memory<true>) rank_memory<true>;
+
 #else
 
 REDWOOD_METAL_LIBRARY(redwood_metal_topk_rows_fp32);
@@ -128,7 +163,8 @@ REDWOOD_KERNEL RedwoodStatus redwood_metal_topk_rows_fp32(void *const *outputs, 
     (void)scratch;
     const RedwoodMetalBinding b[] = {{inputs[0], 0}, {outputs[0], 0}, {outputs[1], 0}, {p, sizeof(*p)}};
     const RedwoodMetalGrid g = {{p->rows * 512, 1, 1}, {512, 1, 1}};
-    return REDWOOD_METAL_DISPATCH(context, redwood_metal_topk_rows_fp32, "rank_memory", b, g);
+    const char *entry = p->k >= 64 && p->width <= 2048 ? "rank_sorted" : "rank_memory";
+    return REDWOOD_METAL_DISPATCH(context, redwood_metal_topk_rows_fp32, entry, b, g);
 }
 
 REDWOOD_KERNEL const char *redwood_metal_topk_rows_fp32_rdl(void) {
