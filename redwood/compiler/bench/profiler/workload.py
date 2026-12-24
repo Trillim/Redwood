@@ -32,34 +32,53 @@ from .profiler_dataclasses import _Environment, _Workload
 from .profiler_pydantic_models import _Input
 
 
-def _cases(arguments: list[str], sweep: str | None) -> list[dict[str, _Input]]:
+def _cases(
+    arguments: list[str], sweep: str | None, cases: tuple[str, ...] = ()
+) -> list[dict[str, _Input]]:
     axis, points = "", [1]
     if sweep is not None:
         axis, _, values = sweep.partition("=")
         if not axis.isidentifier() or not values:
             raise ValueError("expected --sweep M=1,16,128")
         points = [int(item) for item in values.split(",")]
-    cases = []
-    for point in points:
-        inputs: dict[str, _Input] = {}
-        used = False
-        for spec in arguments:
-            name, _, value = spec.partition("=")
-            dims, _, dtype = value.partition(":")
-            if not name.isidentifier() or name in inputs or not dims:
-                raise ValueError(f"expected a unique name=2x128:fp32, got {spec!r}")
-            dimensions = [] if dims == "scalar" else dims.split("x")
-            used |= axis in dimensions
-            shape = tuple(point if axis and d == axis else int(d) for d in dimensions)
-            inputs[name] = _Input.model_validate(
-                {"shape": shape, "dtype": dtype or "fp32"}
-            )
-        if sweep and not used:
-            raise ValueError(f"sweep variable {axis} does not occur in inputs")
-        if sum(prod(item.shape) for item in inputs.values()) * 12 > _MAX_BYTES:
-            raise ValueError("input preparation exceeds benchmark memory budget")
-        cases.append(inputs)
-    return cases
+    bindings: list[dict[str, int]] = []
+    for case in cases:
+        sizes: dict[str, int] = {}
+        for pair in case.split(","):
+            name, _, size = pair.partition("=")
+            if not name.isidentifier() or name in sizes or name == axis or not size:
+                raise ValueError(f"expected unique --case dimensions, got {pair!r}")
+            sizes[name] = int(size)
+        bindings.append(sizes)
+    result = []
+    for sizes in bindings or [{}]:
+        for point in points:
+            if axis:
+                sizes[axis] = point
+            result.append(_inputs(arguments, sizes))
+    return result
+
+
+def _inputs(arguments: list[str], sizes: dict[str, int]) -> dict[str, _Input]:
+    inputs: dict[str, _Input] = {}
+    unused = set(sizes)
+    for spec in arguments:
+        name, _, value = spec.partition("=")
+        dims, _, dtype = value.partition(":")
+        if not name.isidentifier() or name in inputs or not dims:
+            raise ValueError(f"expected a unique name=2x128:fp32, got {spec!r}")
+        dimensions = [] if dims == "scalar" else dims.split("x")
+        unused.difference_update(dimensions)
+        for dim in dimensions:
+            if dim.isidentifier() and dim not in sizes:
+                raise ValueError(f"missing value for dimension {dim} in {spec}")
+        shape = tuple(sizes[d] if d in sizes else int(d) for d in dimensions)
+        inputs[name] = _Input.model_validate({"shape": shape, "dtype": dtype or "fp32"})
+    if unused:
+        raise ValueError(f"unused dimensions: {', '.join(sorted(unused))}")
+    if sum(prod(item.shape) for item in inputs.values()) * 12 > _MAX_BYTES:
+        raise ValueError("input preparation exceeds benchmark memory budget")
+    return inputs
 
 
 def _workload(

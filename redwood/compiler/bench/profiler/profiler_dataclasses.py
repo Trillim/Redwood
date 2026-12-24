@@ -111,6 +111,8 @@ class _MetalWeights:
     control_ms: float
     first_ms: float
     repeat_ms: float
+    private_first_ms: float
+    private_repeat_ms: float
 
 
 @dataclass(slots=True)
@@ -124,6 +126,8 @@ class _Step:
     decode_per_second: float | None
     outputs: dict[str, str]
     host_copy_bytes: int
+    input_tokens_seen: int | None = None
+    input_tokens_per_second: float | None = None
     profiled_execute_ms: float | None = None
     profiling_slowdown_x: float | None = None
     native_calls: int | None = None
@@ -132,7 +136,9 @@ class _Step:
     cache_copies: dict[str, _CacheCopy] = field(default_factory=dict)
     metal_sync_sites: dict[str, int] | None = None
     compared_step: int | None = None
+    wall_delta_ms: float | None = None
     kernel_call_deltas: dict[str, int] = field(default_factory=dict)
+    kernel_time_deltas_us: dict[str, float] = field(default_factory=dict)
     kernels: list[_KernelTime] = field(default_factory=list)
 
 

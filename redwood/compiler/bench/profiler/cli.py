@@ -41,6 +41,14 @@ def _parse(arguments: list[str]) -> _Request:
     parser.add_argument(
         "--attrs", type=json.loads, default={}, help="JSON object of pattern attributes"
     )
+    parser.add_argument(
+        "--case",
+        dest="cases",
+        action="append",
+        default=[],
+        metavar="L=4096,B=1024",
+        help="bind related dimensions together, repeat for more cases",
+    )
     parser.add_argument("--sweep", help="substitute a dimension, e.g. M=1,8,64")
     parser.add_argument(
         "--against", help="also time a matching symbol or C file on the same backend"
@@ -250,6 +258,14 @@ def _bench(arguments: list[str]) -> None:
         parser.add_argument("directory", type=Path)
         parser.add_argument("inputs", nargs="+", type=Path, metavar="STEP.npz")
         parser.add_argument("--threads", type=int)
+        parser.add_argument(
+            "--token-input",
+            metavar="NAME",
+            help="count replayed input tokens along one axis of this tensor",
+        )
+        parser.add_argument(
+            "--token-axis", type=int, default=0, help="token dimension (default 0)"
+        )
         parser.add_argument(
             "--probe-metal-weights",
             action="store_true",

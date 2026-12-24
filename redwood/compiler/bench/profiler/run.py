@@ -159,7 +159,7 @@ def _run(req: _Request, directory: Path) -> _Report:
             ):
                 report.kernels.setdefault(kernel.name, []).append(_signature(kernel))
         return report
-    cases = _cases(req.arguments, req.sweep)
+    cases = _cases(req.arguments, req.sweep, req.cases)
     instrumented = None
     if req.target.endswith(".c"):
         choices = _source(req, req.target, directory / "clean")

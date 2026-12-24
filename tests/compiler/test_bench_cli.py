@@ -165,3 +165,30 @@ def test_packed_and_index_fixtures_reach_reference_unchanged(
     np.save(path, routes.astype(np.float32))
     with pytest.raises(ValueError, match="requires .*uint32"):
         _workload(env, add, inputs, {}, 1, 0, check=False, arrays=(f"b={path}",))
+
+
+def test_linked_dimensions_stay_paired_across_a_query_sweep() -> None:
+    args = ["q=Mx16x256", "k=Lx2x256", "scores=MxB"]
+    req = _parse(
+        [
+            "attention",
+            *args,
+            "--case",
+            "L=4096,B=1024",
+            "--case",
+            "L=31415,B=7854",
+            "--sweep",
+            "M=1,512",
+        ]
+    )
+    cases = _cases(req.arguments, req.sweep, req.cases)
+    assert [(case["k"].shape[0], case["scores"].shape) for case in cases] == [
+        (4096, (1, 1024)),
+        (4096, (512, 1024)),
+        (31415, (1, 7854)),
+        (31415, (512, 7854)),
+    ]
+    with pytest.raises(ValueError, match="missing value for dimension B"):
+        _cases(args, req.sweep, ("L=4096,B=1024", "L=31415"))
+    with pytest.raises(ValueError, match="unique"):
+        _cases(args, req.sweep, ("M=3,L=4096,B=1024",))
