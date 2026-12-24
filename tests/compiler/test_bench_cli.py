@@ -1,0 +1,120 @@
+from __future__ import annotations
+
+from dataclasses import replace
+from pathlib import Path
+from struct import pack
+
+import pytest
+
+from redwood.compiler.bench.profiler.analysis import _rates, _timing
+from redwood.compiler.bench.profiler.cli import _parse
+from redwood.compiler.bench.profiler.profiler_dataclasses import _Environment, _Roof
+from redwood.compiler.bench.profiler.run import _run_case
+from redwood.compiler.bench.profiler.workload import _cases, _workload
+from redwood.compiler.kernels.build import _build_harness
+from redwood.compiler.kernels.kernel_dataclasses import _Kernel
+
+
+def test_roofline_uses_slower_resource_and_keeps_above_roof_points() -> None:
+    roof = _Roof(100, 1000, "override", "override")
+    memory = _rates(1_000_000, 400_000, 2, roof)
+    assert memory["flops_per_byte"] == 2.5
+    assert memory["roof_pct"] == 200
+    assert memory["roof_us"] == 4
+    assert "headroom_x" not in memory
+    assert memory["limit"] == "memory"
+    compute = _rates(10_000_000, 400_000, 20, roof)
+    assert compute["limit"] == "compute"
+    assert compute["roof_pct"] == 50
+    assert compute["headroom_x"] == 2
+    assert compute["gflops"] == 500
+    assert "limit" not in _rates(0, 400_000, 2, roof)
+
+
+def test_timing_keeps_outliers_out_of_median_but_reports_tail() -> None:
+    timing = _timing((1e-6, 2e-6, 100e-6))
+    assert timing["median_us"] == 2
+    assert timing["p95_us"] == 100
+    assert timing["mad_pct"] == 50
+
+
+def test_incorrect_native_kernel_cannot_claim_speedup(
+    scalar_kernels: tuple[_Kernel, ...], tmp_path: Path
+) -> None:
+    add = next(k for k in scalar_kernels if k.name == "redwood_scalar_add")
+    # Same ABI, but the implementation subtracts despite declaring an add.
+    wrong = replace(add, name="redwood_scalar_sub")
+    req = _parse(
+        [
+            "redwood_scalar_sub",
+            "a=Mx32",
+            "b=Mx32",
+            "--backend",
+            "scalar",
+            "--sweep",
+            "M=1,3",
+            "--against",
+            add.name,
+            "--samples",
+            "5",
+        ]
+    )
+    inputs = _cases(req.arguments, req.sweep)[1]
+    with _build_harness("cpu") as harness:
+        env = _Environment({"scalar": harness}, {"scalar": 0}, scalar_kernels)
+        job = _workload(env, wrong, inputs, {}, 1, 42, check=True, against=req.against)
+        assert job.operations == {"add": 96}
+        assert job.input_bytes == 2 * 96 * 4
+        case = _run_case(req, env, inputs, job, None, None, tmp_path)
+    assert case.target.correct is False
+    assert case.baseline is not None and case.baseline.correct is True
+    assert case.speedup is None
+    assert len(case.target.samples_us) == 5
+    with pytest.raises(ValueError, match="does not match"):
+        _workload(env, wrong, inputs, {}, 1, 42, check=True, against=wrong.name)
+
+
+def test_parity_rejects_roundoff_even_when_scalar_tolerance_accepts_it(
+    scalar_kernels: tuple[_Kernel, ...], tmp_path: Path
+) -> None:
+    add = next(k for k in scalar_kernels if k.name == "redwood_scalar_add")
+    req = _parse(
+        [
+            "edited.c",
+            "a=128",
+            "b=128",
+            "--backend",
+            "scalar",
+            "--parity",
+            "original.c",
+            "--batch",
+            "32",
+            "--samples",
+            "3",
+        ]
+    )
+    inputs = _cases(req.arguments, None)[0]
+    with _build_harness("cpu") as harness:
+        env = _Environment({"scalar": harness}, {"scalar": 0}, scalar_kernels)
+        job = _workload(env, add, inputs, {}, 1, 0, check=False)
+        original = replace(
+            job.target, inputs=(pack("f", 1.0) * 128, pack("f", 1e-6) * 128)
+        )
+        edited = replace(original, kernel="redwood_scalar_sub")
+        job = replace(job, target=edited, reference=original, baseline=original)
+        case = _run_case(req, env, inputs, job, None, None, tmp_path)
+        tolerant = _run_case(
+            req.model_copy(update={"parity": None}),
+            env,
+            inputs,
+            job,
+            None,
+            None,
+            tmp_path,
+        )
+    assert tolerant.target.correct
+    assert case.target.correct is False
+    assert case.baseline and case.baseline.correct
+    assert case.speedup is None
+    assert case.target.calls_per_sample == 32
+    assert len(case.target.samples_us) == 3

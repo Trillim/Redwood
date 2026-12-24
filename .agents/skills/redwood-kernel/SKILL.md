@@ -51,6 +51,12 @@ Use existing bits. A new capability needs matching definitions in `redwood/kerne
 - Order bindings by `[[buffer(i)]]`. Use zero constant bytes for buffers and up to 4096 bytes per inline constant. Guard invalid accesses and signal shader errors through the shared `{NULL, 0}` atomic flag.
 - Pass total thread counts and group dimensions to `REDWOOD_METAL_DISPATCH`. The worker handles synchronization and checks cancellation at dispatch. Poll during lengthy host preparation.
 
+## Measure during development
+
+For compiled models, save each input dictionary with `numpy.savez("step.npz", **inputs)`. Run `redwood bench model DIR STEP.npz ... --json` to measure each kernel’s share of profiled native time. The 2× savings estimate applies only to profiled native time. Compare unprofiled step times and output fingerprints after recompiling.
+
+Use `redwood bench list FILTER` to find symbols and arguments. Benchmark the edited file directly, for example `redwood bench redwood/kernels/neon/dense_neon.c x=Mx256 weight=512x256 --sweep M=1,8,64 --threads 4 --against redwood_neon_dense --json`. In a checkout use `uv run` and build stock kernels once. Inspect per-shape correctness, speedup, dispersion and distance to the estimated roof. The ratio omits fixed costs such as Metal synchronization. For a custom fusion without a scalar kernel, use `--parity prior/file.c` to check bitwise agreement with a trusted version. Compare Metal `--batch 1` latency with `--batch 16` throughput. Treat unchecked runs as exploratory. Add `REDWOOD_BENCH_BEGIN(name)` and `REDWOOD_BENCH_END(name)` around host phases and run with `--profile` for a separate instrumented build. See `docs/kernel-bench.md`.
+
 ## Build and verify
 
 1. Build stock kernels with `uv run task kernels --backend BACKEND` or custom kernels with `redwood kernels --backend BACKEND FILE.c`. Use unique symbols. Never edit kernel indexes.

@@ -5,7 +5,7 @@ section: "Use Redwood"
 order: 1
 ---
 
-Redwood has four public commands: `compile`, `run`, `kernels` and `version`. Use `--help` on a command for its arguments.
+Redwood provides `compile`, `run`, `kernels`, `bench` and `version`. Use `--help` on a command for its arguments.
 
 ## `redwood compile`
 
@@ -73,6 +73,17 @@ redwood kernels [--backend scalar|x86|neon|metal] FILE.c [FILE.c ...]
 Compile the supplied kernels and relink the custom library while retaining other custom kernels. At least one source file is required. Recompiling a custom symbol replaces that implementation; built-in symbols cannot be replaced through this command.
 
 The backend defaults to the host backend. Builds target the current host. Use [kernel authoring](kernels.md) for the four-function contract and capability declarations.
+
+## `redwood bench`
+
+```sh
+redwood bench list [FILTER] [--backend BACKEND]
+redwood bench calibrate [--backend BACKEND] [--threads N]
+redwood bench model DIRECTORY STEP.npz [STEP.npz ...] [--threads N] [--json]
+redwood bench SYMBOL|FILE.c NAME=SHAPE[:DTYPE] ... [options]
+```
+
+Use `model` to measure step latency and each kernel’s share of profiled native time. Pass a symbol or source file to time an individual kernel, check its outputs and estimate its distance to the roofline. Both modes support `--json`. Single-kernel runs also support `--html PATH`. See [Profile kernels and models](kernel-bench.md) for examples.
 
 ## `redwood version`
 
