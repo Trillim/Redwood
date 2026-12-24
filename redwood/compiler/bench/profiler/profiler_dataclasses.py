@@ -100,6 +100,12 @@ class _KernelTime:
 
 
 @dataclass(frozen=True, slots=True)
+class _InstructionTime:
+    count: int
+    total_us: float
+
+
+@dataclass(frozen=True, slots=True)
 class _CacheCopy:
     count: int
     bytes: int
@@ -136,6 +142,9 @@ class _Step:
     profiled_execute_ms: float | None = None
     profiling_slowdown_x: float | None = None
     native_calls: int | None = None
+    profiled_native_us: float | None = None
+    profiled_non_kernel_us: float | None = None
+    instructions: dict[str, _InstructionTime] = field(default_factory=dict)
     profiled_host_copy_us: float | None = None
     profiled_outputs_match: bool | None = None
     cache_copies: dict[str, _CacheCopy] = field(default_factory=dict)

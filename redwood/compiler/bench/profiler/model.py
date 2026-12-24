@@ -19,6 +19,7 @@ from ...kernels.kernel_pydantic_models import _KernelIndex
 from .hardware import _device
 from .profiler_dataclasses import (
     _CacheCopy,
+    _InstructionTime,
     _KernelTime,
     _MetalWeights,
     _ModelReport,
@@ -82,6 +83,10 @@ def _record_profile(
     step.profiled_execute_ms = stats.execute_ns / 1e6
     if step.execute_ms:
         step.profiling_slowdown_x = step.profiled_execute_ms / step.execute_ms
+    step.instructions = {
+        op: _InstructionTime(count, ns / 1e3)
+        for op, (ns, count) in stats.instruction_ns.items()
+    }
     step.profiled_host_copy_us = stats.host_copy_ns / 1e3
     step.cache_copies = {
         key: _CacheCopy(value.count, value.bytes, value.ns / 1e3)
@@ -114,6 +119,8 @@ def _record_profile(
         )
     step.native_calls = sum(calls for _, calls in timings.values())
     total = sum(ns for ns, _ in timings.values())
+    step.profiled_native_us = total / 1e3
+    step.profiled_non_kernel_us = (stats.execute_ns - total) / 1e3
     for name, (ns, calls) in sorted(timings.items(), key=lambda pair: -pair[1][0]):
         share = 100 * ns / total if total else 0.0
         step.kernels.append(
