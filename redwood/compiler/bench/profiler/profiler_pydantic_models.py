@@ -1,8 +1,10 @@
 from __future__ import annotations
 
+from pathlib import Path
 from typing import Annotated, Self
 
 from pydantic import (
+    AfterValidator,
     BaseModel,
     ConfigDict,
     DirectoryPath,
@@ -16,6 +18,16 @@ from ....rdl.core.types import DType
 from ...kernels.kernel_dataclasses import _Backend
 
 _Positive = Annotated[float, Field(gt=0, allow_inf_nan=False)]
+
+
+def _new_file(value: str) -> str:
+    path = Path(value).expanduser()
+    if path.exists() or path.is_symlink() or not path.parent.is_dir():
+        raise ValueError(f"expected a new file in an existing directory: {path}")
+    return value
+
+
+_NewFile = Annotated[str, AfterValidator(_new_file)]
 
 
 class _Input(BaseModel):
@@ -33,6 +45,9 @@ class _Request(BaseModel):
     attrs: dict[str, JsonValue]
     sweep: str | None
     against: str | None
+    reference: str | None
+    random_bits: tuple[str, ...]
+    ranges: tuple[str, ...]
     parity: str | None = None
     threads: int | None = Field(ge=1, le=1024)
     seed: int = Field(ge=0)
@@ -41,17 +56,30 @@ class _Request(BaseModel):
     samples: int = Field(ge=1, le=100000)
     timeout: _Positive
     flops: int | None = Field(gt=0, le=2**63 - 1)
+    traffic: int | None = Field(gt=0, le=2**63 - 1)
     bandwidth: _Positive | None
     peak: _Positive | None
     no_roof: bool
     no_check: bool
     profile: bool
-    trace: str | None
-    html: str | None
-    json_output: bool
+    trace: _NewFile | None
+    output: _NewFile | None
 
     @model_validator(mode="after")
     def _options(self) -> Self:
+        if self.target in ("list", "calibrate") and (
+            self.reference or self.against or self.random_bits or self.ranges
+        ):
+            raise ValueError("comparison and fixture options require a kernel")
+        if self.reference:
+            if self.no_check or self.parity:
+                raise ValueError(
+                    "--reference requires scalar checks and cannot be combined with --parity"
+                )
+            if not self.reference.endswith(".c"):
+                raise ValueError("--reference requires a scalar C source file")
+        if len(set(self.random_bits)) != len(self.random_bits):
+            raise ValueError("duplicate --random-bits input")
         if self.parity is not None:
             if self.no_check or self.against:
                 raise ValueError(
@@ -65,12 +93,17 @@ class _Request(BaseModel):
             raise ValueError("profiling requires a .c source")
         if self.trace and self.sweep:
             raise ValueError("capture a trace for one shape at a time")
-        if self.flops and self.sweep:
-            raise ValueError("a fixed FLOP count requires a single shape")
+        if (self.flops or self.traffic) and self.sweep:
+            raise ValueError("--flops and --bytes require a single shape")
         if self.no_roof and (self.peak or self.bandwidth):
             raise ValueError("roof overrides cannot be used with --no-roof")
-        if self.html and self.target in ("list", "calibrate"):
-            raise ValueError("HTML reports require a kernel workload")
+        if (
+            self.output
+            and self.trace
+            and Path(self.output).expanduser().resolve()
+            == Path(self.trace).expanduser().resolve()
+        ):
+            raise ValueError("trace and report paths must differ")
         if self.target == "list":
             if len(self.arguments) > 1:
                 raise ValueError("list accepts at most one substring")
@@ -83,11 +116,33 @@ class _ModelRequest(BaseModel):
     directory: DirectoryPath
     inputs: list[FilePath] = Field(min_length=1)
     threads: int | None = Field(ge=1, le=65536)
-    json_output: bool
+    output: _NewFile | None
+    timing_only: bool
+    profile_steps: tuple[int, ...] | None
+    save_outputs: Path | None
+
+    @model_validator(mode="after")
+    def _indices(self) -> Self:
+        if self.profile_steps is not None and any(
+            i < 0 or i >= len(self.inputs) for i in self.profile_steps
+        ):
+            raise ValueError(
+                f"--profile-steps must be between 0 and {len(self.inputs) - 1}"
+            )
+        if (
+            self.save_outputs
+            and self.output
+            and self.save_outputs.expanduser().resolve()
+            == Path(self.output).expanduser().resolve()
+        ):
+            raise ValueError("output file and saved tensor directory must differ")
+        return self
 
 
 class _RunStats(BaseModel):
     execute_ns: int
+    host_copy_bytes: int
+    host_copy_ns: int = 0
     sample_count: int
     first_sample_ns: int | None = None
     decode_ns: int | None = None

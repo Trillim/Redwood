@@ -67,7 +67,7 @@ def _operations(region: _Region, inference: _Inference) -> dict[str, int]:
 def _timing(samples: tuple[float, ...]) -> dict[str, float]:
     center = median(samples)
     if center <= 0:
-        raise ValueError("below timer resolution, increase the workload")
+        raise ValueError("below timer resolution, increase --batch or the workload")
     return {
         "median_us": center * 1e6,
         "p95_us": sorted(samples)[ceil(0.95 * len(samples)) - 1] * 1e6,
@@ -78,7 +78,10 @@ def _timing(samples: tuple[float, ...]) -> dict[str, float]:
 def _rates(
     flops: int, traffic: int, us: float, roof: _Roof | None
 ) -> dict[str, float | str]:
-    result: dict[str, float | str] = {"effective_gbs": traffic / (us * 1000)}
+    result: dict[str, float | str] = {
+        "traffic_bytes": traffic,
+        "effective_gbs": traffic / (us * 1000),
+    }
     if flops:
         result["gflops"] = flops / (us * 1000)
         if traffic:

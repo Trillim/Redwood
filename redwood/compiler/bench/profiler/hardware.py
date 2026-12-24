@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import ctypes as c
 import hashlib
 import os
 import platform
@@ -11,10 +10,11 @@ from statistics import median
 from tempfile import TemporaryDirectory
 
 from .... import _VERSION_ROOT
+from ...kernels import build
 from ...kernels.build import _HEADER_ROOT, _KERNEL_ROOT, _build_harness, _locked
-from ...kernels.catalog import _discover
+from ...kernels.catalog import _available_capabilities, _discover
 from ...kernels.kernel_dataclasses import _Backend
-from ...kernels.native import _CAPABILITY_FLAGS, _read_features
+from ...kernels.native import _CAPABILITY_FLAGS
 from ...toolchain import _require_backend
 from ..benchmark import _MAX_BYTES
 from .measure import _invoke
@@ -33,7 +33,7 @@ def _harness(kind: str) -> Path:
     for path in [_HEADER_ROOT / "common.h", *sorted(source.rglob("*"))]:
         if path.suffix in (".h", ".hpp", ".cpp"):
             digest.update(path.read_bytes())
-    path = installed.parent / f"{kind}-{digest.hexdigest()[:16]}.so"
+    path = installed.parent / digest.hexdigest()[:16] / "bench" / installed.name
     with _locked(path):
         if not path.exists():
             with (
@@ -61,14 +61,22 @@ def _environment(req: _Request) -> _Environment:
     for backend in backends:
         path = _harness("metal" if backend == "metal" else "cpu")
         harness[backend] = path
-        features[backend] = _read_features(c.CDLL(str(path)), backend)
+        # Prime the matcher’s capability cache from the same harness we time.
+        previous = build._VERSION_ROOT
+        try:
+            build._VERSION_ROOT = path.parents[1]
+            features[backend] = _available_capabilities(backend)
+        finally:
+            build._VERSION_ROOT = previous
     if (
         req.target.endswith(".c")
-        and not req.against
+        and (not req.against or req.against.endswith(".c"))
         and (req.no_roof or (req.bandwidth and req.peak))
-        and (req.no_check or req.parity or req.backend != "scalar")
+        and (req.no_check or req.parity or req.reference or req.backend != "scalar")
     ):
         backends.remove(req.backend)
+    if req.reference and req.backend != "scalar":
+        backends.remove("scalar")
     return _Environment(harness, features, _discover(tuple(backends)))
 
 

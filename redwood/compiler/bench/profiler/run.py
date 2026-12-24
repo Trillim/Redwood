@@ -104,7 +104,7 @@ def _run_case(
     operations = {"override": req.flops} if req.flops else job.operations
     rates = _rates(
         sum(operations.values()),
-        job.input_bytes + job.output_bytes,
+        req.traffic or job.input_bytes + job.output_bytes,
         target.timing["median_us"],
         roof,
     )
@@ -171,6 +171,21 @@ def _run(req: _Request, directory: Path) -> _Report:
         raise ValueError(
             f"unknown kernel or variant {req.target} [{req.variant}], see redwood bench list --backend {req.backend}"
         )
+    references = baselines = ()
+    if req.reference:
+        if (
+            req.backend == "scalar"
+            and req.target.endswith(".c")
+            and Path(req.target).samefile(req.reference)
+        ):
+            raise ValueError("choose a different scalar source file for --reference")
+        references = _source(
+            req.model_copy(update={"backend": "scalar"}),
+            req.reference,
+            directory / "reference",
+        )
+    if req.against and req.against.endswith(".c"):
+        baselines = _source(req, req.against, directory / "baseline")
     prior = None
     if req.parity:
         if Path(req.target).samefile(req.parity):
@@ -189,6 +204,10 @@ def _run(req: _Request, directory: Path) -> _Report:
             req.seed,
             check=not req.no_check and prior is None,
             against=req.against,
+            references=references,
+            baselines=baselines,
+            random_bits=req.random_bits,
+            ranges=req.ranges,
         )
         if prior:
             original = _workload(
@@ -199,6 +218,8 @@ def _run(req: _Request, directory: Path) -> _Report:
                 req.threads or 1,
                 req.seed,
                 check=False,
+                random_bits=req.random_bits,
+                ranges=req.ranges,
             ).target
             if (
                 original.inputs != job.target.inputs

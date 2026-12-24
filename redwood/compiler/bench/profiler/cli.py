@@ -12,8 +12,8 @@ from tempfile import TemporaryDirectory
 
 from .... import _VERSION_ROOT
 from ...toolchain import _host_backend
-from .profiler_dataclasses import _Measurement, _Report
-from .profiler_pydantic_models import _Request
+from .profiler_dataclasses import _Report
+from .profiler_pydantic_models import _ModelRequest, _Request
 
 
 def _parse(arguments: list[str]) -> _Request:
@@ -39,11 +39,33 @@ def _parse(arguments: list[str]) -> _Request:
         "--attrs", type=json.loads, default={}, help="JSON object of pattern attributes"
     )
     parser.add_argument("--sweep", help="substitute a dimension, e.g. M=1,8,64")
-    parser.add_argument("--against", help="also time a matching installed symbol")
+    parser.add_argument(
+        "--against", help="also time a matching symbol or C file on the same backend"
+    )
+    parser.add_argument(
+        "--reference",
+        metavar="SCALAR.c",
+        help="check against a local scalar implementation",
+    )
+    parser.add_argument(
+        "--random-bits",
+        metavar="NAME",
+        action="append",
+        default=[],
+        help="fill an unsigned input with random bits, repeat for more inputs",
+    )
     parser.add_argument(
         "--parity",
         metavar="BASE.c",
         help="time a prior source version and require bitwise agreement in place of scalar validation",
+    )
+    parser.add_argument(
+        "--range",
+        dest="ranges",
+        metavar="NAME=LOW:HIGH",
+        action="append",
+        default=[],
+        help="sample integer inputs from [LOW, HIGH), e.g. ids=0:256",
     )
     parser.add_argument("--threads", type=int, help="CPU pool size (default 1)")
     parser.add_argument("--seed", type=int, default=0)
@@ -61,6 +83,13 @@ def _parse(arguments: list[str]) -> _Request:
         help="skip scalar validation and suppress speedups",
     )
     parser.add_argument("--flops", type=int, help="override logical FLOPs per call")
+    parser.add_argument(
+        "--bytes",
+        dest="traffic",
+        type=int,
+        metavar="N",
+        help="override estimated bytes transferred per call, e.g. for a sparse gather",
+    )
     parser.add_argument("--peak", type=float, help="override measured FP32 GFLOP/s")
     parser.add_argument("--bandwidth", type=float, help="override measured GB/s")
     parser.add_argument("--no-roof", action="store_true", help="skip calibration")
@@ -72,12 +101,11 @@ def _parse(arguments: list[str]) -> _Request:
     parser.add_argument(
         "--trace", metavar="PATH", help="enable profiling and save Chrome trace JSON"
     )
-    parser.add_argument("--html", metavar="PATH", help="write a standalone HTML report")
     parser.add_argument(
-        "--json",
-        action="store_true",
-        dest="json_output",
-        help="emit a report with raw samples",
+        "-o",
+        "--output",
+        metavar="PATH",
+        help="write JSON to a new file (default stdout)",
     )
     return _Request.model_validate(vars(parser.parse_intermixed_args(arguments)))
 
@@ -130,86 +158,54 @@ def _isolated(req: _Request, directory: Path) -> _Report:
             process.join()
 
 
-def _summary(item: _Measurement) -> str:
-    timing = item.timing
-    check = "unchecked" if item.correct is None else "pass" if item.correct else "FAIL"
-    error = f", max error {item.max_error:.3g}" if item.max_error is not None else ""
-    batch = (
-        f"  {item.calls_per_sample} calls/sample" if item.calls_per_sample > 1 else ""
-    )
-    return (
-        f"{item.kernel}  {timing['median_us']:.3f} µs median  {timing['p95_us']:.3f} µs p95  "
-        f"{timing['mad_pct']:.1f}% MAD  {check}{error}{batch}"
-    )
-
-
-def _print(report: _Report) -> None:
-    hardware = report.hardware
-    pool = f"{hardware.threads} CPU thread(s)" if hardware.threads else "GPU"
-    print(
-        f"{hardware.device}  {hardware.backend}  {pool}  {', '.join(hardware.features)}"
-    )
-    for name, patterns in report.kernels.items():
-        for i, pattern in enumerate(patterns):
-            print(f"{name} [{i}] {pattern}")
-    roof = report.roof
-    if roof:
-        print(
-            f"Roof  {roof.bandwidth_gbs:.2f} GB/s ({roof.bandwidth_source})  "
-            f"{roof.peak_gflops:.2f} GFLOP/s ({roof.peak_source})"
-        )
-    for case in report.results:
-        print()
-        print(
-            "  ".join(f"{name}={spec}" for name, spec in case.inputs.items()),
-            "→",
-            ", ".join(case.outputs),
-        )
-        print(_summary(case.target))
-        if case.reference:
-            print(f"Checked against {case.reference}")
-        if case.baseline:
-            print(_summary(case.baseline))
-        if case.speedup is not None:
-            print(f"{case.speedup:.3f}× vs baseline")
-        rates = case.rates
-        print(
-            f"{case.input_bytes} B in  {case.output_bytes} B out  {case.scratch_bytes} B scratch  "
-            f"{rates['effective_gbs']:.2f} effective GB/s"
-        )
-        if "flops_per_byte" in rates:
-            print(
-                f"Estimated  {rates['gflops']:.2f} GFLOP/s  {rates['flops_per_byte']:.3f} FLOP/B"
-            )
-        if "limit" in rates:
-            print(
-                f"{rates['limit']} roof  {rates['roof_pct']:.1f}%  "
-                f"memory {rates['memory_us']:.3f} µs  compute {rates['compute_us']:.3f} µs"
-            )
-            if "headroom_x" in rates:
-                print(
-                    f"Estimated roof time {rates['roof_us']:.3f} µs  ·  {rates['headroom_x']:.2f}× to roof"
-                )
-            else:
-                print("Above estimated roof. Headroom unavailable.")
-        if case.profile:
-            print(
-                f"Instrumented host spans  {case.profile.instrumented_us:.3f} µs wall"
-            )
-            for name, span in case.profile.spans.items():
-                print(
-                    f"  {name}  {span['calls']} calls  {span['sum_us']:.3f} µs total  "
-                    f"{span['median_us']:.3f} µs median  {span['max_us']:.3f} µs max"
-                )
-    if report.geomean_speedup and len(report.results) > 1:
-        print(f"\nGeometric mean speedup  {report.geomean_speedup:.3f}×")
+def _write(data: dict[str, object], output: str | None) -> None:
+    text = json.dumps(data, allow_nan=False) + "\n"
+    if output is None:
+        print(text, end="")
+    else:
+        with Path(output).expanduser().open("x", encoding="utf-8") as stream:
+            stream.write(text)
 
 
 def _bench(arguments: list[str]) -> None:
+    # Existing callers used --json before it became the only report format.
+    arguments = [arg for arg in arguments if arg != "--json"]
     if arguments[:1] == ["model"]:
-        from .model import _model
+        from .model import _replay
 
-        _model(arguments[1:])
+        parser = ArgumentParser(
+            prog="redwood bench model",
+            description="Replay NPZ inputs and measure the kernels called by a compiled model.",
+        )
+        parser.add_argument("directory", type=Path)
+        parser.add_argument("inputs", nargs="+", type=Path, metavar="STEP.npz")
+        parser.add_argument("--threads", type=int)
+        profiling = parser.add_mutually_exclusive_group()
+        profiling.add_argument(
+            "--profile-steps",
+            metavar="I,J",
+            type=lambda value: tuple(int(i) for i in value.split(",")),
+            help="collect per-kernel timings only for these zero-based steps",
+        )
+        parser.add_argument(
+            "--save-outputs",
+            type=Path,
+            metavar="DIR",
+            help="save the unprofiled outputs as numbered NPZ files in a new directory",
+        )
+        profiling.add_argument(
+            "--timing-only",
+            action="store_true",
+            help="skip the second, synchronized profiling pass",
+        )
+        parser.add_argument(
+            "-o",
+            "--output",
+            metavar="PATH",
+            help="write JSON to a new file (default stdout)",
+        )
+        model = _ModelRequest.model_validate(vars(parser.parse_args(arguments[1:])))
+        _write(asdict(_replay(model)), model.output)
         return
     req = _parse(arguments)
     root = _VERSION_ROOT / "bench"
@@ -222,16 +218,7 @@ def _bench(arguments: list[str]) -> None:
                 Path(req.trace).expanduser().open("xb") as dst,
             ):
                 shutil.copyfileobj(src, dst)
-    if req.html:
-        from .report import _render
-
-        page = _render(report)
-        with Path(req.html).expanduser().open("x", encoding="utf-8") as stream:
-            stream.write(page)
-    if req.json_output:
-        print(json.dumps(asdict(report), allow_nan=False))
-    else:
-        _print(report)
+    _write(asdict(report), req.output)
     if any(
         item.correct is False
         for case in report.results

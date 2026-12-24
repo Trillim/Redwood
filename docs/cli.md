@@ -79,11 +79,11 @@ The backend defaults to the host backend. Builds target the current host. Use [k
 ```sh
 redwood bench list [FILTER] [--backend BACKEND]
 redwood bench calibrate [--backend BACKEND] [--threads N]
-redwood bench model DIRECTORY STEP.npz [STEP.npz ...] [--threads N] [--json]
+redwood bench model DIRECTORY STEP.npz [STEP.npz ...] [--threads N] [--profile-steps I,J | --timing-only] [--save-outputs DIR]
 redwood bench SYMBOL|FILE.c NAME=SHAPE[:DTYPE] ... [options]
 ```
 
-Use `model` to measure step latency and each kernel’s share of profiled native time. Pass a symbol or source file to time an individual kernel, check its outputs and estimate its distance to the roofline. Both modes support `--json`. Single-kernel runs also support `--html PATH`. See [Profile kernels and models](kernel-bench.md) for examples.
+Use `model` to measure step latency and each kernel’s share of profiled native time. Pass a symbol or source file to time an individual kernel, check its outputs and estimate its distance to the roofline. Every bench command writes JSON to stdout by default. Use `-o PATH` or `--output PATH` to write only to a new file. See [Profile kernels and models](kernel-bench.md) for examples.
 
 ## `redwood version`
 

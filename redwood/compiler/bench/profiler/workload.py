@@ -27,10 +27,7 @@ from ..bench_dataclasses import _BenchmarkInput, _Invocation, _TuningState
 from ..benchmark import _MAX_BYTES
 from ..tune import _invocation, _reference
 from .analysis import _operations
-from .profiler_dataclasses import (
-    _Environment,
-    _Workload,
-)
+from .profiler_dataclasses import _Environment, _Workload
 from .profiler_pydantic_models import _Input
 
 
@@ -74,6 +71,10 @@ def _workload(
     *,
     check: bool,
     against: str | None = None,
+    references: tuple[_Kernel, ...] = (),
+    baselines: tuple[_Kernel, ...] = (),
+    random_bits: tuple[str, ...] = (),
+    ranges: tuple[str, ...] = (),
 ) -> _Workload:
     if kernel.capabilities & ~env.features[kernel.backend]:
         raise ValueError(f"{kernel.name} needs unavailable hardware or libraries")
@@ -106,7 +107,7 @@ def _workload(
     operations = _operations(graph._region, inference)
     if (check or against) and _optimize(graph, inference):
         inference = _infer(graph)
-        outputs = tuple(graph._outputs.values())
+        outputs = tuple(graph._outputs[f"output_{i}"] for i in range(len(outputs)))
     state = _MatchingState(inference)
     bindings = {key: _binding(value, state) for key, value in tensors.items()}
     context = _KernelBindingContext(
@@ -137,13 +138,21 @@ def _workload(
     )
     reference = baseline = None
     if check or against:
-        candidates = tuple(
-            k
-            for k in env.stock
-            if (check and k.backend == "scalar")
-            or (k.name == against and k.backend == kernel.backend)
-        )
-        matches = _match(graph, candidates, inference, algebraic=False)
+        if check and not references:
+            references = tuple(
+                k
+                for k in env.stock
+                if k.backend == "scalar"
+                and k.library.name == "kernels.so"
+                and (k.library, k.name) != (kernel.library, kernel.name)
+            )
+        if against and not baselines:
+            baselines = tuple(
+                k
+                for k in env.stock
+                if k.name == against and k.backend == kernel.backend
+            )
+        matches = _match(graph, references + baselines, inference, algebraic=False)
         full = tuple(
             m
             for group in matches.candidates.values()
@@ -153,24 +162,19 @@ def _workload(
         if check:
             reference = _reference(
                 target,
-                tuple(
-                    m
-                    for m in full
-                    if m.kernel.library.name == "kernels.so"
-                    and (kernel.library, kernel.name)
-                    != (m.kernel.library, m.kernel.name)
-                ),
+                tuple(m for m in full if any(m.kernel is k for k in references)),
             )
             if reference is None:
                 raise ValueError(
-                    "no independent scalar kernel covers this pattern, use --no-check for exploratory timings"
+                    "no matching scalar reference, pass --reference SCALAR.c or use --no-check for exploratory timings"
                 )
         if against:
             baseline = next(
                 (
                     m
                     for m in full
-                    if m.kernel.name == against and set(m.inputs) == set(target.inputs)
+                    if any(m.kernel is k for k in baselines)
+                    and set(m.inputs) == set(target.inputs)
                 ),
                 None,
             )
@@ -194,6 +198,33 @@ def _workload(
         request,
         np.random.default_rng(seed),
     )
+
+    # Preseed explicit inputs so every implementation sees the same physical data.
+    for name in random_bits:
+        if name not in inputs or not inputs[name].dtype.startswith("uint"):
+            raise ValueError(f"--random-bits requires an unsigned input, got {name!r}")
+        spec = inputs[name]
+        size = _byte_size(spec.dtype, spec.shape)
+        fixtures[tensors[name], "canonical"] = fixture.rng.bytes(size)
+    for item in ranges:
+        name, _, bounds = item.partition("=")
+        low, _, high = bounds.partition(":")
+        if (
+            not low
+            or not high
+            or name not in inputs
+            or not inputs[name].dtype.startswith(("int", "uint"))
+        ):
+            raise ValueError(
+                f"--range requires NAME=LOW:HIGH for an integer input, got {item!r}"
+            )
+        key = (tensors[name], "canonical")
+        if key in fixtures:
+            raise ValueError(f"multiple fixtures for {name!r}")
+        spec = inputs[name]
+        fixtures[key] = fixture.rng.integers(
+            int(low), int(high), size=spec.shape, dtype=np.dtype(spec.dtype)
+        ).tobytes()
 
     def prepare(match: _KernelMatch) -> _Invocation:
         schema = match.kernel.parameter_schema
@@ -233,12 +264,16 @@ def _workload(
                 packing,
             ).tobytes()
         actual = replace(actual, inputs=tuple(payloads))
+    # Some patterns reuse an input pointer for an unused optional operand.
+    sizes: dict[str, int] = {}
+    for name, size in zip(physical, spans.inputs, strict=True):
+        sizes[name] = max(sizes.get(name, 0), size)
     return _Workload(
         actual,
         prepare(reference) if reference else None,
         prepare(baseline) if baseline else None,
         operations,
-        sum(spans.inputs),
+        sum(sizes.values()),
         sum(spans.outputs),
         spans.scratch,
     )
