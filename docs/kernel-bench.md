@@ -1,0 +1,132 @@
+---
+title: "Profile kernels and models"
+description: "Measure an individual kernel or the time spent in each kernel of a compiled model."
+section: "Extend Redwood"
+order: 15
+---
+
+Use `redwood bench` for two kinds of measurements.
+
+* **Kernel profiling** runs a C file or installed symbol on synthetic inputs. It reports latency, variation, throughput and distance to an estimated roofline. You can [trace phases](#time-a-phase) in an instrumented build.
+* **Model profiling** replays requests on a compiled model. It reports step latency and the time spent in each kernel.
+
+The compiler times and selects kernels independently. It never reads profiler reports.
+
+## Profile a model
+
+For an ordinary compiled bundle, save the tensors you pass to `Runtime.run` with `numpy.savez("step.npz", **inputs)`. Use one file per request. Archive names, shapes and dtypes must match the model inputs. Pickle and object arrays are disabled.
+
+```sh
+redwood bench model ./bundle prefill.npz decode.npz --json > before.json
+```
+
+Bench runs the sequence in order in a single session, so later requests see earlier cache writes. It then opens a fresh session and replays the sequence with per-kernel profiling. Use deterministic inputs, including any sampling draws. If an output's bytes, shape or dtype change on the second pass, `profiled_outputs_match` is false. The CLI keeps the measurements and warns that the two runs may have followed different paths. This check measures repeatability. It cannot assess prediction quality.
+
+* Use `steps[i].execute_ms` for the unprofiled worker time, including output materialization. Each pass starts cold. You can include an initial request to warm the model if the resulting cache state suits your workload.
+* For models with sampling events, `first_sample_ms` measures time to the first event. `decode_per_second` measures subsequent sample intervals. Both are null when the required events are absent.
+* `kernels` lists the executed kernels by total profiled time. Each row includes the call count, total and mean microseconds per call, and share of profiled native time (`native_pct`). Per-call synchronization can exaggerate short Metal dispatches.
+* `native_savings_pct_at_2x` estimates the percentage of profiled native time saved if just that kernel took half as long. A kernel with a 30% share would save 15% of native time. The estimate excludes time outside kernels. Use the unprofiled step time to measure end-to-end changes.
+* After recompiling, replay the same files and compare the output fingerprints in `steps[i].outputs` and the selected kernel names. A fingerprint change calls for a numerical or task-specific comparison.
+
+Bundles requiring a custom weight loader need their own model driver. You can still time their C files with the kernel commands below.
+
+## Profile a kernel
+
+From a [source checkout](installation.md), build the scalar and host libraries once with `uv run task kernels`. Prefix the examples with `uv run` in a checkout. Wheels include the installed libraries and timing harness. Building a source file needs a C compiler and Metal builds need the [Metal tools](installation.md#metal-on-apple-silicon).
+
+Find symbols and pattern argument names available on the host.
+
+```sh
+redwood bench list dense_ffn
+redwood bench list matmul --backend metal
+```
+
+On Arm, compare a local fused feed-forward kernel with an installed implementation across decode and prefill sizes.
+
+```sh
+redwood bench redwood/kernels/neon/dense_ffn_neon.c \
+  x=Mx256 gate=512x256 up=512x256 down=256x512 \
+  --sweep M=1,8,32,64,128 --threads 4 \
+  --against redwood_neon_dense_ffn_blas \
+  --html ffn.html --json > ffn.json
+```
+
+On x86 with AVX2, use `redwood/kernels/x86/dense_ffn_avx2.c` and `--against redwood_x86_dense_ffn`. A source build gets a private temporary library. You can reuse an installed symbol to compare your edit with its original implementation. The installed store stays intact.
+
+You can also run installed kernels directly.
+
+```sh
+redwood bench redwood_neon_packed_linear x=2x256 weight=128x256:grp_int4
+redwood bench redwood_neon_attention q=1x4x64 k=128x2x64 v=128x2x64 --attrs '{"causal":true}'
+redwood bench redwood_metal_matmul a=Mx256 b=256x256 --backend metal --sweep M=1,64,256
+```
+
+Supply each input as `name=shape:dtype`. Use positive dimensions separated by `x`, or `scalar` for rank zero. The default dtype is `fp32`. One sweep variable can appear in multiple dimensions or inputs. Use `--variant N` for a zero-based pattern index and `--attrs` for a JSON object of keyword arguments. JSON arrays become tuples.
+
+The CLI traces the chosen pattern to infer output shapes and binds the native kernel directly. It supports concrete, contiguous inputs and infers physical pointer order from metadata. Stateful patterns, model-specific input distributions and noncontiguous views need model-level checks. Run only trusted kernels. The subprocess isolates crashes and applies a timeout but executes native code and Python metadata.
+
+## Compare two source revisions
+
+When a custom fusion has no scalar kernel, use a trusted earlier version as a reference. Keep both files under their original name in different directories.
+
+```sh
+redwood bench edited/project.c x=Mx512 bank=4784x128 --backend metal \
+  --sweep M=1,7,512 --parity original/project.c --batch 8 --json
+```
+
+`--parity` builds both versions privately, uses the same variant and seed, and requires identical input buffers and output layouts. Both timed runs must match the bytes from a single call to the earlier version. A mismatch returns exit code 1 and suppresses the speedup. This detects changes, including signed zeros and NaN payloads. A shared bug can pass. Use the default scalar check whenever it covers the workload.
+
+`--batch N` times N calls per sample on the same buffers and reports the time per call. On Metal the harness waits after the group, which amortizes CPU and GPU synchronization. Compare that throughput with `--batch 1` for single-call latency. The backend can submit intermediate command buffers. Use the same batch size for comparable roofline measurements. Profiling still traces one call. Batching builds a small C helper on first use, including for automatic batching of short CPU calls.
+
+For gated feed-forward kernels, pass `--attrs '{"activation":"Silu"}'` or `--attrs '{"activation":"Gelu"}'` to select the RDL activation.
+
+## Decide whether a change helped
+
+* Start with `--no-roof` for a quick comparison. Use `--threads N` to set the CPU pool size, which defaults to one. Omit it for Metal. Run without competing jobs.
+* Bench uses the compiler's fixture generation and error tolerances. It checks the final outputs against a matching stock scalar implementation on the same inputs. Integer and boolean results must match exactly. Change `--seed` from its default of zero to exercise other inputs. A successful check covers just that fixture.
+* `--against SYMBOL` times a matching installed kernel on the same backend. Speedup is baseline median divided by target median. A mismatch returns exit code 1 and suppresses the speedup. If no independent scalar reference covers the full pattern, use `--no-check` for explicitly unchecked timings. Those runs cannot earn speedups.
+* Defaults are five warmups and 31 samples. Set `--warmup`, `--samples` and `--timeout` (120 seconds for the whole worker). Timing excludes building, allocating and comparing. Metal samples include dispatch and synchronization. Below 10 µs median, CPU measurements repeat groups of calls and report time per call. Each sample reuses the same buffers.
+* Read the median alongside p95 and median absolute deviation (MAD) as a percentage of the median. Repeat noisy runs and small wins. A sweep reports the geometric mean speedup when every comparison passes.
+* `--json` writes the request, hardware, calibration sources, per-shape inputs, outputs, parameters, sample times in microseconds, checks and analysis to stdout. Read `results[i].target.correct` as true, false or null for unchecked. Inspect `results[i].speedup` and `geomean_speedup` only when present and non-null. `--html PATH` creates a self-contained report with an interactive chart. Choose a new file for each report or trace.
+* Finally, recompile the model, verify selection in `executable.json` and check end-to-end latency. An isolated win can disappear with real weights, cache traffic and other work.
+
+## Read the roofline
+
+```sh
+redwood bench calibrate --threads 4
+redwood bench redwood_neon_matmul a=64x512 b=512x512 --threads 4 --bandwidth 100 --peak 1200
+```
+
+By default, each command measures an FP32 add over 8,388,608 elements and a square FP32 matrix product on the chosen backend. Each probe uses the median of five calls after two warmups. The report identifies the kernels and sizes. These are sustained rates for two workloads. BLAS, caches, thread scheduling and other precisions can produce very different rates. Override either probe with `--bandwidth` in decimal GB/s or `--peak` in GFLOP/s.
+
+The [Roofline model](https://escholarship.org/uc/item/5tz795vq) relates work to data movement. Bench follows the [empirical approach](https://docs.nersc.gov/tools/performance/roofline/) with estimates for both quantities.
+
+* Logical floating-point work counts two operations per multiply-accumulate, one per addition in a sum and one per supported elementwise arithmetic or transcendental operation. Counts include intermediate work inside RDL compositions. A fused or masked implementation can skip that work. Override the count with `--flops N` for one shape.
+* Estimated traffic counts each native input and output span once. Scratch is reported separately. The tool does not measure DRAM transactions. Effective bandwidth can exceed calibration when data stays in cache.
+* Intensity is FLOPs divided by estimated bytes. The memory time is bytes divided by bandwidth. Compute time is FLOPs divided by peak throughput. The larger time sets the modeled limit. Roof percentage is that time divided by measured time, multiplied by 100. Values above 100% expose a mismatch between the estimates and the workload. Without a work estimate, bench omits the compute comparison.
+
+`rates.roof_us` is the larger of the two modeled times. `rates.headroom_x` divides the median by `roof_us`. A 12 µs median and a 4 µs roof give 3× to the roof. This is an optimistic ratio. It ignores fixed costs such as dispatch and synchronization, so it can be very large for small kernels. Bench omits the ratio when the measurement beats the roof or either estimate is missing.
+
+## Time a phase
+
+Work on a copy of the C file. Place paired markers in the same host scope. Give each phase a C identifier. For example, wrap the first projection in a copy of `redwood/kernels/neon/dense_ffn_neon.c`.
+
+```c
+#ifdef REDWOOD_BENCH_BEGIN
+REDWOOD_BENCH_BEGIN(gate_up);
+#endif
+status = dense_glu_run(glu_outputs, glu_inputs, workspace, &glu, context);
+#ifdef REDWOOD_BENCH_END
+REDWOOD_BENCH_END(gate_up);
+#endif
+```
+
+```sh
+redwood bench ./dense_ffn_neon.c \
+  x=32x256 gate=512x256 up=512x256 down=256x512 \
+  --threads 4 --trace phases.json
+```
+
+`--profile` builds a second library and records one instrumented call after warmup. The guards let ordinary builds omit the markers. The clean timing build defines them as no-ops. Phase totals include nested work and can overlap across threads. First-call costs and clock reads can distort short spans. Metal markers time host work only. Use `--trace PATH` to include profiling and write a Chrome trace with one lane per host thread. Capture one shape and at most 65,536 spans per trace.
+
+The correctness gate and direct feedback loop draw on [KernelBench](https://proceedings.mlr.press/v267/ouyang25a.html).

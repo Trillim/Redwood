@@ -1,0 +1,88 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>{{ results[0].target.kernel }} · Redwood bench</title>
+<style>
+:root{color-scheme:dark;--muted:#aaaab2;--border:#2e2e33;--orange:#ff9042}
+*{box-sizing:border-box}
+body{max-width:1140px;margin:0 auto;padding:44px 24px;background:#0b0b0e;color:#f5f5f4;font:15px/1.5 system-ui,sans-serif}
+h1,h2,p{margin:0 0 12px}h1{font-size:clamp(24px,4vw,38px);letter-spacing:-.04em;overflow-wrap:anywhere}h2{font-size:20px}
+p,small,th,summary,text{color:var(--muted);fill:var(--muted)}
+strong,.brand{color:var(--orange)}.pass{color:#64dca0}.fail{color:#fb7185}
+table,svg,small,.brand,code{font:13px/1.6 "SFMono-Regular",Consolas,monospace}
+.brand{letter-spacing:.12em;text-transform:uppercase;margin-bottom:14px}
+section{margin:22px 0;padding:20px;border:1px solid var(--border);border-radius:12px;background:#131316;overflow:auto}
+svg{width:100%;min-width:620px;display:block}line{stroke:var(--border)}polyline{fill:none;stroke:var(--orange);stroke-width:2.5}
+circle{stroke:#131316;stroke-width:2;fill:#ecece9}
+circle.baseline{fill:#131316;stroke:#74c6e8;stroke-width:2.5}
+a:hover circle,a:focus circle{fill:var(--orange)}
+table{border-collapse:collapse;width:100%;white-space:nowrap}
+td,th{text-align:right;border-bottom:1px solid var(--border);padding:11px 8px}th{font-weight:500}td:first-child,th:first-child{text-align:left}
+tr:target,tr:hover{background:#28282c}summary{cursor:pointer}details{margin-top:12px}
+code{overflow-wrap:anywhere}
+</style>
+<header>
+<div class="brand">Redwood &nbsp; / &nbsp; Kernel bench &nbsp; · &nbsp; {{ version }}</div>
+<h1>{{ results[0].target.kernel }}</h1>
+<p>{{ hardware.device }} &nbsp;·&nbsp; {{ hardware.backend }} &nbsp;·&nbsp; {{ hardware.threads ~ " CPU threads" if hardware.threads else "GPU" }}
+&nbsp;·&nbsp; {{ request.samples }} samples &nbsp;·&nbsp; Seed {{ request.seed }}</p>
+{% if request.against %}<p>Baseline <code>{{ request.against }}</code></p>{% endif %}
+{% if request.parity %}<p>Bitwise comparison with <code>{{ request.parity }}</code>. This checks agreement with the earlier implementation.</p>{% endif %}
+{% if request.batch %}<p>Timings are per call with {{ request.batch }} calls per sample.</p>{% endif %}
+</header>
+{% if chart %}
+<section>
+<h2>Empirical roofline</h2>
+<p><strong>{{ "%.2f"|format(roof.bandwidth_gbs) }} GB/s</strong> bandwidth &nbsp; · &nbsp;
+<strong>{{ "%.2f"|format(roof.peak_gflops) }} GFLOP/s</strong> compute &nbsp; · &nbsp;
+Ridge at {{ "%.2f"|format(chart.ridge) }} FLOP/B</p>
+<svg viewBox="0 0 990 365" role="img" aria-label="Measured throughput versus estimated arithmetic intensity on logarithmic axes">
+<text x="84" y="16">GFLOP/s</text>
+{% for tick,x in chart.xs.items() %}
+<line x1="{{ x }}" y1="32" x2="{{ x }}" y2="302"/><text x="{{ x }}" y="325" text-anchor="middle">{{ "%.3g"|format(tick) }}</text>
+{% endfor %}
+{% for tick,y in chart.ys.items() %}
+<line x1="84" y1="{{ y }}" x2="954" y2="{{ y }}"/><text x="72" y="{{ y+4 }}" text-anchor="end">{{ "%.3g"|format(tick) }}</text>
+{% endfor %}
+<text x="519" y="356" text-anchor="middle">Arithmetic intensity · FLOP/B</text>
+<polyline points="{% for x,y in chart.curve %}{{ x }},{{ y }} {% endfor %}"/>
+{% for i,x,y,label,rate in chart.points %}
+<a href="#case-{{ i }}"><title>Case {{ i }} · {{ label }} · {{ results[i-1].inputs.values()|join(", ") }} · {{ "%.2f"|format(rate) }} GFLOP/s</title>
+<circle class="{{ label }}" cx="{{ x }}" cy="{{ y }}" r="{{ 9 if label == 'baseline' else 5 }}"/></a>
+{% endfor %}
+</svg>
+<p>{% if geomean_speedup %}White dots show the target and blue rings show the baseline. {% endif %}Select a point to find its row. The sloping line models memory bandwidth and the plateau models compute throughput. Both axes use log scales.</p>
+<small>{{ roof.bandwidth_source }} &nbsp;·&nbsp; {{ roof.peak_source }}</small>
+</section>
+{% endif %}
+<section>
+<h2>Timing by workload</h2>
+{% if geomean_speedup %}<p>Geometric mean speedup <strong>{{ "%.3f×"|format(geomean_speedup) }}</strong> across {{ results|length }} checked workloads</p>{% endif %}
+<table>
+<thead><tr><th>Case</th><th>Check</th><th>Median µs</th><th>p95 µs</th><th>MAD %</th><th>Speedup</th><th>GB/s</th><th>GFLOP/s</th><th>FLOP/B</th><th>Roof %</th><th>× to roof</th></tr></thead>
+<tbody>
+{% for case in results %}
+{% set status = "fail" if case.target.correct == false or (case.baseline and case.baseline.correct == false) else "pass" if case.target.correct else "unchecked" %}
+<tr id="case-{{ loop.index }}"><td>{{ loop.index }}</td><td class="{{ status }}">{{ status }}</td>
+<td>{{ "%.3f"|format(case.target.timing.median_us) }}</td><td>{{ "%.3f"|format(case.target.timing.p95_us) }}</td>
+<td>{{ "%.1f"|format(case.target.timing.mad_pct) }}</td><td>{{ "%.3f×"|format(case.speedup) if case.speedup else "—" }}</td>
+{% for key in ("effective_gbs","gflops","flops_per_byte","roof_pct","headroom_x") %}
+<td>{{ "%.2f"|format(case.rates[key]) if key in case.rates else "—" }}</td>
+{% endfor %}</tr>
+{% endfor %}
+</tbody></table>
+{% for case in results %}
+<details><summary>{{ loop.index }} &nbsp; {% for name,shape in case.inputs.items() %}{{ name }}={{ shape }} &nbsp; {% endfor %} → {{ case.outputs|join(", ") }}</summary>
+<p>{{ case.input_bytes }} B in · {{ case.output_bytes }} B out · {{ case.scratch_bytes }} B scratch · {{ case.target.calls_per_sample }} calls per sample</p>
+{% if case.reference %}<p>Reference <code>{{ case.reference }}</code> · Maximum error {{ case.target.max_error }}</p>{% endif %}
+{% if case.baseline %}<p>Baseline median {{ "%.3f"|format(case.baseline.timing.median_us) }} µs</p>{% endif %}
+{% if case.profile %}{% for name,span in case.profile.spans.items() %}
+<p>{{ name }} · {{ span.calls }} calls · {{ "%.3f"|format(span.sum_us) }} µs total in the instrumented run</p>
+{% endfor %}{% endif %}
+</details>
+{% endfor %}
+</section>
+<p>Effective bandwidth counts input and output spans once. Scratch, cache effects and repeated reads can change actual traffic. Logical operations can differ from executed instructions. The final column divides median time by estimated roof time. Above-roof points have no headroom estimate.</p>
+<small>{{ hardware.features|join(" · ") }} &nbsp; / &nbsp; {{ hardware.platform }}</small>
+</html>

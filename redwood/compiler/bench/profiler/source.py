@@ -1,0 +1,95 @@
+from __future__ import annotations
+
+import hashlib
+import platform
+import subprocess
+import sys
+from functools import cache
+from pathlib import Path
+from tempfile import TemporaryDirectory
+
+from .... import _VERSION_ROOT
+from ...kernels import build, catalog
+from ...kernels.kernel_dataclasses import _Kernel
+from ...kernels.kernel_pydantic_models import _KernelRequest
+from ...toolchain import _compilers
+from .profiler_pydantic_models import _Request
+
+
+def _source(req: _Request, path: str, root: Path) -> tuple[_Kernel, ...]:
+    request = _KernelRequest(sources=(Path(path),), backend=req.backend)
+    source = request.sources[0]
+    root.mkdir()
+    local = root / source.name
+    local.write_text(
+        "#define REDWOOD_BENCH_BEGIN(name) ((void)0)\n"
+        "#define REDWOOD_BENCH_END(name) ((void)0)\n" + source.read_text()
+    )
+    compilers = (("clang",),) if req.backend == "metal" else _compilers()
+    # Only the single-threaded, disposable CLI worker redirects the compiler store.
+    previous = build._VERSION_ROOT, catalog._VERSION_ROOT
+    try:
+        build._VERSION_ROOT = catalog._VERSION_ROOT = root
+        build._build_backend(req.backend, (local,), compilers, lambda _: None)
+        return catalog._discover((req.backend,))
+    finally:
+        build._VERSION_ROOT, catalog._VERSION_ROOT = previous
+
+
+def _compile(
+    source: Path, output: Path, *, metal: str | None = None, profile: bool = False
+) -> None:
+    compilers = (("clang",),) if metal else _compilers()
+    failures = []
+    for cc in compilers:
+        try:
+            flags = [*cc, *build._FLAGS, "-I", str(build._HEADER_ROOT)]
+            if profile:
+                flags.extend(("-include", str(Path(__file__).with_name("profile.h"))))
+            obj = output.with_suffix(".o")
+            if metal:
+                assembly = output.with_suffix(".s")
+                build._run([*flags, "-S", str(source), "-o", str(assembly)])
+                build._embed_metal(source, metal, assembly)
+                build._run([*cc, "-c", str(assembly), "-o", str(obj)])
+            else:
+                build._run([*flags, "-c", str(source), "-o", str(obj)])
+            build._link_kernels(
+                cc,
+                [obj],
+                output,
+                workspace=output.parent,
+                macos=sys.platform == "darwin",
+                linux=sys.platform == "linux",
+            )
+            return
+        except (OSError, subprocess.CalledProcessError) as error:
+            failures.append(str(error))
+    raise RuntimeError("benchmark compilation failed: " + "\n".join(failures))
+
+
+def _instrument(req: _Request, name: str, directory: Path) -> Path:
+    output = directory / "instrumented.so"
+    _compile(
+        Path(req.target).expanduser().resolve(),
+        output,
+        metal=name if req.backend == "metal" else None,
+        profile=True,
+    )
+    return output
+
+
+@cache
+def _batch_library() -> Path:
+    source = Path(__file__).with_name("batch.c")
+    digest = hashlib.sha256(platform.machine().encode())
+    digest.update(source.read_bytes())
+    digest.update((build._HEADER_ROOT / "common.h").read_bytes())
+    dest = _VERSION_ROOT / "bench" / f"batch-{digest.hexdigest()[:16]}.so"
+    with build._locked(dest):
+        if not dest.exists():
+            with TemporaryDirectory(dir=dest.parent) as folder:
+                staged = Path(folder) / dest.name
+                _compile(source, staged)
+                staged.replace(dest)
+    return dest
