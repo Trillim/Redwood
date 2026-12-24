@@ -160,6 +160,32 @@ static void normalize(float *scores, const float *mask, float scale, size_t leng
     }
 }
 
+typedef struct {
+    const Task *task;
+    const uint16_t *indices;
+    float *keys, *values;
+    size_t count;
+} Gather;
+
+static RedwoodStatus gather(void *data, size_t tile, size_t worker) {
+    (void)worker;
+    const Gather *job = data;
+    const Task *task = job->task;
+    const Parameters *p = task->p;
+    size_t stride = p->kv_heads * p->width;
+    size_t first = tile * 16;
+    for (size_t i = first; i < first + 16 && i < job->count; ++i) {
+        if (cancelled(task)) {
+            return REDWOOD_CANCELLED;
+        }
+        size_t source = job->indices[i] * 4;
+        size_t rows = p->length - source < 4 ? p->length - source : 4;
+        memcpy(job->keys + 4 * i * stride, task->k + source * stride, rows * stride * sizeof(float));
+        memcpy(job->values + 4 * i * stride, task->v + source * stride, rows * stride * sizeof(float));
+    }
+    return REDWOOD_OK;
+}
+
 static RedwoodStatus attend(void *data, size_t lane, size_t worker) {
     (void)worker;
     const Task *task = data;
@@ -168,10 +194,9 @@ static RedwoodStatus attend(void *data, size_t lane, size_t worker) {
     size_t tiles = (p->queries + ROWS - 1) / ROWS;
     size_t stride = p->kv_heads * p->width;
     size_t out_stride = p->heads * p->width;
-    float *scores = task->scratch + lane * ROWS * p->length;
+    float *scores = task->scratch + lane * (p->queries == 1 ? 1 : ROWS) * p->length;
     float scale = 1.0f / sqrtf((float)p->width);
-    /* Keep matrix-vector products small enough for cache reuse across heads. */
-    size_t step = p->queries == 1 ? 512 : (1 << 20) / p->width;
+    size_t step = (1 << 20) / p->width;
     for (size_t tile = lane; tile < p->heads * tiles; tile += task->lanes) {
         size_t head = tile / tiles;
         size_t kv = head / (p->heads / p->kv_heads);
@@ -240,6 +265,34 @@ REDWOOD_KERNEL RedwoodStatus redwood_neon_block_attention(
         pool->run(pool->context, p->queries, select_blocks, &task);
     if (status != REDWOOD_OK) {
         return status;
+    }
+    /* During decode, share compacted keys and values across query heads.
+       Fall back to the masked product when they would exceed the prefill workspace. */
+    Parameters compact = *p;
+    if (p->queries == 1 && p->length / 4 > p->keep) {
+        uint16_t indices[2048];
+        size_t count = 0, length = 0;
+        for (size_t i = 0; i < p->blocks; ++i) {
+            if (task.mask[i] == 0) {
+                indices[count++] = (uint16_t)i;
+                length += p->length - 4 * i < 4 ? p->length - 4 * i : 4;
+            }
+        }
+        size_t span = length * p->kv_heads * p->width;
+        if (length && 2 * span + LANES * length <= LANES * ROWS * p->length) {
+            Gather job = {&task, indices, task.scratch, task.scratch + span, count};
+            status = pool->run(pool->context, (count + 15) / 16, gather, &job);
+            if (status != REDWOOD_OK) {
+                return status;
+            }
+            compact.length = (uint32_t)length;
+            compact.blocks = (uint32_t)count;
+            task.p = &compact;
+            task.k = job.keys;
+            task.v = job.values;
+            task.scratch += 2 * span;
+            memset(task.mask, 0, count * sizeof(float));
+        }
     }
     size_t jobs = p->heads * ((p->queries + ROWS - 1) / ROWS);
     if (pool->worker_count && pool->worker_count < task.lanes) {
