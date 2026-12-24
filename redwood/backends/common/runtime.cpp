@@ -558,7 +558,7 @@ Allocation &Allocation::operator=(Allocation &&other) noexcept {
     return *this;
 }
 
-Mapping::Mapping(const std::filesystem::path &path, [[maybe_unused]] bool writable) {
+Mapping::Mapping(const std::filesystem::path &path, [[maybe_unused]] bool shared) {
 #if defined(_WIN32)
     const auto file = CreateFileW(
         path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
@@ -614,7 +614,7 @@ Mapping::Mapping(const std::filesystem::path &path, [[maybe_unused]] bool writab
         close(descriptor);
         return;
     }
-    void *address = mmap(nullptr, size, writable ? PROT_READ | PROT_WRITE : PROT_READ, MAP_PRIVATE, descriptor, 0);
+    void *address = mmap(nullptr, size, PROT_READ, shared ? MAP_SHARED : MAP_PRIVATE, descriptor, 0);
     const int error = errno;
     close(descriptor);
     if (address == MAP_FAILED) {
@@ -742,8 +742,8 @@ Runtime::Runtime(
         cache = Allocation(integer<size_t>(base.at("cache_size")), backend->alignment);
         std::memset(arena.data, 0, arena.size);
         std::memset(cache.data, 0, cache.size);
-        // Shared device buffers need writable private mappings, including for read-only tensors.
-        const bool shared = backend->bind != nullptr;
+        // Avoid private copies when Metal first accesses immutable model buffers.
+        const bool shared = backend->context.metal != nullptr;
         weights = Mapping(directory / base.value("weights", std::string("weights.bin")), shared);
         constants = Mapping(directory / base.value("constants", std::string("constants.bin")), shared);
         if (backend->bind) {
