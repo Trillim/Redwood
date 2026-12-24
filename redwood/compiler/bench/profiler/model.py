@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import subprocess
+from dataclasses import replace
 from heapq import nlargest
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -13,6 +14,8 @@ from numpy.typing import NDArray
 
 from .... import _VERSION, _VERSION_ROOT
 from ....runtime import Runtime
+from ...artifacts.artifact_pydantic_models import _ExecutableManifest
+from ...kernels.kernel_pydantic_models import _KernelIndex
 from .hardware import _device
 from .profiler_dataclasses import (
     _CacheCopy,
@@ -22,6 +25,7 @@ from .profiler_dataclasses import (
     _Step,
 )
 from .profiler_pydantic_models import _ModelRequest, _RunStats
+from .source import _build_source
 
 
 def _inputs(path: Path) -> dict[str, NDArray[np.generic]]:
@@ -114,6 +118,47 @@ def _record_profile(
 
 
 def _replay(req: _ModelRequest) -> _ModelReport:
+    if not req.replace:
+        return _measure_model(req)
+    manifest = _ExecutableManifest.model_validate_json(
+        (req.directory / "executable.json").read_bytes()
+    )
+    root = _VERSION_ROOT / "bench"
+    root.mkdir(parents=True, exist_ok=True)
+    with TemporaryDirectory(dir=root) as folder:
+        work = Path(folder)
+        bundle = work / "bundle"
+        bundle.mkdir()
+        replacements: dict[str, str] = {}
+        for i, source in enumerate(req.replace):
+            dest = _build_source(manifest.backend, source, work / str(i))
+            compiled = dest / "kernels" / manifest.backend
+            index = _KernelIndex.model_validate_json(
+                (compiled / "custom_index.json").read_bytes()
+            )
+            (name,) = index.symbols
+            if name not in manifest.kernels:
+                raise ValueError(f"{name} is not selected in this model")
+            if name in replacements:
+                raise ValueError(f"duplicate replacement for {name}")
+            replacements[name] = str(source)
+            library = f"candidate-{i}.so"
+            (bundle / library).symlink_to((compiled / "custom_kernels.so").resolve())
+            manifest.kernels[name]["library"] = library
+        # Share the original weights and libraries. Only the temporary manifest changes.
+        for item in req.directory.iterdir():
+            if item.name != "executable.json":
+                (bundle / item.name).symlink_to(
+                    item.resolve(), target_is_directory=item.is_dir()
+                )
+        (bundle / "executable.json").write_text(
+            manifest.model_dump_json(exclude_unset=True)
+        )
+        report = _measure_model(req.model_copy(update={"directory": bundle}))
+        return replace(report, directory=str(req.directory), replacements=replacements)
+
+
+def _measure_model(req: _ModelRequest) -> _ModelReport:
     steps: list[_Step] = []
     previous: dict[tuple[tuple[str, tuple[int, ...]], ...], int] = {}
     runtime_open_ms = 0.0

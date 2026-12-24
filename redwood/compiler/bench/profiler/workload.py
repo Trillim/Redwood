@@ -14,6 +14,7 @@ from ....rdl.core import Graph, Input, Output, Tensor
 from ...artifacts.expressions import _byte_size
 from ...artifacts.parameters import _requirements
 from ...compiler_pydantic_models import _CompileRequest
+from ...dtype import _NATIVE_DTYPES
 from ...kernels.kernel_dataclasses import _Kernel, _KernelBindingContext
 from ...passes.infer import _infer
 from ...passes.match import _binding, _match
@@ -75,6 +76,7 @@ def _workload(
     baselines: tuple[_Kernel, ...] = (),
     random_bits: tuple[str, ...] = (),
     ranges: tuple[str, ...] = (),
+    arrays: tuple[str, ...] = (),
 ) -> _Workload:
     if kernel.capabilities & ~env.features[kernel.backend]:
         raise ValueError(f"{kernel.name} needs unavailable hardware or libraries")
@@ -161,6 +163,19 @@ def _workload(
             for m in group
             if m.outputs == outputs
         )
+
+        def rejected(kernels: tuple[_Kernel, ...]) -> str:
+            names = {kernel.name for kernel in kernels}
+            reasons = sorted(
+                {
+                    f"{name}: {reason}"
+                    for errors in matches.rejections.values()
+                    for name, reason in errors.items()
+                    if name in names
+                }
+            )
+            return " (" + ", ".join(reasons[:3]) + ")" if reasons else ""
+
         if check:
             reference = _reference(
                 target,
@@ -169,6 +184,7 @@ def _workload(
             if reference is None:
                 raise ValueError(
                     "no matching scalar reference, pass --reference SCALAR.c or use --no-check for exploratory timings"
+                    + rejected(references)
                 )
         if against:
             baseline = next(
@@ -183,6 +199,7 @@ def _workload(
             if baseline is None:
                 raise ValueError(
                     f"{against} does not match the full workload and inputs"
+                    + rejected(baselines)
                 )
     fixtures: dict[tuple[Tensor, str], bytes | _BenchmarkInput] = {}
     # Reuse the compiler's synthetic fixtures with an empty weight index.
@@ -227,6 +244,25 @@ def _workload(
         fixtures[key] = fixture.rng.integers(
             int(low), int(high), size=spec.shape, dtype=np.dtype(spec.dtype)
         ).tobytes()
+
+    for item in arrays:
+        name, _, path = item.partition("=")
+        if name not in inputs or not path.endswith(".npy"):
+            raise ValueError(f"--fixture requires NAME=PATH.npy, got {item!r}")
+        key = (tensors[name], "canonical")
+        if key in fixtures:
+            raise ValueError(f"multiple fixtures for {name!r}")
+        spec = inputs[name]
+        expected = _NATIVE_DTYPES.get(spec.dtype)
+        if expected is None:
+            raise ValueError(f"unsupported fixture dtype {spec.dtype}")
+        with Path(path).expanduser().open("rb") as stream:
+            array = np.lib.format.read_array(stream, allow_pickle=False)
+        if array.shape != spec.shape or array.dtype != expected:
+            raise ValueError(
+                f"{name} requires {spec.shape} {expected}, got {array.shape} {array.dtype}"
+            )
+        fixtures[key] = array.tobytes()
 
     def prepare(match: _KernelMatch) -> _Invocation:
         schema = match.kernel.parameter_schema

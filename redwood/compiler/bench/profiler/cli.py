@@ -4,7 +4,10 @@ import json
 import multiprocessing as mp
 import os
 import shutil
-from argparse import ArgumentParser
+import sys
+from argparse import SUPPRESS, ArgumentParser
+from collections import Counter
+from contextlib import redirect_stdout
 from dataclasses import asdict
 from multiprocessing.connection import Connection
 from pathlib import Path
@@ -22,7 +25,7 @@ def _parse(arguments: list[str]) -> _Request:
         description="Profile a single kernel with synthetic inputs or replay a compiled model.",
         epilog="Use redwood bench model DIR STEP.npz to rank kernels in a compiled model.",
     )
-    parser.add_argument("target", metavar="KERNEL|FILE.c|list|calibrate|model")
+    parser.add_argument("target", metavar="KERNEL|FILE.c|list|calibrate|plan|model")
     parser.add_argument(
         "arguments",
         nargs="*",
@@ -46,6 +49,14 @@ def _parse(arguments: list[str]) -> _Request:
         "--reference",
         metavar="SCALAR.c",
         help="check against a local scalar implementation",
+    )
+    parser.add_argument(
+        "--fixture",
+        metavar="NAME=PATH.npy",
+        dest="fixtures",
+        action="append",
+        default=[],
+        help="supply a NumPy array for one input, repeat for more inputs",
     )
     parser.add_argument(
         "--random-bits",
@@ -167,9 +178,68 @@ def _write(data: dict[str, object], output: str | None) -> None:
             stream.write(text)
 
 
+def _call_sites(program: object) -> Counter[str]:
+    counts: Counter[str] = Counter()
+    if isinstance(program, list):
+        for item in program:
+            counts.update(_call_sites(item))
+    elif isinstance(program, dict):
+        name = program.get("kernel")
+        if program.get("op") == "call" and isinstance(name, str):
+            counts[name] += 1
+        elif "branches" in program:
+            counts.update(_call_sites(program["branches"]))
+        elif "program" in program:
+            counts.update(_call_sites(program["program"]))
+    return counts
+
+
+def _plan(arguments: list[str]) -> None:
+    from ...cli import _checkpoint
+    from ...compile import _compile_model
+    from ...compiler_dataclasses import _DryRun
+    from ...compiler_pydantic_models import _CompileRequest
+
+    parser = ArgumentParser(
+        prog="redwood bench plan",
+        description="Inspect depth-none kernel selection without writing weights or running inference.",
+    )
+    parser.add_argument("rdl_path", type=Path, metavar="MODEL.rdl")
+    parser.add_argument("checkpoints", type=_checkpoint, nargs="*", metavar="NAME=PATH")
+    parser.add_argument(
+        "--backend", choices=("scalar", "x86", "neon", "metal"), default=_host_backend()
+    )
+    parser.add_argument("--max-input-size", type=int, default=4096)
+    parser.add_argument("--threads", type=int, default=SUPPRESS)
+    parser.add_argument("-o", "--output", metavar="PATH")
+    args = vars(parser.parse_intermixed_args(arguments))
+    output = args.pop("output")
+    checkpoints = args.pop("checkpoints")
+    if len(dict(checkpoints)) != len(checkpoints):
+        parser.error("duplicate checkpoint name")
+    request = _CompileRequest.model_validate({**args, "checkpoints": dict(checkpoints)})
+    size = _DryRun()
+    with redirect_stdout(sys.stderr):
+        manifest = _compile_model(request, dry_run=size)
+    _write(
+        {
+            "backend": manifest.backend,
+            "arena_bytes": manifest.arena_size,
+            "cache_bytes": manifest.cache_size,
+            "weight_bytes": size.weights,
+            "constant_bytes": size.constants,
+            "selected_kernels": dict(_call_sites(manifest.program).most_common()),
+        },
+        output,
+    )
+
+
 def _bench(arguments: list[str]) -> None:
     # Existing callers used --json before it became the only report format.
     arguments = [arg for arg in arguments if arg != "--json"]
+    if arguments[:1] == ["plan"]:
+        _plan(arguments[1:])
+        return
     if arguments[:1] == ["model"]:
         from .model import _replay
 
@@ -184,6 +254,13 @@ def _bench(arguments: list[str]) -> None:
             "--probe-metal-weights",
             action="store_true",
             help="after replay, time first and repeated GPU reads of a fresh weights mapping",
+        )
+        parser.add_argument(
+            "--replace",
+            metavar="FILE.c",
+            action="append",
+            default=[],
+            help="replay with a compatible implementation of a selected kernel (repeatable)",
         )
         profiling = parser.add_mutually_exclusive_group()
         profiling.add_argument(
