@@ -1005,7 +1005,9 @@ void Runtime::bind_inputs(std::vector<Input> incoming) {
     shapes = std::move(bound_shapes);
     expression_values.clear();
     for (auto &[identity, call] : calls) {
-        call.bound = false;
+        if (call.request_local || call.probe || !probe_outputs.empty()) {
+            call.bound = false;
+        }
     }
 }
 
@@ -1157,6 +1159,7 @@ void Runtime::invoke(
     const std::vector<std::pair<uint8_t *, size_t>> &targets, const Json &scratch
 ) {
     auto &call = calls[identity];
+    call.bound = false;
     const auto &kernel = kernels.at(name);
     prepare(call, kernel, parameters, name);
     const auto &schema = *kernel.schema;
@@ -1267,7 +1270,14 @@ void Runtime::call(const Json &instruction) {
 
     auto &call = calls.at(&instruction);
     if (cache_binding) {
-        if (!call.bound) {
+        if (!bound) {
+            // Only input payloads change address across requests. The argument key covers cache offsets.
+            auto local = [&](const Json &operand) {
+                return backing(operand.string()).second.at("storage") == "input";
+            };
+            const auto &in_names = instruction.at("inputs");
+            call.request_local = std::any_of(in_names.begin(), in_names.end(), local) ||
+                                 std::any_of(out_names.begin(), out_names.end(), local);
             call.varying = Json::object();
             for (const auto &[field, value] : fields.items()) {
                 const bool dynamic = value.is_array()
@@ -1278,13 +1288,13 @@ void Runtime::call(const Json &instruction) {
                 }
             }
         }
-        call.bound = true;
         call.key = std::move(key);
         call.shapes.clear();
         for (const auto &output : out_names) {
             const auto &tensor = output.string();
             call.shapes.emplace(tensor, shapes.at(tensor));
         }
+        call.bound = true;
     }
     call.probe = !probe_outputs.empty() && std::any_of(
         out_names.begin(), out_names.end(),

@@ -95,6 +95,7 @@ struct PreparedCall {
     std::vector<size_t> output_sizes;
     size_t scratch_size = 0;
     bool bound = false;
+    bool request_local = false;
     bool probe = false;
     uint8_t *scratch = nullptr;
     const Kernel *kernel = nullptr;
