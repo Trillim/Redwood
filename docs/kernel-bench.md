@@ -10,6 +10,8 @@ Use `redwood bench` for two kinds of measurements.
 * **Kernel profiling** runs a C file or installed symbol on synthetic inputs. It reports latency, variation, throughput and distance to an estimated roofline. You can [trace phases](#time-a-phase) in an instrumented build.
 * **Model profiling** replays requests on a compiled model. It reports step latency and the time spent in each kernel.
 
+Every command writes a single JSON object to stdout. Use `-o PATH` or `--output PATH` to write it to a new file and leave stdout empty. Use a different name for each run. Diagnostics go to stderr.
+
 The compiler times and selects kernels independently. It never reads profiler reports.
 
 ## Profile a model
@@ -17,14 +19,24 @@ The compiler times and selects kernels independently. It never reads profiler re
 For an ordinary compiled bundle, save the tensors you pass to `Runtime.run` with `numpy.savez("step.npz", **inputs)`. Use one file per request. Archive names, shapes and dtypes must match the model inputs. Pickle and object arrays are disabled.
 
 ```sh
-redwood bench model ./bundle prefill.npz decode.npz --json > before.json
+redwood bench model ./bundle prefill.npz decode.npz -o before.json
 ```
 
-Bench runs the sequence in order in a single session, so later requests see earlier cache writes. It then opens a fresh session and replays the sequence with per-kernel profiling. Use deterministic inputs, including any sampling draws. If an output's bytes, shape or dtype change on the second pass, `profiled_outputs_match` is false. The CLI keeps the measurements and warns that the two runs may have followed different paths. This check measures repeatability. It cannot assess prediction quality.
+Bench runs the sequence in order in a single session, so later requests see earlier cache writes. It then opens a fresh session and replays the sequence with per-kernel profiling. Use deterministic inputs, including any sampling draws. If an output's bytes, shape or dtype change on the second pass, `profiled_outputs_match` is false. The two runs may have followed different paths. This check measures repeatability. It cannot assess prediction quality.
 
-* Use `steps[i].execute_ms` for the unprofiled worker time, including output materialization. Each pass starts cold. You can include an initial request to warm the model if the resulting cache state suits your workload.
+For a long sequence, profile representative steps by zero-based index. The first pass times every request. The second pass replays the prefix up to the last selected step, collecting per-kernel timings only at the requested positions. Skipped steps have empty kernel lists and null profile fields.
+
+```sh
+redwood bench model ./bundle steps/*.npz --profile-steps 2,11 -o profile.json
+redwood bench model ./bundle steps/*.npz --timing-only --save-outputs candidate -o timing.json
+```
+
+Use zero-padded filenames so the shell passes requests in order. `--timing-only` skips the second pass. `--save-outputs DIR` writes first-pass tensors to a new directory as `000000.npz`, `000001.npz` and so on. To measure numerical drift, replay identical tokens and compare logits at the same positions.
+
+* `arena_bytes` and `cache_bytes` come from the compiled memory plan. Weight and constant sizes are file lengths. These numbers do not measure peak resident memory.
+* Each step records input shapes, host copy volume and `wall_ms` around `Runtime.run`, excluding input loading, hashing and saving outputs. Use `steps[i].execute_ms` for the unprofiled worker time, including output materialization. Each pass starts cold. You can include an initial request to warm the model if the resulting cache state suits your workload.
 * For models with sampling events, `first_sample_ms` measures time to the first event. `decode_per_second` measures subsequent sample intervals. Both are null when the required events are absent.
-* `kernels` lists the executed kernels by total profiled time. Each row includes the call count, total and mean microseconds per call, and share of profiled native time (`native_pct`). Per-call synchronization can exaggerate short Metal dispatches.
+* `kernels` lists the executed kernels by total profiled time. Each row includes the call count, total and mean microseconds per call, and share of profiled native time (`native_pct`). Each step also gives the total `native_calls` and `profiling_slowdown_x` (profiled worker time divided by ordinary worker time). Per-call synchronization can exaggerate short Metal dispatches. When the ratio is large, compare call counts and confirm any change using unprofiled time.
 * `native_savings_pct_at_2x` estimates the percentage of profiled native time saved if just that kernel took half as long. A kernel with a 30% share would save 15% of native time. The estimate excludes time outside kernels. Use the unprofiled step time to measure end-to-end changes.
 * After recompiling, replay the same files and compare the output fingerprints in `steps[i].outputs` and the selected kernel names. A fingerprint change calls for a numerical or task-specific comparison.
 
@@ -48,10 +60,10 @@ redwood bench redwood/kernels/neon/dense_ffn_neon.c \
   x=Mx256 gate=512x256 up=512x256 down=256x512 \
   --sweep M=1,8,32,64,128 --threads 4 \
   --against redwood_neon_dense_ffn_blas \
-  --html ffn.html --json > ffn.json
+  -o ffn.json
 ```
 
-On x86 with AVX2, use `redwood/kernels/x86/dense_ffn_avx2.c` and `--against redwood_x86_dense_ffn`. A source build gets a private temporary library. You can reuse an installed symbol to compare your edit with its original implementation. The installed store stays intact.
+On x86 with AVX2, use `redwood/kernels/x86/dense_ffn_avx2.c` and `--against redwood_x86_dense_ffn`. Bench caches private source builds under the versioned Redwood home. Editing the C source triggers a new build. You can reuse an installed symbol to compare your edit with its original implementation. The installed store stays intact.
 
 You can also run installed kernels directly.
 
@@ -65,13 +77,17 @@ Supply each input as `name=shape:dtype`. Use positive dimensions separated by `x
 
 The CLI traces the chosen pattern to infer output shapes and binds the native kernel directly. It supports concrete, contiguous inputs and infers physical pointer order from metadata. Stateful patterns, model-specific input distributions and noncontiguous views need model-level checks. Run only trusted kernels. The subprocess isolates crashes and applies a timeout but executes native code and Python metadata.
 
+For packed unsigned inputs, use `--random-bits weight` to exercise all bits in each word. For indices, use e.g. `--range ids=0:256` to sample integers from 0 through 255. Repeat either option for other inputs. Keep the seed fixed between revisions.
+
 ## Compare two source revisions
+
+Use `--against original/project.c` to time a previous source file alongside the edited one. If the scalar implementation is also under development, pass `--reference scalar/project.c` to check both on the same inputs with the compiler's tolerances. These files can live outside the installed library.
 
 When a custom fusion has no scalar kernel, use a trusted earlier version as a reference. Keep both files under their original name in different directories.
 
 ```sh
 redwood bench edited/project.c x=Mx512 bank=4784x128 --backend metal \
-  --sweep M=1,7,512 --parity original/project.c --batch 8 --json
+  --sweep M=1,7,512 --parity original/project.c --batch 8
 ```
 
 `--parity` builds both versions privately, uses the same variant and seed, and requires identical input buffers and output layouts. Both timed runs must match the bytes from a single call to the earlier version. A mismatch returns exit code 1 and suppresses the speedup. This detects changes, including signed zeros and NaN payloads. A shared bug can pass. Use the default scalar check whenever it covers the workload.
@@ -87,7 +103,7 @@ For gated feed-forward kernels, pass `--attrs '{"activation":"Silu"}'` or `--att
 * `--against SYMBOL` times a matching installed kernel on the same backend. Speedup is baseline median divided by target median. A mismatch returns exit code 1 and suppresses the speedup. If no independent scalar reference covers the full pattern, use `--no-check` for explicitly unchecked timings. Those runs cannot earn speedups.
 * Defaults are five warmups and 31 samples. Set `--warmup`, `--samples` and `--timeout` (120 seconds for the whole worker). Timing excludes building, allocating and comparing. Metal samples include dispatch and synchronization. Below 10 µs median, CPU measurements repeat groups of calls and report time per call. Each sample reuses the same buffers.
 * Read the median alongside p95 and median absolute deviation (MAD) as a percentage of the median. Repeat noisy runs and small wins. A sweep reports the geometric mean speedup when every comparison passes.
-* `--json` writes the request, hardware, calibration sources, per-shape inputs, outputs, parameters, sample times in microseconds, checks and analysis to stdout. Read `results[i].target.correct` as true, false or null for unchecked. Inspect `results[i].speedup` and `geomean_speedup` only when present and non-null. `--html PATH` creates a self-contained report with an interactive chart. Choose a new file for each report or trace.
+* The report includes the request, hardware, calibration sources, per-shape inputs, outputs, parameters, sample times in microseconds, checks and analysis. Read `results[i].target.correct` as true, false or null for unchecked. Inspect `results[i].speedup` and `geomean_speedup` only when present and non-null. Choose a new file for each report or trace.
 * Finally, recompile the model, verify selection in `executable.json` and check end-to-end latency. An isolated win can disappear with real weights, cache traffic and other work.
 
 ## Read the roofline
@@ -102,7 +118,7 @@ By default, each command measures an FP32 add over 8,388,608 elements and a squa
 The [Roofline model](https://escholarship.org/uc/item/5tz795vq) relates work to data movement. Bench follows the [empirical approach](https://docs.nersc.gov/tools/performance/roofline/) with estimates for both quantities.
 
 * Logical floating-point work counts two operations per multiply-accumulate, one per addition in a sum and one per supported elementwise arithmetic or transcendental operation. Counts include intermediate work inside RDL compositions. A fused or masked implementation can skip that work. Override the count with `--flops N` for one shape.
-* Estimated traffic counts each native input and output span once. Scratch is reported separately. The tool does not measure DRAM transactions. Effective bandwidth can exceed calibration when data stays in cache.
+* Estimated traffic counts the largest span of each named input and each output once. This can overcount sparse operations such as looking up a few rows of an embedding table. Use `--bytes N` for a single shape to set the total bytes transferred per call. The rates use `rates.traffic_bytes` and the report keeps the original input and output sizes. Scratch is reported separately. The tool does not measure DRAM transactions. Effective bandwidth can exceed calibration when data stays in cache.
 * Intensity is FLOPs divided by estimated bytes. The memory time is bytes divided by bandwidth. Compute time is FLOPs divided by peak throughput. The larger time sets the modeled limit. Roof percentage is that time divided by measured time, multiplied by 100. Values above 100% expose a mismatch between the estimates and the workload. Without a work estimate, bench omits the compute comparison.
 
 `rates.roof_us` is the larger of the two modeled times. `rates.headroom_x` divides the median by `roof_us`. A 12 µs median and a 4 µs roof give 3× to the roof. This is an optimistic ratio. It ignores fixed costs such as dispatch and synchronization, so it can be very large for small kernels. Bench omits the ratio when the measurement beats the roof or either estimate is missing.

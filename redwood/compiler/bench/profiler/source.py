@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 import hashlib
+import os
 import platform
+import shutil
 import subprocess
 import sys
 from functools import cache
@@ -26,11 +28,36 @@ def _source(req: _Request, path: str, root: Path) -> tuple[_Kernel, ...]:
         "#define REDWOOD_BENCH_END(name) ((void)0)\n" + source.read_text()
     )
     compilers = (("clang",),) if req.backend == "metal" else _compilers()
-    # Only the single-threaded, disposable CLI worker redirects the compiler store.
+    toolchain = []
+    for cc in compilers:
+        binary = shutil.which(cc[0])
+        toolchain.append(
+            (cc, binary, Path(binary).stat().st_mtime_ns if binary else None)
+        )
+    key = (
+        platform.platform(),
+        req.backend,
+        source.name,
+        toolchain,
+        os.getenv("SDKROOT"),
+        os.getenv("DEVELOPER_DIR"),
+        os.getenv("CPATH"),
+    )
+    digest = hashlib.sha256(repr(key).encode())
+    for dependency in (local, build._HEADER_ROOT / "common.h", Path(build.__file__)):
+        digest.update(dependency.read_bytes())
+    dest = _VERSION_ROOT / "bench" / "sources" / digest.hexdigest()
+
+    # Only the single-threaded CLI worker redirects the build and discovery roots.
+    # Publish complete libraries so a cancelled compile cannot poison the cache.
     previous = build._VERSION_ROOT, catalog._VERSION_ROOT
     try:
-        build._VERSION_ROOT = catalog._VERSION_ROOT = root
-        build._build_backend(req.backend, (local,), compilers, lambda _: None)
+        with build._locked(dest):
+            if not dest.exists():
+                build._VERSION_ROOT = root / "build"
+                build._build_backend(req.backend, (local,), compilers, lambda _: None)
+                build._VERSION_ROOT.rename(dest)
+        catalog._VERSION_ROOT = dest
         return catalog._discover((req.backend,))
     finally:
         build._VERSION_ROOT, catalog._VERSION_ROOT = previous

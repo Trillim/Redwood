@@ -118,3 +118,28 @@ def test_parity_rejects_roundoff_even_when_scalar_tolerance_accepts_it(
     assert case.speedup is None
     assert case.target.calls_per_sample == 32
     assert len(case.target.samples_us) == 3
+
+
+def test_packed_and_index_fixtures_reach_reference_unchanged(
+    scalar_kernels: tuple[_Kernel, ...],
+) -> None:
+    add = next(k for k in scalar_kernels if k.name == "redwood_scalar_add")
+    env = _Environment({}, {"scalar": 0}, scalar_kernels)
+    inputs = _cases(["a=64:uint32", "b=64:uint32"], None)[0]
+    job = _workload(
+        env,
+        replace(add, name="candidate"),
+        inputs,
+        {},
+        1,
+        0,
+        check=True,
+        references=(add,),
+        random_bits=("a",),
+        ranges=("b=300:304",),
+    )
+    assert job.reference and job.target.inputs == job.reference.inputs
+    packed, indices = job.target.inputs
+    assert isinstance(packed, bytes) and isinstance(indices, bytes)
+    assert any(value >> 28 for value in memoryview(packed).cast("I"))
+    assert set(memoryview(indices).cast("I")) == {300, 301, 302, 303}

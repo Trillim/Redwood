@@ -100,10 +100,30 @@ class _KernelTime:
 @dataclass(slots=True)
 class _Step:
     inputs: str
+    input_shapes: dict[str, tuple[int, ...]]
+    wall_ms: float
     execute_ms: float
     sample_count: int
     first_sample_ms: float | None
     decode_per_second: float | None
     outputs: dict[str, str]
-    profiled_outputs_match: bool = False
+    host_copy_bytes: int
+    profiled_execute_ms: float | None = None
+    profiling_slowdown_x: float | None = None
+    native_calls: int | None = None
+    profiled_host_copy_us: float | None = None
+    profiled_outputs_match: bool | None = None
     kernels: list[_KernelTime] = field(default_factory=list)
+
+
+@dataclass(frozen=True, slots=True)
+class _ModelReport:
+    version: str
+    directory: str
+    backend: _Backend
+    threads: int | None
+    arena_bytes: int
+    cache_bytes: int
+    weights_file_bytes: int
+    constants_file_bytes: int
+    steps: list[_Step]
