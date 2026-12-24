@@ -6,12 +6,12 @@ typedef struct {
     uint32_t queries, length, heads, kv_heads, width, keep, blocks, rows, values, q_token, q_head, q_channel;
 } Parameters;
 
-enum { ROWS = 48, LANES = 1024 / ROWS };
+enum { ROWS = 48, LANES = 1024 / ROWS, TILE = 256 };
 
 static RedwoodStatus requirements(const void *parameters, size_t *inputs, size_t *outputs, size_t *scratch) {
     const Parameters *p = parameters;
     if (!p->kv_heads || !p->heads || p->heads > 1024 || p->heads % p->kv_heads ||
-        !p->keep || p->keep > 2048 || p->length > 8192 || p->queries > p->length ||
+        !p->keep || p->keep > 2048 || p->length > 32768 || p->queries > p->length ||
         p->queries != p->rows || p->values != p->length || p->blocks != (p->length + 3) / 4 ||
         (p->width != 64 && p->width != 128 && p->width != 256)) {
         return REDWOOD_ERROR;
@@ -23,8 +23,8 @@ static RedwoodStatus requirements(const void *parameters, size_t *inputs, size_t
         return REDWOOD_ERROR;
     }
     inputs[0] = span * sizeof(float);
-    outputs[0] = p->queries * p->heads * p->width * sizeof(float);
-    inputs[1] = inputs[2] = p->length * p->kv_heads * p->width * sizeof(float);
+    outputs[0] = (size_t)p->queries * p->heads * p->width * sizeof(float);
+    inputs[1] = inputs[2] = (size_t)p->length * p->kv_heads * p->width * sizeof(float);
     inputs[3] = p->rows * p->blocks * sizeof(float);
     *scratch = (p->queries * p->blocks + LANES * ROWS * p->length) * sizeof(float);
     return REDWOOD_OK;
@@ -53,7 +53,7 @@ static RedwoodStatus select_blocks(void *data, size_t row, size_t worker) {
     size_t end = p->length - p->queries + row + 1, count = end / 4;
     const float *scores = task->scores + row * p->blocks;
     float *mask = task->mask + row * p->blocks;
-    uint32_t keys[2048];
+    uint32_t keys[8192];
     size_t first = 0;
     for (size_t i = 0; i < count; ++i) {
         float x = scores[i];
@@ -186,6 +186,88 @@ static RedwoodStatus gather(void *data, size_t tile, size_t worker) {
     return REDWOOD_OK;
 }
 
+static size_t select_indices(const float *mask, size_t end, uint16_t *indices) {
+    size_t count = 0;
+    for (size_t i = 0; i < end / 4; ++i) {
+        if (mask[i] == 0) {
+            indices[count++] = (uint16_t)i;
+        }
+    }
+    if (end % 4) {
+        indices[count] = (uint16_t)(end / 4);
+    }
+    return count * 4 + end % 4;
+}
+
+/* At low density, gather one tile of selected KV blocks at a time and share
+   it across the query heads. Consecutive queries may select different blocks. */
+static RedwoodStatus attend_sparse(void *data, size_t lane, size_t worker) {
+    (void)worker;
+    const Task *task = data;
+    const Parameters *p = task->p;
+    const RedwoodBlas *blas = redwood_blas(task->context);
+    size_t group = p->heads / p->kv_heads;
+    size_t stride = p->kv_heads * p->width;
+    float scale = 1.0f / sqrtf((float)p->width);
+    float *scores = task->scratch + lane * ROWS * p->length;
+    float *tile = scores + p->heads * (p->keep + 1) * 4;
+    for (size_t row = lane; row < p->queries; row += task->lanes) {
+        if (cancelled(task)) {
+            return REDWOOD_CANCELLED;
+        }
+        size_t end = p->length - p->queries + row + 1;
+        float *mask = task->mask + row * p->blocks;
+        uint16_t indices[2049];
+        size_t length = select_indices(mask, end, indices);
+        float *out = task->output + row * p->heads * p->width;
+        if (!length) {
+            memset(out, 0, p->heads * p->width * sizeof(float));
+            continue;
+        }
+        memset(mask, 0, (length / 4) * sizeof(float));
+        for (size_t pass = 0; pass < 2; ++pass) {
+            const float *src = pass ? task->v : task->k;
+            for (size_t start = 0; start < length; start += TILE) {
+                size_t n = length - start < TILE ? length - start : TILE;
+                for (size_t i = 0; i < n; i += 4) {
+                    /* Hide the latency of upcoming scattered block loads. */
+                    if (start + i + 12 <= length) {
+                        size_t next = indices[(start + i + 8) / 4] * 4;
+                        for (size_t c = 0; c < 4 * stride; c += 32) {
+                            __builtin_prefetch(src + next * stride + c);
+                        }
+                    }
+                    size_t source = indices[(start + i) / 4] * 4;
+                    size_t rows = n - i < 4 ? n - i : 4;
+                    memcpy(tile + i * stride, src + source * stride, rows * stride * sizeof(float));
+                }
+                for (size_t kv = 0; kv < p->kv_heads; ++kv) {
+                    if (cancelled(task)) {
+                        return REDWOOD_CANCELLED;
+                    }
+                    size_t head = kv * group;
+                    float *a = scores + head * length + start;
+                    const float *b = tile + kv * p->width;
+                    if (!pass) {
+                        const float *q = task->q + row * p->q_token + head * p->q_head;
+                        blas->sgemm(101, 111, 112, (int)group, (int)n, (int)p->width, 1, q, (int)p->q_head,
+                                    b, (int)stride, 0, a, (int)length);
+                    } else {
+                        blas->sgemm(101, 111, 111, (int)group, (int)p->width, (int)n, 1, a, (int)length,
+                                    b, (int)stride, start ? 1 : 0, out + head * p->width, (int)p->width);
+                    }
+                }
+            }
+            if (!pass) {
+                for (size_t head = 0; head < p->heads; ++head) {
+                    normalize(scores + head * length, mask, scale, length);
+                }
+            }
+        }
+    }
+    return REDWOOD_OK;
+}
+
 static RedwoodStatus attend(void *data, size_t lane, size_t worker) {
     (void)worker;
     const Task *task = data;
@@ -270,14 +352,9 @@ REDWOOD_KERNEL RedwoodStatus redwood_neon_block_attention(
        Fall back to the masked product when they would exceed the prefill workspace. */
     Parameters compact = *p;
     if (p->queries == 1 && p->length / 4 > p->keep) {
-        uint16_t indices[2048];
-        size_t count = 0, length = 0;
-        for (size_t i = 0; i < p->blocks; ++i) {
-            if (task.mask[i] == 0) {
-                indices[count++] = (uint16_t)i;
-                length += p->length - 4 * i < 4 ? p->length - 4 * i : 4;
-            }
-        }
+        uint16_t indices[2049];
+        size_t length = select_indices(task.mask, p->length, indices);
+        size_t count = (length + 3) / 4;
         size_t span = length * p->kv_heads * p->width;
         if (length && 2 * span + LANES * length <= LANES * ROWS * p->length) {
             Gather job = {&task, indices, task.scratch, task.scratch + span, count};
@@ -297,6 +374,15 @@ REDWOOD_KERNEL RedwoodStatus redwood_neon_block_attention(
     size_t jobs = p->heads * ((p->queries + ROWS - 1) / ROWS);
     if (pool->worker_count && pool->worker_count < task.lanes) {
         task.lanes = pool->worker_count;
+    }
+    size_t stride = p->kv_heads * p->width;
+    size_t group = p->heads / p->kv_heads;
+    size_t capacity = (p->keep + 1) * 4;
+    /* Dense BLAS wins until gathering skips most of the prefix. */
+    if (p->queries > 1 && p->queries >= task.lanes && p->length / 4 >= 8 * p->keep &&
+        group >= 8 && group <= 32 && p->q_channel == 1 && p->q_head >= p->width &&
+        p->q_head <= INT_MAX && p->heads * capacity + TILE * stride <= ROWS * p->length) {
+        return redwood_run_blas(context, task.lanes, attend_sparse, &task);
     }
     return redwood_run_blas(context, jobs < task.lanes ? jobs : task.lanes, attend, &task);
 }
@@ -338,7 +424,7 @@ REDWOOD_KERNEL const char *redwood_neon_block_attention_rdl(void) {
            "    if (len(q.shape) != 3 or len(k.shape) != 3 or len(scores.shape) != 2 or\n"
            "        k.shape[1:] != v.shape[1:] or q.shape[2] != k.shape[2] or\n"
            "        q.shape[2].value not in (64, 128, 256) or block != 4 or not 1 <= keep <= 2048 or\n"
-           "        k.maximum_shape[0] > 8192 or q.maximum_shape[0] > 8192):\n"
+           "        k.maximum_shape[0] > 32768 or q.maximum_shape[0] > 32768):\n"
            "        raise ValueError('expected four-token blocks and equal head widths')\n"
            "    strides = q.strides or _contiguous_strides(q.shape)\n"
            "    return dict(q_token=strides[0], q_head=strides[1], q_channel=strides[2], queries=q.shape[0], length=k.shape[0], heads=q.shape[1], kv_heads=k.shape[1],\n"

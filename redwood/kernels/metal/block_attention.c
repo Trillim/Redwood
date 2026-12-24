@@ -19,9 +19,10 @@ kernel void select_blocks(
     selected += query * (p.keep + 1);
     uint first = 0;
     // Bias IEEE bits into ascending integer order, with one key for both zeros.
-    uint base = tid * 4;
-    uint4 keys = 0;
-    for (uint i = 0; i < 4; ++i) {
+    constexpr uint per_thread = 16;
+    uint base = tid * per_thread;
+    uint keys[per_thread] = {};
+    for (uint i = 0; i < per_thread; ++i) {
         if (base + i < complete) {
             uint bits = as_type<uint>(scores[query * p.blocks + base + i]);
             if ((bits & 0x7fffffffu) > 0x7f800000u) first = base + i + 1;
@@ -42,7 +43,7 @@ kernel void select_blocks(
         for (uint i = tid; i < size; i += 512) selected[i] = first + i;
         return;
     }
-    for (uint i = 0; i < 4; ++i) {
+    for (uint i = 0; i < per_thread; ++i) {
         if (base + i < first) keys[i] = 0;
     }
 
@@ -51,18 +52,20 @@ kernel void select_blocks(
     uint threshold = 0;
     for (uint bit = 0x80000000u; bit; bit >>= 1) {
         uint candidate = threshold | bit;
-        uint4 pass = uint4(keys >= candidate);
-        uint votes = simd_sum(pass.x + pass.y + pass.z + pass.w);
+        uint votes = 0;
+        for (uint i = 0; i < per_thread; ++i) votes += keys[i] >= candidate;
+        votes = simd_sum(votes);
         uint slot = bit & 0xaaaaaaaau ? 16 : 0;
         if (!lane) counts[slot + simd] = votes;
         threadgroup_barrier(mem_flags::mem_threadgroup);
         if (simd_sum(lane < 16 ? counts[slot + lane] : 0u) >= p.keep) threshold = candidate;
     }
     // Select lower indices first on ties, preserving cache order.
-    uint4 above = uint4(keys > threshold);
-    uint4 ties = uint4(keys == threshold);
-    uint local = above.x + above.y + above.z + above.w;
-    uint tied = ties.x + ties.y + ties.z + ties.w;
+    uint local = 0, tied = 0;
+    for (uint i = 0; i < per_thread; ++i) {
+        local += keys[i] > threshold;
+        tied += keys[i] == threshold;
+    }
     uint both = simd_sum(local + (tied << 16));
     if (!lane) counts[16 + simd] = both;
     threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -71,9 +74,10 @@ kernel void select_blocks(
     uint prefix = simd_sum(lane < simd ? totals : 0);
     uint skip = (prefix >> 16) + simd_prefix_exclusive_sum(tied);
     uint out = (prefix & 65535u) + simd_prefix_exclusive_sum(local) + min(skip, needed);
-    for (uint i = 0; i < 4; ++i) {
-        if (above[i] || (ties[i] && skip < needed)) selected[out++] = base + i;
-        skip += ties[i];
+    for (uint i = 0; i < per_thread; ++i) {
+        bool tie = keys[i] == threshold;
+        if (keys[i] > threshold || (tie && skip < needed)) selected[out++] = base + i;
+        skip += tie;
     }
 }
 
@@ -231,7 +235,8 @@ static RedwoodStatus requirements(const void *parameters, size_t *inputs, size_t
     const Parameters *p = parameters;
     if (!p->kv_heads || !p->heads || p->heads > 1024 || p->heads % p->kv_heads ||
         !p->keep || p->keep > 2048 || p->shift > 8 || p->queries > p->length ||
-        p->length > (2048u << p->shift) || p->blocks != (p->length + (1u << p->shift) - 1) >> p->shift ||
+        p->length > (8192u << p->shift) || p->blocks != (p->length + (1u << p->shift) - 1) >> p->shift ||
+        (size_t)p->queries * p->blocks > UINT32_MAX || (size_t)p->queries * (p->keep + 1) > UINT32_MAX ||
         p->queries != p->rows || p->values != p->length || p->length > UINT32_MAX / p->heads / 256 ||
         (p->width != 64 && p->width != 128 && p->width != 256)) return REDWOOD_ERROR;
     const size_t shape[] = {p->queries, p->heads, p->width};
@@ -242,7 +247,7 @@ static RedwoodStatus requirements(const void *parameters, size_t *inputs, size_t
     outputs[0] = p->queries * p->heads * p->width * sizeof(float);
     inputs[1] = inputs[2] = p->length * p->kv_heads * p->width * sizeof(float);
     inputs[3] = p->rows * p->blocks * sizeof(float);
-    *scratch = (p->queries * (p->keep + 1) + 256 * p->heads * (p->width + 4)) * sizeof(float);
+    *scratch = ((size_t)p->queries * (p->keep + 1) + 256 * p->heads * (p->width + 4)) * sizeof(float);
     return REDWOOD_OK;
 }
 
@@ -311,7 +316,7 @@ REDWOOD_KERNEL const char *redwood_metal_block_attention_rdl(void) {
            "    if (len(q.shape) != 3 or len(k.shape) != 3 or len(scores.shape) != 2 or\n"
            "        k.shape[1:] != v.shape[1:] or q.shape[2] != k.shape[2] or\n"
            "        q.shape[2].value not in (64, 128, 256) or not 1 <= block <= 256 or block & (block - 1) or\n"
-           "        not 1 <= keep <= 2048 or k.maximum_shape[0] > block * 2048):\n"
+           "        not 1 <= keep <= 2048 or k.maximum_shape[0] > block * 8192):\n"
            "        raise ValueError('expected power-of-two blocks and equal head widths')\n"
            "    strides = q.strides or _contiguous_strides(q.shape)\n"
            "    return dict(q_token=strides[0], q_head=strides[1], q_channel=strides[2],\n"
