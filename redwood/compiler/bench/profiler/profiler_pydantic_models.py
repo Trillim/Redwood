@@ -48,6 +48,7 @@ class _Request(BaseModel):
     reference: str | None
     random_bits: tuple[str, ...]
     ranges: tuple[str, ...]
+    fixtures: tuple[str, ...] = ()
     parity: str | None = None
     threads: int | None = Field(ge=1, le=1024)
     seed: int = Field(ge=0)
@@ -68,7 +69,11 @@ class _Request(BaseModel):
     @model_validator(mode="after")
     def _options(self) -> Self:
         if self.target in ("list", "calibrate") and (
-            self.reference or self.against or self.random_bits or self.ranges
+            self.reference
+            or self.against
+            or self.random_bits
+            or self.ranges
+            or self.fixtures
         ):
             raise ValueError("comparison and fixture options require a kernel")
         if self.reference:
@@ -117,6 +122,7 @@ class _ModelRequest(BaseModel):
     inputs: list[FilePath] = Field(min_length=1)
     threads: int | None = Field(ge=1, le=65536)
     output: _NewFile | None
+    replace: tuple[FilePath, ...] = ()
     probe_metal_weights: bool = False
     timing_only: bool
     profile_steps: tuple[int, ...] | None

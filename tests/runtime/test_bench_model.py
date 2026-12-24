@@ -33,6 +33,9 @@ def test_replay_separates_cache_snapshots_and_compares_matching_shapes(
         np.savez(path, x=np.ones(n, dtype=np.float32), negate=np.array(i == 2))
         paths.append(str(path))
     capsys.readouterr()
+    _bench(["plan", str(tmp_path / "model.rdl"), "--backend", "scalar"])
+    plan = json.loads(capsys.readouterr().out)
+    assert plan["selected_kernels"]["redwood_scalar_mul"] == 1
     _bench(["model", str(bundle), *paths])
     report = json.loads(capsys.readouterr().out)
     assert report["caches"]["history"]["dtype"] == "fp32"
@@ -45,3 +48,43 @@ def test_replay_separates_cache_snapshots_and_compares_matching_shapes(
     assert off["kernel_call_deltas"]["redwood_scalar_mul"] == -1
     assert off["metal_sync_sites"] is None
     assert all(step["profiled_outputs_match"] for step in report["steps"])
+
+
+def test_model_replacement_runs_only_in_the_temporary_bundle(
+    compile_rdl: Callable[[str], Path],
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    bundle = compile_rdl("""
+        from redwood.rdl import Graph, Input, Mul, Output
+
+        with Graph() as graph:
+            x = Input(name="x", shape=(2,), dtype="fp32")
+            Output(Mul(x, x), name="y")
+    """)
+    manifest = (bundle / "executable.json").read_bytes()
+    inputs = tmp_path / "inputs.npz"
+    np.savez(inputs, x=np.array([2, 3], dtype=np.float32))
+    scalar = Path(__file__).parents[2] / "redwood" / "kernels" / "scalar"
+    source = tmp_path / "candidate.c"
+    source.write_text(
+        (scalar / "add.c")
+        .read_text()
+        .replace("redwood_scalar_add", "redwood_scalar_mul")
+    )
+    args = ["model", str(bundle), str(inputs), "--timing-only"]
+    capsys.readouterr()
+    _bench(
+        [*args, "--replace", str(source), "--save-outputs", str(tmp_path / "changed")]
+    )
+    report = json.loads(capsys.readouterr().out)
+    assert report["replacements"] == {"redwood_scalar_mul": str(source)}
+    assert report["directory"] == str(bundle)
+    _bench([*args, "--save-outputs", str(tmp_path / "original")])
+    with np.load(tmp_path / "changed" / "000000.npz") as changed:
+        np.testing.assert_array_equal(changed["y"], [4, 6])
+    with np.load(tmp_path / "original" / "000000.npz") as original:
+        np.testing.assert_array_equal(original["y"], [4, 9])
+    assert (bundle / "executable.json").read_bytes() == manifest
+    with pytest.raises(ValueError, match="not selected"):
+        _bench([*args, "--replace", str(scalar / "add.c")])

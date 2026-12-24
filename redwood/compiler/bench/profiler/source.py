@@ -12,14 +12,14 @@ from tempfile import TemporaryDirectory
 
 from .... import _VERSION_ROOT
 from ...kernels import build, catalog
-from ...kernels.kernel_dataclasses import _Kernel
+from ...kernels.kernel_dataclasses import _Backend, _Kernel
 from ...kernels.kernel_pydantic_models import _KernelRequest
 from ...toolchain import _compilers
 from .profiler_pydantic_models import _Request
 
 
-def _source(req: _Request, path: str, root: Path) -> tuple[_Kernel, ...]:
-    request = _KernelRequest(sources=(Path(path),), backend=req.backend)
+def _build_source(backend: _Backend, path: Path, root: Path) -> Path:
+    request = _KernelRequest(sources=(path,), backend=backend)
     source = request.sources[0]
     root.mkdir()
     local = root / source.name
@@ -27,7 +27,7 @@ def _source(req: _Request, path: str, root: Path) -> tuple[_Kernel, ...]:
         "#define REDWOOD_BENCH_BEGIN(name) ((void)0)\n"
         "#define REDWOOD_BENCH_END(name) ((void)0)\n" + source.read_text()
     )
-    compilers = (("clang",),) if req.backend == "metal" else _compilers()
+    compilers = (("clang",),) if backend == "metal" else _compilers()
     toolchain = []
     for cc in compilers:
         binary = shutil.which(cc[0])
@@ -36,7 +36,7 @@ def _source(req: _Request, path: str, root: Path) -> tuple[_Kernel, ...]:
         )
     key = (
         platform.platform(),
-        req.backend,
+        backend,
         source.name,
         toolchain,
         os.getenv("SDKROOT"),
@@ -48,19 +48,26 @@ def _source(req: _Request, path: str, root: Path) -> tuple[_Kernel, ...]:
         digest.update(dependency.read_bytes())
     dest = _VERSION_ROOT / "bench" / "sources" / digest.hexdigest()
 
-    # Only the single-threaded CLI worker redirects the build and discovery roots.
     # Publish complete libraries so a cancelled compile cannot poison the cache.
-    previous = build._VERSION_ROOT, catalog._VERSION_ROOT
+    previous = build._VERSION_ROOT
     try:
         with build._locked(dest):
             if not dest.exists():
                 build._VERSION_ROOT = root / "build"
-                build._build_backend(req.backend, (local,), compilers, lambda _: None)
+                build._build_backend(backend, (local,), compilers, lambda _: None)
                 build._VERSION_ROOT.rename(dest)
-        catalog._VERSION_ROOT = dest
+        return dest
+    finally:
+        build._VERSION_ROOT = previous
+
+
+def _source(req: _Request, path: str, root: Path) -> tuple[_Kernel, ...]:
+    previous = catalog._VERSION_ROOT
+    try:
+        catalog._VERSION_ROOT = _build_source(req.backend, Path(path), root)
         return catalog._discover((req.backend,))
     finally:
-        build._VERSION_ROOT, catalog._VERSION_ROOT = previous
+        catalog._VERSION_ROOT = previous
 
 
 def _compile(

@@ -208,6 +208,7 @@ def _run(req: _Request, directory: Path) -> _Report:
             baselines=baselines,
             random_bits=req.random_bits,
             ranges=req.ranges,
+            arrays=req.fixtures,
         )
         if prior:
             original = _workload(
@@ -220,6 +221,7 @@ def _run(req: _Request, directory: Path) -> _Report:
                 check=False,
                 random_bits=req.random_bits,
                 ranges=req.ranges,
+                arrays=req.fixtures,
             ).target
             if (
                 original.inputs != job.target.inputs

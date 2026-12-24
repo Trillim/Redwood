@@ -16,6 +16,14 @@ The compiler times and selects kernels independently. It never reads profiler re
 
 ## Profile a model
 
+During model development, inspect the kernel list before writing a bundle.
+
+```sh
+redwood bench plan model.rdl weights=./checkpoint --backend metal --max-input-size 512
+```
+
+This uses the compiler's dry run at depth `none`. It reads checkpoint metadata and reports the planned arena, cache, weight and constant sizes in bytes and the number of call sites per kernel in `selected_kernels`. Counts include every branch, so you can spot partial fusion across repeated layers. Use the checkpoint names from your model. A kernel in a conditional branch may only run for certain inputs. Other compile depths can select different kernels. Verify the executed calls on a real replay.
+
 For an ordinary compiled bundle, save the tensors you pass to `Runtime.run` with `numpy.savez("step.npz", **inputs)`. Use one file per request. Archive names, shapes and dtypes must match the model inputs. Pickle and object arrays are disabled.
 
 ```sh
@@ -39,6 +47,20 @@ Use zero-padded filenames so the shell passes requests in order. `--timing-only`
 * `kernels` lists the executed kernels by total profiled time. Each row includes the call count, total and mean microseconds per call, and share of profiled native time (`native_pct`). Each step also gives the total `native_calls` and `profiling_slowdown_x` (profiled worker time divided by ordinary worker time). Per-call synchronization can exaggerate short Metal dispatches. When the ratio is large, compare call counts and confirm any change using unprofiled time.
 * `native_savings_pct_at_2x` estimates the percentage of profiled native time saved if just that kernel took half as long. A kernel with a 30% share would save 15% of native time. The estimate excludes time outside kernels. Use the unprofiled step time to measure end-to-end changes.
 * After recompiling, replay the same files and compare the output fingerprints in `steps[i].outputs` and the selected kernel names. A fingerprint change calls for a numerical or task-specific comparison.
+
+### Try a kernel edit in a model
+
+If only the implementation changed, replay the original model with the edited C file. This skips graph compilation and weight conversion.
+
+```sh
+redwood bench model ./bundle steps/*.npz --timing-only --save-outputs original -o base.json
+redwood bench model ./bundle steps/*.npz --timing-only --replace ./edited.c \
+  --save-outputs candidate -o edited.json
+```
+
+Use a trusted source file with the same symbol, capabilities, parameter schema, layouts, aliasing rules and memory requirements. Bench builds it for the bundle backend and uses a temporary manifest with links to the existing files. Creating symbolic links must be allowed. Repeat `--replace` for different kernels. The `replacements` field maps kernel names to source paths. Check the profiled steps to see whether the changed calls executed.
+
+The worker checks the native schema and buffer requirements. It cannot tell whether the math, pattern or binding changed. Check the candidate against scalar first and compare the saved outputs on identical inputs. Recompile when matching, binding or allocation changes, and confirm final results with a fresh build.
 
 ### Compare execution paths
 
@@ -96,6 +118,8 @@ Supply each input as `name=shape:dtype`. Use positive dimensions separated by `x
 The CLI traces the chosen pattern to infer output shapes and binds the native kernel directly. It supports concrete, contiguous inputs and infers physical pointer order from metadata. Stateful patterns, model-specific input distributions and noncontiguous views need model-level checks. Run only trusted kernels. The subprocess isolates crashes and applies a timeout but executes native code and Python metadata.
 
 For packed unsigned inputs, use `--random-bits weight` to exercise all bits in each word. For indices, use e.g. `--range ids=0:256` to sample integers from 0 through 255. Repeat either option for other inputs. Keep the seed fixed between revisions.
+
+To preserve uneven expert routing, save the actual indices with `np.save("routes.npy", indices)` and use `--fixture ids=routes.npy` alongside the usual input specification. Repeat for other inputs. Every implementation receives the same array. The shape and dtype must match exactly. This accepts native NumPy integers, booleans, float16 and float32. Avoid combining multiple fixture options for the same input. Compare real routing with uniform and skewed cases at other sizes.
 
 ## Compare two source revisions
 

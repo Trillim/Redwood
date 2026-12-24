@@ -4,6 +4,7 @@ from dataclasses import replace
 from pathlib import Path
 from struct import pack
 
+import numpy as np
 import pytest
 
 from redwood.compiler.bench.profiler.analysis import _rates, _timing
@@ -122,6 +123,7 @@ def test_parity_rejects_roundoff_even_when_scalar_tolerance_accepts_it(
 
 def test_packed_and_index_fixtures_reach_reference_unchanged(
     scalar_kernels: tuple[_Kernel, ...],
+    tmp_path: Path,
 ) -> None:
     add = next(k for k in scalar_kernels if k.name == "redwood_scalar_add")
     env = _Environment({}, {"scalar": 0}, scalar_kernels)
@@ -143,3 +145,23 @@ def test_packed_and_index_fixtures_reach_reference_unchanged(
     assert isinstance(packed, bytes) and isinstance(indices, bytes)
     assert any(value >> 28 for value in memoryview(packed).cast("I"))
     assert set(memoryview(indices).cast("I")) == {300, 301, 302, 303}
+
+    path = tmp_path / "routes.npy"
+    routes = np.arange(64, dtype=np.uint32) % 5
+    np.save(path, routes)
+    job = _workload(
+        env,
+        replace(add, name="candidate"),
+        inputs,
+        {},
+        1,
+        0,
+        check=True,
+        references=(add,),
+        arrays=(f"b={path}",),
+    )
+    assert job.reference and job.target.inputs == job.reference.inputs
+    assert job.target.inputs[1] == routes.tobytes()
+    np.save(path, routes.astype(np.float32))
+    with pytest.raises(ValueError, match="requires .*uint32"):
+        _workload(env, add, inputs, {}, 1, 0, check=False, arrays=(f"b={path}",))
