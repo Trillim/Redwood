@@ -7,7 +7,7 @@ using namespace metal;
 #endif
 
 typedef struct {
-    size_t tokens, routes, experts, n, k, x_routes, x_stride, gated;
+    size_t tokens, routes, experts, n, k, x_routes, x_stride, gated, mixed;
 } Parameters;
 
 #if defined(__METAL_VERSION__)
@@ -29,7 +29,30 @@ inline float swiglu(float gate, float up) {
     return (gate * prob) * up;
 }
 
-template<bool odd, bool wide, bool gated = false>
+// The four gate rows share one activation and reduce to one output channel.
+inline float weighted_mean(float4 gates, device const float *values, size_t width) {
+    float result = 0;
+    for (uint j = 0; j < 4; ++j) {
+        float z = gates[j];
+        float e = exp(-abs(z));
+        float w = z >= 0 ? 1.0f / (1.0f + e) : e / (1.0f + e);
+        result += w * values[j * width];
+    }
+    return result * 0.25f;
+}
+
+kernel void mix_rows(
+    device const float *gates [[buffer(0)]], device const float *values [[buffer(1)]],
+    device float *out [[buffer(2)]], constant Parameters &p [[buffer(3)]],
+    uint2 pos [[thread_position_in_grid]]
+) {
+    size_t width = p.n / 4, base = pos.y * p.n + pos.x;
+    float4 z;
+    for (uint j = 0; j < 4; ++j) z[j] = gates[base + j * width];
+    out[pos.y * width + pos.x] = weighted_mean(z, values + base, width);
+}
+
+template<bool odd, bool wide, bool gated = false, bool mixed = false>
 kernel void vector_projection(
     device const float *x [[buffer(0)]], device const uint *w [[buffer(1)]],
     device const ushort *scales [[buffer(2)]], device const ushort *biases [[buffer(3)]],
@@ -75,9 +98,9 @@ kernel void vector_projection(
         return;
     }
     // Each SIMD group handles adjacent rows, or a matching gate and up row.
-    uint col = (pos.x / 32) * (gated ? 1 : 2);
+    uint col = (pos.x / 32) * (gated || mixed ? 1 : 2);
     size_t row = expert * p.n + col;
-    float2 sum = 0;
+    float4 sum = 0;
     size_t stride = k / 64;
     bool tail = odd && col + 1 == p.n;
     if (wide) {
@@ -112,9 +135,10 @@ kernel void vector_projection(
             constexpr uint4 mask = uint4(15, 240, 3840, 61440);
             lo *= adjust;
             hi *= adjust;
-            for (uint j = 0; j < 2; ++j) {
+            for (uint j = 0; j < (mixed ? 4u : 2u); ++j) {
                 Bank bank = banks[gated ? j : 0];
-                size_t group = (row + (gated || tail ? 0 : j)) * stride + i / 64;
+                size_t delta = mixed ? j * (p.n / 4) : (gated || tail ? 0 : j);
+                size_t group = (row + delta) * stride + i / 64;
                 uint bits = bank.weights[group * 8 + (i / 8) % 8];
                 float value = dot(lo, float4(bits & mask)) + dot(hi, float4((bits >> 16) & mask));
                 sum[j] += value * bf16(bank.scales[group]) + total * bf16(bank.biases[group]);
@@ -122,11 +146,19 @@ kernel void vector_projection(
         }
     }
     sum = simd_sum(sum);
+    if (mixed) {
+        if (!lane) {
+            size_t width = p.n / 4;
+            auto values = reinterpret_cast<device const float *>(indices);
+            out[slot * width + col] = weighted_mean(sum, values + slot * p.n + col, width);
+        }
+        return;
+    }
     if (lane == 0) {
         out += size_t(slot) * p.n + col;
         if (gated) out[0] = swiglu(sum.x, sum.y);
         else if (tail) out[0] = sum.x;
-        else *reinterpret_cast<device packed_float2 *>(out) = sum;
+        else *reinterpret_cast<device packed_float2 *>(out) = sum.xy;
     }
 }
 
@@ -135,6 +167,9 @@ template [[host_name("odd_projection")]] kernel decltype(vector_projection<true,
 template [[host_name("wide_projection")]] kernel decltype(vector_projection<false, true>) vector_projection<false, true>;
 template [[host_name("gate_vector")]] kernel decltype(vector_projection<false, false, true>) vector_projection<false, false, true>;
 template [[host_name("gate_wide")]] kernel decltype(vector_projection<false, true, true>) vector_projection<false, true, true>;
+
+template [[host_name("mix_vector")]]
+kernel decltype(vector_projection<false, false, false, true>) vector_projection<false, false, false, true>;
 
 // One SIMD group per expert. The exclusive count of earlier slots partitions
 // order[], and adding one header per expert leaves room for each partial tile.
@@ -336,6 +371,7 @@ static RedwoodStatus requirements(const void *parameters, size_t *inputs, size_t
         (p->x_routes > 1 && p->x_stride != p->x_routes * p->k)) {
         return REDWOOD_ERROR;
     }
+    if (p->mixed > 1 || (p->mixed && (p->n % 4 || p->k >= 512 || p->experts || p->gated))) return REDWOOD_ERROR;
     inputs[0] = span * sizeof(float);
     inputs[1] = banks * p->n * (p->k / 2);
     inputs[2] = inputs[3] = banks * p->n * (p->k / 64) * sizeof(uint16_t);
@@ -343,6 +379,12 @@ static RedwoodStatus requirements(const void *parameters, size_t *inputs, size_t
     inputs[5] = inputs[1];
     inputs[6] = inputs[7] = inputs[2];
     outputs[0] = p->tokens * p->routes * p->n * sizeof(float);
+    // The narrow projection never splits K. Prefill only needs room for its gates.
+    if (p->mixed) {
+        inputs[4] = *scratch = outputs[0];
+        outputs[0] /= 4;
+        return REDWOOD_OK;
+    }
     size_t slots = p->tokens * p->routes;
     // Each gated tile stores a pair of partial sums per output.
     if (p->experts) {
@@ -371,10 +413,11 @@ REDWOOD_KERNEL RedwoodStatus redwood_metal_affine_q4(
         };
         bool split = !p->experts && p->n < 1024 && p->k >= 1024;
         size_t pairs = p->gated ? p->n : (p->n + 1) / 2;
-        size_t threads = split ? p->n * 128 : pairs * 32;
+        size_t threads = p->mixed ? p->n / 4 * 32 : split ? p->n * 128 : pairs * 32;
         RedwoodMetalGrid grid = {{threads, slots, 1}, {128, 1, 1}};
         const char *entry;
-        if (p->gated) entry = p->k >= 2048 ? "gate_wide" : "gate_vector";
+        if (p->mixed) entry = "mix_vector";
+        else if (p->gated) entry = p->k >= 2048 ? "gate_wide" : "gate_vector";
         else if (!split && p->n % 2) entry = "odd_projection";
         else entry = p->k >= 2048 ? "wide_projection" : "vector_projection";
         return REDWOOD_METAL_DISPATCH(context, redwood_metal_affine_q4, entry, bindings, grid);
@@ -405,13 +448,19 @@ REDWOOD_KERNEL RedwoodStatus redwood_metal_affine_q4(
     }
     const RedwoodMetalBinding bindings[] = {
         {inputs[0], 0}, {inputs[1], 0}, {inputs[2], 0}, {inputs[3], 0},
-        {splits > 1 ? scratch : outputs[0], 0}, {p, sizeof(*p)}, {scratch, 0}, {tiles, 0},
+        {splits > 1 || p->mixed ? scratch : outputs[0], 0}, {p, sizeof(*p)}, {scratch, 0}, {tiles, 0},
         {inputs[5], 0}, {inputs[6], 0}, {inputs[7], 0}
     };
     RedwoodMetalGrid grid = {{columns * 64, groups, splits}, {64, 1, 1}};
     const char *entry = p->gated ? "gate_matrix" : "matrix";
     RedwoodStatus status = REDWOOD_METAL_DISPATCH(context, redwood_metal_affine_q4, entry, bindings, grid);
-    if (status != REDWOOD_OK || splits == 1) return status;
+    if (status != REDWOOD_OK) return status;
+    if (p->mixed) {
+        const RedwoodMetalBinding mix[] = {{scratch, 0}, {inputs[4], 0}, {outputs[0], 0}, {p, sizeof(*p)}};
+        RedwoodMetalGrid shape = {{p->n / 4, slots, 1}, {128, 1, 1}};
+        return REDWOOD_METAL_DISPATCH(context, redwood_metal_affine_q4, "mix_rows", mix, shape);
+    }
+    if (splits == 1) return status;
     const RedwoodMetalBinding reduce[] = {{scratch, 0}, {outputs[0], 0}, {&splits, sizeof(splits)}};
     RedwoodMetalGrid reduction = {{p->n * slots, 1, 1}, {256, 1, 1}};
     const char *combine = p->gated ? "reduce_gate" : "reduce_parts";
@@ -452,11 +501,17 @@ REDWOOD_KERNEL const char *redwood_metal_affine_q4_rdl(void) {
            "    value, = routed(x, up, us, ub, indices)\n"
            "    return (Mul(Silu(gate), value),)\n"
            "\n"
+           "def mixed_projection(x: Tensor, weight: Tensor, scales: Tensor, biases: Tensor, h: Tensor):\n"
+           "    high, = pattern(x, weight, scales, biases)\n"
+           "    gates = Reshape(high, (-1, 4, Dim(h, 2)))\n"
+           "    return (Mean(Mul(h, Sigmoid(gates)), axes=(1,)),)\n"
+           "\n"
            "operands = ('x', 'weight', 'scales', 'biases')\n"
            "other = ('up', 'us', 'ub')\n"
            "physical_inputs = (*operands, 'x', *operands[1:])\n"
            "pattern_variants = {routed: (*operands, 'indices', *operands[1:]),\n"
-           "                    dense_gate: (*operands, 'x', *other), routed_gate: (*operands, 'indices', *other)}\n"
+           "                    dense_gate: (*operands, 'x', *other), routed_gate: (*operands, 'indices', *other),\n"
+           "                    mixed_projection: (*operands, 'h', *operands[1:])}\n"
            "\n"
            "def bind(c):\n"
            "    x, w, s, b = (c.inputs[name] for name in operands)\n"
@@ -480,7 +535,13 @@ REDWOOD_KERNEL const char *redwood_metal_affine_q4_rdl(void) {
            "    if b.shape != s.shape or s.shape[:-1] != w.shape[:-1] or s.shape[-1].value != k.value // 64:\n"
            "        raise ValueError('invalid affine parameters')\n"
            "    stride = x.strides or _contiguous_strides(x.shape)\n"
-           "    if stride[-1].value != 1 or y.shape[0] != x.shape[0] or y.shape[-1] != n:\n"
+           "    h = c.inputs.get('h')\n"
+           "    if h is not None:\n"
+           "        if (k.value >= 512 or h.dtype != 'fp32' or len(h.shape) != 3 or h.shape[0] != x.shape[0] or\n"
+           "                h.shape[1].value != 4 or not h.shape[2].value or h.shape[2].value * 4 != n.value or\n"
+           "                (h.strides and h.strides != _contiguous_strides(h.shape))):\n"
+           "            raise ValueError('requires four contiguous FP32 groups and a narrow projection')\n"
+           "    if stride[-1].value != 1 or y.shape[0] != x.shape[0] or y.shape[-1] != (n if h is None else h.shape[2]):\n"
            "        raise ValueError('requires contiguous activation rows and matching output shape')\n"
            "    for v in (w, s, b, y) if ids is None else (w, s, b, y, x, ids):\n"
            "        if v.strides and v.strides != _contiguous_strides(v.shape):\n"
@@ -493,7 +554,7 @@ REDWOOD_KERNEL const char *redwood_metal_affine_q4_rdl(void) {
            "        if not experts.value or not routes.value or x_routes.value not in (1, routes.value):\n"
            "            raise ValueError('requires static expert and route counts')\n"
            "    return dict(tokens=x.shape[0], routes=routes, experts=experts, n=n, k=k, x_routes=x_routes,\n"
-           "                x_stride=stride[0], gated=int(gated))\n";
+           "                x_stride=stride[0], gated=int(gated), mixed=int(h is not None))\n";
 }
 
 #pragma clang diagnostic pop
@@ -506,11 +567,12 @@ REDWOOD_KERNEL const RedwoodParameterSchema *redwood_metal_affine_q4_parameters(
         {"k", "size_t", offsetof(Parameters, k), NULL},
         {"x_routes", "size_t", offsetof(Parameters, x_routes), NULL},
         {"x_stride", "size_t", offsetof(Parameters, x_stride), NULL},
-        {"gated", "size_t", offsetof(Parameters, gated), NULL}
+        {"gated", "size_t", offsetof(Parameters, gated), NULL},
+        {"mixed", "size_t", offsetof(Parameters, mixed), NULL}
     };
     static const size_t inputs[] = {4, 4, 2, 2, 4, 4, 2, 2}, outputs[] = {4};
     static const RedwoodParameterSchema schema = {
-        sizeof(Parameters), REDWOOD_ALIGNOF(Parameters), 8, fields, 8, 1,
+        sizeof(Parameters), REDWOOD_ALIGNOF(Parameters), 9, fields, 8, 1,
         requirements, NULL, inputs, outputs, 16
     };
     return &schema;

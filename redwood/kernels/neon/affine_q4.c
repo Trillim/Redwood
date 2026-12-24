@@ -166,16 +166,26 @@ static bool encode(const float *x, Activation *out) {
     /* Carry signed low and middle bytes into the next more significant byte. */
     int32x4_t adjust = vdupq_n_s32(0x8080);
     for (size_t k = 0; k < BLOCK; k += 32) {
-        int32_t words[32];
-        for (size_t j = 0; j < 32; j += 4) {
-            int32x4_t q = vcvtnq_s32_f32(vmulq_n_f32(vld1q_f32(x + k + j), factor));
-            sum = vaddq_s32(sum, q);
-            vst1q_s32(words + j, veorq_s32(vaddq_s32(q, adjust), adjust));
+        int8x16_t bytes[2][3];
+        for (size_t i = 0; i < 2; ++i) {
+            int16x8_t v[4];
+            for (size_t j = 0; j < 4; ++j) {
+                float32x4_t input = vld1q_f32(x + k + 16 * i + 4 * j);
+                int32x4_t q = vcvtnq_s32_f32(vmulq_n_f32(input, factor));
+                sum = vaddq_s32(sum, q);
+                v[j] = vreinterpretq_s16_s32(veorq_s32(vaddq_s32(q, adjust), adjust));
+            }
+            int8x16_t lo = vreinterpretq_s8_s16(vuzp1q_s16(v[0], v[1]));
+            int8x16_t hi = vreinterpretq_s8_s16(vuzp1q_s16(v[2], v[3]));
+            bytes[i][0] = vuzp1q_s8(lo, hi);
+            bytes[i][1] = vuzp2q_s8(lo, hi);
+            lo = vreinterpretq_s8_s16(vuzp2q_s16(v[0], v[1]));
+            hi = vreinterpretq_s8_s16(vuzp2q_s16(v[2], v[3]));
+            bytes[i][2] = vuzp1q_s8(lo, hi);
         }
-        int8x16x4_t a = vld4q_s8((const int8_t *)words), b = vld4q_s8((const int8_t *)(words + 16));
-        for (size_t i = 0; i < 3; ++i) {
-            vst1q_s8(out->bytes[i] + k, vuzp1q_s8(a.val[i], b.val[i]));
-            vst1q_s8(out->bytes[i] + k + 16, vuzp2q_s8(a.val[i], b.val[i]));
+        for (size_t j = 0; j < 3; ++j) {
+            vst1q_s8(out->bytes[j] + k, vuzp1q_s8(bytes[0][j], bytes[1][j]));
+            vst1q_s8(out->bytes[j] + k + 16, vuzp2q_s8(bytes[0][j], bytes[1][j]));
         }
     }
     out->scale = 1.0f / factor;
@@ -472,6 +482,10 @@ REDWOOD_KERNEL RedwoodStatus redwood_neon_affine_q4(
     size_t slots = p->tokens * p->routes;
     /* Keep the number of tasks proportional to workers when routes already supply parallelism. */
     size_t workers = pool->worker_count;
+    /* Two waves reduce idle time when routes do not divide the pool evenly. */
+    if (p->tokens == 1 && p->experts && slots < workers && workers % slots && workers <= SIZE_MAX / 2) {
+        workers *= 2;
+    }
     size_t tiles = workers / slots + (workers % slots != 0);
     size_t columns = p->n / tiles + (p->n % tiles != 0);
     task.columns = (columns + 15) / 16 * 16;

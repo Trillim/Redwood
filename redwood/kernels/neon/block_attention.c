@@ -6,7 +6,7 @@ typedef struct {
     uint32_t queries, length, heads, kv_heads, width, keep, blocks, rows, values, q_token, q_head, q_channel;
 } Parameters;
 
-enum { ROWS = 48, LANES = 1024 / ROWS, TILE = 256 };
+enum { ROWS = 48, LANES = 1024 / ROWS, TILE = 256, SEGMENT = 160 };
 
 static RedwoodStatus requirements(const void *parameters, size_t *inputs, size_t *outputs, size_t *scratch) {
     const Parameters *p = parameters;
@@ -120,7 +120,7 @@ static inline float32x4_t exp_negative(float32x4_t original) {
     return vbslq_f32(vceqq_f32(original, original), value, original);
 }
 
-static void normalize(float *scores, const float *mask, float scale, size_t length) {
+static void normalize(float *scores, const float *mask, float scale, size_t length, float *stats) {
     float32x4_t peak = vdupq_n_f32(-INFINITY);
     size_t i = 0;
     for (; length - i >= 4; i += 4) {
@@ -147,6 +147,11 @@ static void normalize(float *scores, const float *mask, float scale, size_t leng
     for (; key < length; ++key) {
         scores[key] = expf(scores[key] - maximum);
         total += scores[key];
+    }
+    if (stats) {
+        stats[0] = maximum;
+        stats[1] = total;
+        return;
     }
     if (total > 0) {
         float inverse = 1.0f / total;
@@ -199,6 +204,23 @@ static size_t select_indices(const float *mask, size_t end, uint16_t *indices) {
     return count * 4 + end % 4;
 }
 
+static void gather_tile(
+    float *tile, const float *src, const uint16_t *indices, size_t start, size_t n, size_t stride
+) {
+    for (size_t i = 0; i < n; i += 4) {
+        /* Hide the latency of upcoming scattered block loads. */
+        if (i + 12 <= n) {
+            size_t next = indices[(start + i + 8) / 4] * 4;
+            for (size_t c = 0; c < 4 * stride; c += 32) {
+                __builtin_prefetch(src + next * stride + c);
+            }
+        }
+        size_t source = indices[(start + i) / 4] * 4;
+        size_t rows = n - i < 4 ? n - i : 4;
+        memcpy(tile + i * stride, src + source * stride, rows * stride * sizeof(float));
+    }
+}
+
 /* At low density, gather one tile of selected KV blocks at a time and share
    it across the query heads. Consecutive queries may select different blocks. */
 static RedwoodStatus attend_sparse(void *data, size_t lane, size_t worker) {
@@ -229,18 +251,7 @@ static RedwoodStatus attend_sparse(void *data, size_t lane, size_t worker) {
             const float *src = pass ? task->v : task->k;
             for (size_t start = 0; start < length; start += TILE) {
                 size_t n = length - start < TILE ? length - start : TILE;
-                for (size_t i = 0; i < n; i += 4) {
-                    /* Hide the latency of upcoming scattered block loads. */
-                    if (start + i + 12 <= length) {
-                        size_t next = indices[(start + i + 8) / 4] * 4;
-                        for (size_t c = 0; c < 4 * stride; c += 32) {
-                            __builtin_prefetch(src + next * stride + c);
-                        }
-                    }
-                    size_t source = indices[(start + i) / 4] * 4;
-                    size_t rows = n - i < 4 ? n - i : 4;
-                    memcpy(tile + i * stride, src + source * stride, rows * stride * sizeof(float));
-                }
+                gather_tile(tile, src, indices, start, n, stride);
                 for (size_t kv = 0; kv < p->kv_heads; ++kv) {
                     if (cancelled(task)) {
                         return REDWOOD_CANCELLED;
@@ -260,9 +271,91 @@ static RedwoodStatus attend_sparse(void *data, size_t lane, size_t worker) {
             }
             if (!pass) {
                 for (size_t head = 0; head < p->heads; ++head) {
-                    normalize(scores + head * length, mask, scale, length);
+                    normalize(scores + head * length, mask, scale, length, NULL);
                 }
             }
+        }
+    }
+    return REDWOOD_OK;
+}
+
+typedef struct {
+    const Task *task;
+    const uint16_t *indices;
+    size_t length, tiles;
+} Decode;
+
+/* Split a single query along the selected keys. Each task computes the maximum,
+   sum of exponentials and unnormalized result for its own interval. */
+static RedwoodStatus decode_tile(void *data, size_t tile, size_t worker) {
+    (void)worker;
+    const Decode *job = data;
+    const Task *task = job->task;
+    const Parameters *p = task->p;
+    const RedwoodBlas *blas = redwood_blas(task->context);
+    size_t stride = p->width * p->kv_heads;
+    size_t group = p->heads / p->kv_heads;
+    size_t first = tile * SEGMENT;
+    size_t n = job->length - first < SEGMENT ? job->length - first : SEGMENT;
+    size_t span = (p->width + 2) * p->heads;
+    float *partial = task->scratch + tile * span;
+    float *scores = task->scratch + job->tiles * span + first * (stride + p->heads);
+    float *panel = scores + n * p->heads;
+    float scale = 1.0f / sqrtf((float)p->width);
+    for (size_t pass = 0; pass < 2; ++pass) {
+        if (cancelled(task)) {
+            return REDWOOD_CANCELLED;
+        }
+        gather_tile(panel, pass ? task->v : task->k, job->indices, first, n, stride);
+        for (size_t kv = 0; kv < p->kv_heads; ++kv) {
+            size_t head = kv * group;
+            float *a = scores + head * n;
+            float *b = panel + kv * p->width;
+            if (!pass) {
+                blas->sgemm(101, 111, 112, (int)group, (int)n, (int)p->width, 1,
+                            task->q + head * p->q_head, (int)p->q_head, b, (int)stride, 0, a, (int)n);
+                for (size_t i = head; i < head + group; ++i) {
+                    normalize(scores + i * n, task->mask, scale, n, partial + i * 2);
+                }
+            } else {
+                blas->sgemm(101, 111, 111, (int)group, (int)p->width, (int)n, 1, a, (int)n,
+                            b, (int)stride, 0, partial + p->heads * 2 + head * p->width, (int)p->width);
+            }
+        }
+    }
+    return REDWOOD_OK;
+}
+
+static RedwoodStatus merge_tiles(void *data, size_t head, size_t worker) {
+    (void)worker;
+    const Decode *job = data;
+    const Task *task = job->task;
+    const Parameters *p = task->p;
+    size_t span = (p->width + 2) * p->heads;
+    float peak = -INFINITY;
+    for (size_t tile = 0; tile < job->tiles; ++tile) {
+        peak = fmaxf(peak, task->scratch[tile * span + 2 * head]);
+    }
+    float total = 0;
+    float *out = task->output + head * p->width;
+    memset(out, 0, p->width * sizeof(float));
+    for (size_t tile = 0; tile < job->tiles; ++tile) {
+        if (cancelled(task)) {
+            return REDWOOD_CANCELLED;
+        }
+        const float *partial = task->scratch + tile * span;
+        float factor = expf(partial[2 * head] - peak);
+        total += partial[2 * head + 1] * factor;
+        const float *values = partial + 2 * p->heads + head * p->width;
+        for (size_t i = 0; i < p->width; i += 4) {
+            float32x4_t sum = vfmaq_n_f32(vld1q_f32(out + i), vld1q_f32(values + i), factor);
+            vst1q_f32(out + i, sum);
+        }
+    }
+    if (total > 0) {
+        float inverse = 1.0f / total;
+        for (size_t i = 0; i < p->width; i += 4) {
+            vst1q_f32(out + i, vmulq_n_f32(vld1q_f32(out + i), inverse));
         }
     }
     return REDWOOD_OK;
@@ -314,7 +407,7 @@ static RedwoodStatus attend(void *data, size_t lane, size_t worker) {
             }
             size_t visible = length - rows + row + 1;
             float *line = scores + row * length;
-            normalize(line, task->mask + (first + row) * p->blocks, scale, visible);
+            normalize(line, task->mask + (first + row) * p->blocks, scale, visible, NULL);
             memset(line + visible, 0, (length - visible) * sizeof(float));
         }
         for (size_t i = 0; i < length; i += step) {
@@ -355,6 +448,20 @@ REDWOOD_KERNEL RedwoodStatus redwood_neon_block_attention(
         uint16_t indices[2049];
         size_t length = select_indices(task.mask, p->length, indices);
         size_t count = (length + 3) / 4;
+        size_t tiles = (length + SEGMENT - 1) / SEGMENT;
+        size_t group = p->heads / p->kv_heads;
+        size_t needed = tiles * p->heads * (p->width + 2) + length * (p->kv_heads * p->width + p->heads);
+        if (group >= 8 && group <= 32 && p->kv_heads <= 8 && tiles >= 2 &&
+            p->q_channel == 1 && p->q_head >= p->width && p->q_head <= INT_MAX &&
+            needed <= LANES * ROWS * p->length && p->length - length >= SEGMENT) {
+            memset(task.mask, 0, count * sizeof(float));
+            Decode split = {&task, indices, length, tiles};
+            status = redwood_run_blas(context, tiles, decode_tile, &split);
+            if (status != REDWOOD_OK) {
+                return status;
+            }
+            return pool->run(pool->context, p->heads, merge_tiles, &split);
+        }
         size_t span = length * p->kv_heads * p->width;
         if (length && 2 * span + LANES * length <= LANES * ROWS * p->length) {
             Gather job = {&task, indices, task.scratch, task.scratch + span, count};
