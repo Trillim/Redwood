@@ -91,7 +91,12 @@ static bool workspace(const Parameters *p, size_t width, size_t positions,
         return false;
     }
     size_t budget = WORKSPACE_LIMIT - *weights;
-    if (*columns <= COLUMN_LIMIT && *columns <= budget) {
+    /* Pack long 1D windows in the worker that immediately consumes them. */
+    bool local = p->dimensions == 1 && p->groups == 1 && positions >= 4096 &&
+                 p->kernel[0] > 1 && p->input_strides[0] == 1 && p->stride[0] == 1 &&
+                 p->input_dtype == REDWOOD_FP32 && p->weight_dtype == REDWOOD_FP32 &&
+                 p->outputs <= 128 && width <= 2048;
+    if (!local && *columns <= COLUMN_LIMIT && *columns <= budget) {
         return true;
     }
     if (width > budget) {
@@ -105,6 +110,10 @@ static bool workspace(const Parameters *p, size_t width, size_t positions,
     size_t tiles = positions / *stride + (positions % *stride != 0);
     if (!product(p->groups, tiles, lanes)) {
         return false;
+    }
+    /* Leave the tail for a second pass if a full tile would exceed the reservation. */
+    if (local && *lanes > positions / *stride) {
+        *lanes = positions / *stride;
     }
     if (*lanes > PACK_LANES) {
         *lanes = PACK_LANES;

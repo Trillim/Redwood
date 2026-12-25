@@ -114,6 +114,56 @@ kernel void depthwise(
     }
 }
 
+// A time-contiguous 1D input lets each thread fetch four adjacent samples.
+// Load aligned filter blocks directly from device memory, staging only the input.
+kernel void temporal(
+    device const float *x [[buffer(0)]], device const float *w [[buffer(1)]],
+    device float *y [[buffer(2)]], constant Layout &p [[buffer(3)]],
+    device const float *bias [[buffer(4)]],
+    uint3 group [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
+    uint simd [[simdgroup_index_in_threadgroup]]
+) {
+    threadgroup float samples[16 * 68], result[32 * 64];
+    uint row = (simd / 2) * 16, col = (simd % 2) * 32;
+    uint start = group.x * 64, channel = group.z * p.out_group + group.y * 32;
+    uint width = p.in_group * p.taps;
+    simdgroup_float8x8 sums[2][4];
+    for (uint i = 0; i < 2; ++i)
+        for (uint j = 0; j < 4; ++j) sums[i][j] = simdgroup_float8x8(0.0f);
+    for (uint begin = 0; begin < width; begin += 16) {
+        for (uint i = tid; i < 256; i += 128) {
+            uint depth = begin + i / 16;
+            uint c = group.z * p.in_group + depth / p.taps;
+            uint offset = start + (i % 16) * 4 + (depth % p.taps) * p.dilation[0] - p.padding[0];
+            for (uint j = 0; j < 4; ++j) {
+                uint t = offset + j;
+                samples[i / 16 * 68 + (i % 16) * 4 + j] = t < p.input[0] ? x[c * p.channel_stride + t] : 0;
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint k = 0; k < 16; k += 8) {
+            simdgroup_float8x8 a[2];
+            for (uint i = 0; i < 2; ++i)
+                simdgroup_load(a[i], w + (channel + row + i * 8) * width + begin + k, width);
+            for (uint j = 0; j < 4; ++j) {
+                simdgroup_float8x8 b;
+                simdgroup_load(b, samples + k * 68 + col + j * 8, 68);
+                for (uint i = 0; i < 2; ++i)
+                    simdgroup_multiply_accumulate(sums[i][j], a[i], b, sums[i][j]);
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    for (uint i = 0; i < 2; ++i)
+        for (uint j = 0; j < 4; ++j)
+            simdgroup_store(sums[i][j], result + (row + 8 * i) * 64 + col + 8 * j, 64);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint i = tid; i < 32 * 64; i += 128) {
+        uint c = channel + i / 64, pos = start + i % 64;
+        if (pos < p.positions) y[c * p.positions + pos] = result[i] + bias[c];
+    }
+}
+
 // Four SIMD groups compute a 32-channel by 32-position tile directly from the input.
 kernel void tiled(
     device const uchar *x [[buffer(0)]], device const uchar *w [[buffer(1)]],
@@ -264,6 +314,18 @@ REDWOOD_KERNEL RedwoodStatus redwood_metal_conv_nd_bias(
             {128, 1, 1}
         };
         return REDWOOD_METAL_DISPATCH(context, redwood_metal_conv_nd_bias, "depthwise", bindings, grid);
+    }
+    if (layout.rank == 1 && layout.stride[0] == 1 && layout.spacing[0] == 1 &&
+        !layout.channels_last && layout.positions >= 96 && layout.out_group % 32 == 0 &&
+        layout.in_group >= 8 && layout.in_group * layout.taps % 16 == 0 &&
+        p->input_dtype == REDWOOD_FP32 &&
+        p->weight_dtype == REDWOOD_FP32 && p->bias_dtype == REDWOOD_FP32 &&
+        p->output_dtype == REDWOOD_FP32) {
+        const RedwoodMetalGrid grid = {
+            {((layout.positions + 63ULL) / 64) * 128, layout.out_group / 32, p->groups},
+            {128, 1, 1}
+        };
+        return REDWOOD_METAL_DISPATCH(context, redwood_metal_conv_nd_bias, "temporal", bindings, grid);
     }
     if (layout.out_group >= 16 && layout.in_group >= 8 && layout.positions >= 8) {
         const RedwoodMetalGrid grid = {
