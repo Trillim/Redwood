@@ -1,0 +1,112 @@
+from redwood.rdl import *
+
+# mistralai/Voxtral-Mini-4B-Realtime-2602, 480 ms delay
+W = Model("checkpoint")
+ENCODER_LAYERS, DECODER_LAYERS = 32, 26
+PREFIX, CAPACITY = 39, 499
+MAX_NEW = CAPACITY - PREFIX
+TEXT = "language_model.model"
+EMBEDDING = W[f"{TEXT}.embed_tokens.weight"]
+
+
+def project(x: Tensor, name: str, bias: bool = False) -> Tensor:
+    offset = W[f"{name}.bias"] if bias else None
+    return Cast(Linear(x, W[f"{name}.weight"], bias=offset), "bf16")
+
+
+def norm(x: Tensor, name: str) -> Tensor:
+    return RMSNorm(x, weight=W[f"{name}.weight"], eps=1e-5, dtype="bf16")
+
+
+def attention(x: Tensor, positions: Tensor, name: str, kv: tuple[Cache, Cache] | None = None) -> Tensor:
+    audio = kv is None
+    heads, dim = (32, 64) if audio else (8, 128)
+    q = SplitHeads(project(x, f"{name}.q_proj", audio), heads=32)
+    k = SplitHeads(project(x, f"{name}.k_proj"), heads=heads)
+    v = SplitHeads(project(x, f"{name}.v_proj", audio), heads=heads)
+    q = Rotary(q, positions, dim=dim, theta=1_000_000, dtype="bf16")
+    k = Rotary(k, positions, dim=dim, theta=1_000_000, dtype="bf16")
+    if kv is not None:
+        key, value = kv
+        key.append(k)
+        value.append(v)
+        k, v = key.read(), value.read()
+    context = Attention(q, k, v, window=750 if audio else None, dtype="bf16")
+    return project(MergeHeads(context), f"{name}.o_proj", audio)
+
+
+def mlp(x: Tensor, name: str, audio: bool = False) -> Tensor:
+    y = FFN(
+        x, gate=W[f"{name}.gate_proj.weight"], up=W[f"{name}.up_proj.weight"],
+        down=W[f"{name}.down_proj.weight"], down_bias=W[f"{name}.down_proj.bias"] if audio else None,
+    )
+    return Cast(y, "bf16")
+
+
+def encode(x: Tensor) -> Tensor:
+    for stride in (1, 2):
+        name = f"audio_tower.embedder.conv{stride}"
+        x = Pad(x, padding=((0, 0), (3 - stride, 0)))
+        x = Conv(x, W[f"{name}.weight"], kernel=(3,), bias=W[f"{name}.bias"], stride=stride)
+        x = Cast(Gelu(Cast(x, "bf16")), "bf16")
+    x = Permute(x, (1, 0))
+    positions = Iota(Dim(x, 0))
+    for i in range(ENCODER_LAYERS):
+        name = f"audio_tower.layers.{i}"
+        y = norm(x, f"{name}.self_attn_layer_norm")
+        x = Add(x, attention(y, positions, f"{name}.self_attn"))
+        x = Add(x, mlp(norm(x, f"{name}.final_layer_norm"), f"{name}.mlp", audio=True))
+    x = Reshape(norm(x, "audio_tower.norm"), (-1, 5120))
+    x = Cast(Gelu(project(x, "multi_modal_projector.linear_1")), "bf16")
+    return project(x, "multi_modal_projector.linear_2")
+
+
+def modulation(delay: Tensor, name: str) -> Tensor:
+    y = Cast(Gelu(project(delay, f"{name}.linear1")), "bf16")
+    return Add(project(y, f"{name}.linear2"), 1)
+
+
+with Graph() as graph:
+    mel = Input(name="mel", shape=(128, None), maximum_shape=(128, CAPACITY * 8), dtype="fp32")
+    tokens = Input(name="tokens", shape=(PREFIX,), dtype="int32")
+    limit = Input(name="max_gen_tokens", shape=(), dtype="int64", minimum=1, maximum=MAX_NEW)
+    audio = encode(Cast(mel, "bf16"))
+    limit = Minimum(limit, Sub(Dim(audio, 0), PREFIX))
+    delay = Cast(Sinusoidal(Reshape(Constant(6), (1,)), dim=3072), "bf16")
+    scales = [modulation(delay, f"{TEXT}.layers.{i}.ada_rms_norm") for i in range(DECODER_LAYERS)]
+    shape = (CAPACITY, 8, 128)
+    keys = [Cache(name=f"{i}.key", shape=shape, dtype="bf16", mode="append", axis=0) for i in range(DECODER_LAYERS)]
+    values = [Cache(name=f"{i}.value", shape=shape, dtype="bf16", mode="append", axis=0) for i in range(DECODER_LAYERS)]
+    for cache in (*keys, *values):
+        cache.assign(Broadcast(Constant(0.0, dtype="bf16"), (0, 8, 128)))
+
+    def decode(state: tuple[Tensor, ...]) -> tuple[Tensor, ...]:
+        index, previous, output, _ = state
+        prefill = Compare(index, 0, predicate="eq")
+        position = Select(prefill, 0, Add(index, PREFIX - 1))
+        ids = If(
+            prefill,
+            then_branch=lambda: (tokens,),
+            else_branch=lambda: (Reshape(previous, (1,)),),
+        )[0]
+        positions = Add(Iota(Dim(ids, 0)), position)
+        x = Add(Cast(Embedding(ids, EMBEDDING), "bf16"), Take(audio, positions, rank=2))
+        for i in range(DECODER_LAYERS):
+            name = f"{TEXT}.layers.{i}"
+            y = norm(x, f"{name}.input_layernorm")
+            x = Add(x, attention(y, positions, f"{name}.self_attn", (keys[i], values[i])))
+            y = Mul(norm(x, f"{name}.post_attention_layernorm"), scales[i])
+            x = Add(x, mlp(y, f"{name}.mlp"))
+        x = norm(Slice(x, axis=0, start=-1, rank=2), f"{TEXT}.norm")
+        logits = Reshape(Linear(x, EMBEDDING), (131072,))
+        token = Greedy(logits)
+        output = Scatter(output, indices=Reshape(index, (1,)), values=token)
+        return Add(index, 1), token, output, Compare(token, 2, predicate="eq")
+
+    output = Broadcast(Constant(0, dtype="int32"), (MAX_NEW,))
+    result = While(
+        (Constant(0), Constant(0, dtype="int32"), output, Constant(False)),
+        condition=lambda s: Select(Compare(s[0], limit, predicate="lt"), Compare(s[3], False, predicate="eq"), False),
+        body=decode,
+    )
+    Output(Slice(result[2], axis=0, stop=result[0], rank=1), name="tokens")
