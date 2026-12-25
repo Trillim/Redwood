@@ -10,6 +10,19 @@ import pytest
 from redwood.compiler.bench.profiler.cli import _bench
 
 
+def test_plan_counts_loop_condition_and_body_once(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    model = Path(__file__).parent / "fixtures" / "token_model.rdl"
+    _bench(["plan", str(model), "--backend", "scalar"])
+    plan = json.loads(capsys.readouterr().out)
+    assert plan["top_level_loops"][0]["streams_tokens"]
+    assert plan["top_level_loops"][0]["maximum_iterations"] > 0
+    counts = plan["selected_kernels"]
+    assert counts["redwood_scalar_compare"] == 4
+    assert counts["redwood_scalar_add"] == 1
+
+
 def test_replay_separates_cache_snapshots_and_compares_matching_shapes(
     compile_rdl: Callable[[str], Path],
     tmp_path: Path,

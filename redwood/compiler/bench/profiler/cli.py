@@ -9,9 +9,11 @@ from argparse import SUPPRESS, ArgumentParser
 from collections import Counter
 from contextlib import redirect_stdout
 from dataclasses import asdict
+from itertools import pairwise
 from multiprocessing.connection import Connection
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from time import perf_counter_ns
 
 from .... import _VERSION_ROOT
 from ...toolchain import _host_backend
@@ -57,6 +59,14 @@ def _parse(arguments: list[str]) -> _Request:
         "--reference",
         metavar="SCALAR.c",
         help="check against a local scalar implementation",
+    )
+    parser.add_argument(
+        "--permute",
+        metavar="NAME=AXES",
+        dest="permutations",
+        action="append",
+        default=[],
+        help="view an input with reordered axes, e.g. x=2,0,1 for HWC storage read as CHW",
     )
     parser.add_argument(
         "--fixture",
@@ -195,6 +205,9 @@ def _call_sites(program: object) -> Counter[str]:
         name = program.get("kernel")
         if program.get("op") == "call" and isinstance(name, str):
             counts[name] += 1
+        elif program.get("op") == "while":
+            counts.update(_call_sites(program["condition"]))
+            counts.update(_call_sites(program["body"]))
         elif "branches" in program:
             counts.update(_call_sites(program["branches"]))
         elif "program" in program:
@@ -227,8 +240,14 @@ def _plan(arguments: list[str]) -> None:
         parser.error("duplicate checkpoint name")
     request = _CompileRequest.model_validate({**args, "checkpoints": dict(checkpoints)})
     size = _DryRun()
+    phases: list[tuple[str, int]] = []
+
+    def started(stage: str) -> None:
+        phases.append((stage, perf_counter_ns()))
+
     with redirect_stdout(sys.stderr):
-        manifest = _compile_model(request, dry_run=size)
+        manifest = _compile_model(request, dry_run=size, progress=started)
+    started("")
     _write(
         {
             "backend": manifest.backend,
@@ -236,6 +255,18 @@ def _plan(arguments: list[str]) -> None:
             "cache_bytes": manifest.cache_size,
             "weight_bytes": size.weights,
             "constant_bytes": size.constants,
+            "top_level_loops": [
+                {
+                    "maximum_iterations": op["maximum_iterations"],
+                    "streams_tokens": bool(op.get("token_stream")),
+                }
+                for op in manifest.program
+                if op["op"] == "while"
+            ],
+            "planning_ms": {
+                name: (end - start) / 1e6
+                for (name, start), (_, end) in pairwise(phases)
+            },
             "selected_kernels": dict(_call_sites(manifest.program).most_common()),
         },
         output,

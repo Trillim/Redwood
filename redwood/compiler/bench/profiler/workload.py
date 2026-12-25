@@ -9,7 +9,7 @@ from pathlib import Path
 import numpy as np
 from pydantic import JsonValue
 
-from ....rdl import Construct, Gelu, Silu
+from ....rdl import Construct, Gelu, Permute, Silu
 from ....rdl.core import Graph, Input, Output, Tensor
 from ...artifacts.expressions import _byte_size
 from ...artifacts.parameters import _requirements
@@ -96,16 +96,28 @@ def _workload(
     random_bits: tuple[str, ...] = (),
     ranges: tuple[str, ...] = (),
     arrays: tuple[str, ...] = (),
+    permutations: tuple[str, ...] = (),
 ) -> _Workload:
     if kernel.capabilities & ~env.features[kernel.backend]:
         raise ValueError(f"{kernel.name} needs unavailable hardware or libraries")
     if inputs.keys() & attrs.keys():
         raise ValueError("attributes cannot replace tensor inputs")
     with Graph() as graph:
-        tensors = {
+        storage = {
             name: Input(name=name, shape=item.shape, dtype=item.dtype)
             for name, item in inputs.items()
         }
+        tensors = storage.copy()
+        for spec in permutations:
+            name, _, order = spec.partition("=")
+            if name not in storage or tensors[name] is not storage[name]:
+                raise ValueError(f"expected a distinct --permute input, got {name!r}")
+            axes = tuple(int(axis) for axis in order.split(","))
+            if sorted(axes) != list(range(len(inputs[name].shape))):
+                raise ValueError(f"--permute needs every axis once, got {spec!r}")
+            if name in kernel.packings:
+                raise ValueError(f"cannot permute packed input {name!r}")
+            tensors[name] = Permute(storage[name], axes)
         kwargs: dict[str, object] = {
             name: tuple(value) if isinstance(value, list) else value
             for name, value in attrs.items()
@@ -243,7 +255,7 @@ def _workload(
             raise ValueError(f"--random-bits requires an unsigned input, got {name!r}")
         spec = inputs[name]
         size = _byte_size(spec.dtype, spec.shape)
-        fixtures[tensors[name], "canonical"] = fixture.rng.bytes(size)
+        fixtures[storage[name], "canonical"] = fixture.rng.bytes(size)
     for item in ranges:
         name, _, bounds = item.partition("=")
         low, _, high = bounds.partition(":")
@@ -256,7 +268,7 @@ def _workload(
             raise ValueError(
                 f"--range requires NAME=LOW:HIGH for an integer input, got {item!r}"
             )
-        key = (tensors[name], "canonical")
+        key = (storage[name], "canonical")
         if key in fixtures:
             raise ValueError(f"multiple fixtures for {name!r}")
         spec = inputs[name]
@@ -268,7 +280,7 @@ def _workload(
         name, _, path = item.partition("=")
         if name not in inputs or not path.endswith(".npy"):
             raise ValueError(f"--fixture requires NAME=PATH.npy, got {item!r}")
-        key = (tensors[name], "canonical")
+        key = (storage[name], "canonical")
         if key in fixtures:
             raise ValueError(f"multiple fixtures for {name!r}")
         spec = inputs[name]

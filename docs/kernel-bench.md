@@ -22,7 +22,7 @@ During model development, inspect the kernel list before writing a bundle.
 redwood bench plan model.rdl weights=./checkpoint --backend metal --max-input-size 512
 ```
 
-This uses the compiler's dry run at depth `none`. It reads checkpoint metadata and reports the planned arena, cache, weight and constant sizes in bytes and the number of call sites per kernel in `selected_kernels`. Counts include every branch, so you can spot partial fusion across repeated layers. Use the checkpoint names from your model. A kernel in a conditional branch may only run for certain inputs. Other compile depths can select different kernels. Verify the executed calls on a real replay.
+This uses the compiler's dry run at depth `none`. It reads checkpoint metadata and reports the planned arena, cache, weight and constant sizes in bytes and the number of call sites per kernel in `selected_kernels`. Counts include every branch and each loop condition and body once, regardless of the number of iterations. Check `top_level_loops` for the iteration bounds and whether the compiler recognized a token stream for `bench model --stream`. The `planning_ms` object times each dry-run phase. It excludes queue wait, weight writes and inference. Use the checkpoint names from your model. A kernel in a conditional branch may only run for certain inputs. Other compile depths can select different kernels. Verify the executed calls on a real replay.
 
 For an ordinary compiled bundle, save the tensors you pass to `Runtime.run` with `numpy.savez("step.npz", **inputs)`. Use one file per request. Archive names, shapes and dtypes must match the model inputs. Pickle and object arrays are disabled.
 
@@ -145,6 +145,8 @@ redwood bench block_attention.c q=Mx16x256 k=Lx2x256 v=Lx2x256 scores=MxB \
 Use a source supporting those lengths. This timing example assumes separate correctness checks.
 
 The CLI traces the chosen pattern to infer output shapes and binds the native kernel directly. It supports concrete, contiguous inputs and infers physical pointer order from metadata. Stateful patterns, model-specific input distributions and noncontiguous views need model-level checks. Run only trusted kernels. The subprocess isolates crashes and applies a timeout but executes native code and Python metadata.
+
+Use `--permute x=2,0,1` with `x=56x56x96` to benchmark a convolution that reads channels-last storage as a logical `96x56x56` tensor. The shape and any fixture describe the physical input. Bench applies the RDL view before binding the kernel and its reference. The kernel receives the original bytes, with no timed transpose. Repeat the option for other inputs.
 
 For packed unsigned inputs, use `--random-bits weight` to exercise all bits in each word. For indices, use e.g. `--range ids=0:256` to sample integers from 0 through 255. Repeat either option for other inputs. Keep the seed fixed between revisions.
 
