@@ -211,6 +211,7 @@ def _run(req: _Request, directory: Path) -> _Report:
             random_bits=req.random_bits,
             ranges=req.ranges,
             arrays=req.fixtures,
+            permutations=req.permutations,
         )
         if prior:
             original = _workload(
@@ -224,6 +225,7 @@ def _run(req: _Request, directory: Path) -> _Report:
                 random_bits=req.random_bits,
                 ranges=req.ranges,
                 arrays=req.fixtures,
+                permutations=req.permutations,
             ).target
             if (
                 original.inputs != job.target.inputs

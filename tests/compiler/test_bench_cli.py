@@ -208,3 +208,30 @@ def test_linked_dimensions_stay_paired_across_a_query_sweep() -> None:
         _cases(args, req.sweep, ("L=4096,B=1024", "L=31415"))
     with pytest.raises(ValueError, match="unique"):
         _cases(args, req.sweep, ("M=3,L=4096,B=1024",))
+
+
+def test_permuted_fixture_keeps_physical_bytes_and_binds_logical_strides(
+    scalar_kernels: tuple[_Kernel, ...], tmp_path: Path
+) -> None:
+    add = next(k for k in scalar_kernels if k.name == "redwood_scalar_add")
+    env = _Environment({}, {"scalar": 0}, scalar_kernels)
+    inputs = _cases(["a=2x3x4", "b=4x2x3"], None)[0]
+    path = tmp_path / "hwc.npy"
+    data = np.arange(24, dtype=np.float32).reshape(2, 3, 4)
+    np.save(path, data)
+    job = _workload(
+        env,
+        add,
+        inputs,
+        {},
+        1,
+        0,
+        check=False,
+        arrays=(f"a={path}",),
+        permutations=("a=2,0,1",),
+    )
+    assert job.target.inputs[0] == data.tobytes()
+    assert job.target.outputs[0].shape == (4, 2, 3)
+    assert job.target.parameters["a_strides"] == (1, 12, 4)
+    with pytest.raises(ValueError, match="every axis"):
+        _workload(env, add, inputs, {}, 1, 0, check=False, permutations=("a=2,2,0",))

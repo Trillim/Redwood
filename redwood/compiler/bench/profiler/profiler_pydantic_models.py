@@ -50,6 +50,7 @@ class _Request(BaseModel):
     random_bits: tuple[str, ...]
     ranges: tuple[str, ...]
     fixtures: tuple[str, ...] = ()
+    permutations: tuple[str, ...] = ()
     parity: str | None = None
     threads: int | None = Field(ge=1, le=1024)
     seed: int = Field(ge=0)
@@ -75,6 +76,7 @@ class _Request(BaseModel):
             or self.random_bits
             or self.ranges
             or self.fixtures
+            or self.permutations
         ):
             raise ValueError("comparison and fixture options require a kernel")
         if self.reference:
