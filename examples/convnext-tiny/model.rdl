@@ -1,0 +1,54 @@
+from redwood.rdl import *
+
+W = Model("checkpoint")
+
+
+def normalize(x: Tensor, name: str, eps: float = 1e-6) -> Tensor:
+    return LayerNorm(x, weight=W[f"{name}.weight"], bias=W[f"{name}.bias"], eps=eps)
+
+
+def project(x: Tensor, name: str) -> Tensor:
+    return Linear(x, W[f"{name}.weight"], bias=W[f"{name}.bias"])
+
+
+def patches(x: Tensor, name: str, side: int, stride: int) -> Tensor:
+    # Non-overlapping convolution is a linear projection of flattened CHW patches.
+    tiles = Reshape(x, (side, stride, side, stride, -1))
+    tiles = Reshape(Permute(tiles, (0, 2, 4, 1, 3)), (side, side, -1))
+    weight = Constant(W[f"{name}.weight"])
+    return Linear(x=tiles, weight=Reshape(weight, (Dim(weight, 0), -1)), bias=W[f"{name}.bias"])
+
+
+def depthwise(x: Tensor, name: str, channels: int) -> Tensor:
+    y = Conv(
+        Permute(x, (2, 0, 1)),
+        W[f"{name}.weight"],
+        bias=W[f"{name}.bias"],
+        kernel=(7, 7),
+        padding=3,
+        groups=channels,
+    )
+    # Materialize contiguous channel rows for the fused LayerNorm kernel.
+    return Reshape(Reshape(Permute(y, (1, 2, 0)), (-1,)), (Dim(y, 1), Dim(y, 2), channels))
+
+
+with Graph() as graph:
+    pixels = Input(name="pixel_values", shape=(3, 224, 224), dtype="fp32")
+    x = patches(Permute(pixels, (1, 2, 0)), "convnext.embeddings.patch_embeddings", 56, 4)
+    x = normalize(x, "convnext.embeddings.layernorm")
+
+    for stage, (channels, depth) in enumerate(((96, 3), (192, 3), (384, 9), (768, 3))):
+        root = f"convnext.encoder.stages.{stage}"
+        if stage:
+            x = normalize(x, f"{root}.downsampling_layer.0")
+            x = patches(x, f"{root}.downsampling_layer.1", 56 >> stage, 2)
+        for i in range(depth):
+            name = f"{root}.layers.{i}"
+            y = depthwise(x, f"{name}.dwconv", channels)
+            y = normalize(y, f"{name}.layernorm")
+            y = Gelu(project(y, f"{name}.pwconv1"))
+            y = project(y, f"{name}.pwconv2")
+            x = Add(x, Mul(y, Constant(W[f"{name}.layer_scale_parameter"])))
+
+    pooled = normalize(Mean(x, axes=(0, 1)), "convnext.layernorm", eps=1e-12)
+    Output(project(pooled, "classifier"), name="logits")

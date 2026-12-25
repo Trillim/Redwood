@@ -1385,6 +1385,52 @@ static RedwoodStatus convolve_batch(void *opaque, size_t batch, size_t worker) {
     return REDWOOD_OK;
 }
 
+// Keep eight neighboring input channels together across the full window.
+static RedwoodStatus depthwise_image(void *opaque, size_t block, size_t worker) {
+    (void)worker;
+    const Task *task = opaque;
+    const Parameters *p = task->p;
+    const size_t height = p->input_shape[0], width = p->input_shape[1], channel = block * 8;
+    const float *input = (const float *)task->input + channel;
+    const float *weight = (const float *)task->weight + channel * 49;
+    const float *bias = (const float *)task->bias + channel;
+    float *output = (float *)task->output + channel * task->output_volume;
+    float taps[49][8];
+    for (size_t i = 0; i < 8; ++i) {
+        for (size_t k = 0; k < 49; ++k) {
+            taps[k][i] = weight[i * 49 + k];
+        }
+    }
+    for (size_t y = 0; y < height; ++y) {
+        size_t top = y < 3 ? 3 - y : 0;
+        size_t bottom = height - y < 4 ? height - y + 3 : 7;
+        for (size_t x = 0; x < width; ++x) {
+            if (!(x % 128) && task->context->is_cancelled(task->context->cancellation_context)) {
+                return REDWOOD_CANCELLED;
+            }
+            size_t left = x < 3 ? 3 - x : 0;
+            size_t right = width - x < 4 ? width - x + 3 : 7;
+            float32x4_t a = vdupq_n_f32(0), b = vdupq_n_f32(0);
+            for (size_t j = top; j < bottom; ++j) {
+                const float *row = input + (y + j - 3) * p->input_strides[0];
+                for (size_t i = left; i < right; ++i) {
+                    const float *pixel = row + (x + i - 3) * p->input_strides[1];
+                    const float *w = taps[j * 7 + i];
+                    a = vfmaq_f32(a, vld1q_f32(pixel), vld1q_f32(w));
+                    b = vfmaq_f32(b, vld1q_f32(pixel + 4), vld1q_f32(w + 4));
+                }
+            }
+            float values[8];
+            vst1q_f32(values, vaddq_f32(a, vld1q_f32(bias)));
+            vst1q_f32(values + 4, vaddq_f32(b, vld1q_f32(bias + 4)));
+            for (size_t i = 0; i < 8; ++i) {
+                output[i * task->output_volume + y * width + x] = values[i];
+            }
+        }
+    }
+    return REDWOOD_OK;
+}
+
 static RedwoodStatus depthwise_short(void *opaque, size_t tile, size_t worker) {
     const Task *task = opaque;
     const Parameters *p = task->p;
@@ -1581,6 +1627,18 @@ REDWOOD_KERNEL RedwoodStatus redwood_neon_conv_nd_bias(void *const *outputs, con
             task.spatial_contiguous = false;
         }
         spacing *= p->input_shape[axis];
+    }
+    if (p->dimensions == 2 && p->groups == p->channels && p->outputs == p->channels &&
+        p->input_dtype == REDWOOD_FP32 && p->weight_dtype == REDWOOD_FP32 &&
+        p->output_dtype == REDWOOD_FP32 && p->bias_dtype == REDWOOD_FP32 &&
+        p->kernel[0] == 7 && p->kernel[1] == 7 &&
+        p->stride[0] == 1 && p->stride[1] == 1 && p->padding[0] == 3 && p->padding[1] == 3 &&
+        p->dilation[0] == 1 && p->dilation[1] == 1 && p->channel_stride == 1 &&
+        p->channels % 8 == 0 && task.output_contiguous &&
+        ((uintptr_t)task.input | (uintptr_t)task.output | (uintptr_t)task.weight |
+         (uintptr_t)task.bias) % sizeof(float) == 0) {
+        return context->thread_pool->run(context->thread_pool->context,
+            p->channels / 8, depthwise_image, &task);
     }
     if (p->dimensions == 1 && p->groups == p->channels && p->outputs == p->channels &&
         task.output_contiguous && p->input_dtype == REDWOOD_FP32 && p->output_dtype == REDWOOD_FP32 &&

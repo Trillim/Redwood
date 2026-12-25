@@ -83,6 +83,29 @@ kernel void direct(
     store(y, bias, p, channel, pos, result);
 }
 
+// Adjacent threads read neighboring channels of the same pixel.
+kernel void depthwise_image(
+    device const float *x [[buffer(0)]], device const float *w [[buffer(1)]],
+    device float *y [[buffer(2)]], constant Layout &p [[buffer(3)]],
+    device const float *bias [[buffer(4)]], uint3 id [[thread_position_in_grid]]
+) {
+    uint c = id.x;
+    float sum = 0;
+    for (uint j = 0; j < 7; ++j) {
+        uint row = id.z + j - 3;
+        if (row >= p.input[0]) continue;
+        for (uint i = 0; i < 7; ++i) {
+            uint col = id.y + i - 3;
+            if (col < p.input[1]) {
+                uint src = row * p.spacing[0] + col * p.spacing[1] + c;
+                sum = fma(x[src], w[c * 49 + j * 7 + i], sum);
+            }
+        }
+    }
+    uint pos = id.z * p.input[1] + id.y;
+    y[p.channels_last ? pos * p.channels + c : c * p.positions + pos] = sum + bias[c];
+}
+
 // Read channels together from time-major inputs, then transpose the tile for contiguous writes.
 kernel void depthwise(
     device const uchar *x [[buffer(0)]], device const uchar *w [[buffer(1)]],
@@ -257,6 +280,15 @@ REDWOOD_KERNEL RedwoodStatus redwood_metal_conv_nd_bias(
     const RedwoodMetalBinding bindings[] = {
         {inputs[0], 0}, {inputs[1], 0}, {outputs[0], 0}, {&layout, sizeof(layout)}, {inputs[2], 0}
     };
+    if (layout.rank == 2 && layout.in_group == 1 && layout.out_group == 1 &&
+        layout.channel_stride == 1 && layout.window[0] == 7 && layout.window[1] == 7 &&
+        layout.stride[0] == 1 && layout.stride[1] == 1 && layout.padding[0] == 3 &&
+        layout.padding[1] == 3 && layout.dilation[0] == 1 && layout.dilation[1] == 1 &&
+        p->input_dtype == REDWOOD_FP32 && p->weight_dtype == REDWOOD_FP32 &&
+        p->bias_dtype == REDWOOD_FP32 && p->output_dtype == REDWOOD_FP32) {
+        const RedwoodMetalGrid grid = {{p->outputs, layout.input[1], layout.input[0]}, {32, 4, 1}};
+        return REDWOOD_METAL_DISPATCH(context, redwood_metal_conv_nd_bias, "depthwise_image", bindings, grid);
+    }
     if (layout.rank == 1 && layout.in_group == 1 && layout.out_group == 1 &&
         layout.channel_stride == 1 && !layout.channels_last && layout.positions >= 16) {
         const RedwoodMetalGrid grid = {
