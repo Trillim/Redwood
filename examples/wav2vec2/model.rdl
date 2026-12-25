@@ -16,26 +16,26 @@ def norm(x: Tensor, name: str) -> Tensor:
 
 
 def features(x: Tensor) -> Tensor:
-    x = Reshape(x, (1, -1))
-    # A zero bias lets Conv keep channels contiguous for normalization and GELU.
+    # Project overlapping ten-sample windows directly into channel-major features.
+    prefix = "wav2vec2.feature_extractor.conv_layers"
+    starts = Iota(Sub(Dim(x, 0), 9), step=5)
+    indices = Add(Reshape(Iota(10), (10, 1)), starts)
+    windows = Gather(x, indices=Reshape(indices, (10, -1, 1)))
+    weight = Reshape(Constant(W[f"{prefix}.0.conv.weight"]), (512, 10))
+    x = Matmul(weight, windows)
+    x = GroupNorm(
+        x,
+        groups=512,
+        rank=2,
+        weight=W[f"{prefix}.0.layer_norm.weight"],
+        bias=W[f"{prefix}.0.layer_norm.bias"],
+    )
+    x = Gelu(x)
+
+    # A shared zero bias keeps the remaining convolution outputs contiguous.
     bias = W["wav2vec2.feature_extractor.zero_bias"]
-    for i, kernel in enumerate((10, 3, 3, 3, 3, 2, 2)):
-        name = f"wav2vec2.feature_extractor.conv_layers.{i}"
-        x = Conv(
-            x,
-            W[f"{name}.conv.weight"],
-            kernel=(kernel,),
-            bias=bias,
-            stride=5 if i == 0 else 2,
-        )
-        if i == 0:
-            x = GroupNorm(
-                x,
-                groups=512,
-                rank=2,
-                weight=W[f"{name}.layer_norm.weight"],
-                bias=W[f"{name}.layer_norm.bias"],
-            )
+    for i, kernel in enumerate((3, 3, 3, 3, 2, 2), start=1):
+        x = Conv(x, W[f"{prefix}.{i}.conv.weight"], kernel=(kernel,), bias=bias, stride=2)
         x = Gelu(x)
     x = norm(Permute(x, (1, 0)), "wav2vec2.feature_projection.layer_norm")
     return linear(x, "wav2vec2.feature_projection.projection")
