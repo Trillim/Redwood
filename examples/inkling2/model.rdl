@@ -1,0 +1,308 @@
+from redwood.rdl import *
+
+W = Model("checkpoint")
+processing = {"assets": {"tokenizer": W.root}}
+ROOT = "model.llm"
+WIDTH, INNER, ROUTES = 2304, 1152, 8
+HEADS, KV, DIM, WINDOW = 24, 8, 128, 1024
+VOCAB, EOS = 200058, 200006
+MAX_PROMPT, MAX_NEW, CHUNK = 32768, 512, 64
+CAPACITY = MAX_PROMPT + MAX_NEW
+VISITS = (*range(6), *range(6, 18), *range(6, 18), *range(6, 18), *range(18, 24))
+
+
+@Construct
+def RoutedLookup(
+    x: Tensor,
+    indices: Tensor,
+    codes: Tensor,
+    scales: Tensor,
+    values: Tensor,
+    factors: Tensor,
+) -> Tensor:
+    tokens, routes = Dim(indices, 0), Dim(indices, 1)
+    rows, groups = Dim(codes, 1), Dim(scales, 2)
+    selected = Gather(codes, indices=indices)
+    scale_ids = Gather(scales, indices=indices)
+    decoded = Gather(values, indices=Reshape(Cast(selected, "int64"), (-1, 1)))
+    scale = Gather(factors, indices=Reshape(Cast(scale_ids, "int64"), (-1, 1)))
+    blocks = Reshape(decoded, (tokens, routes, rows, groups, -1))
+    scaled = Mul(blocks, Reshape(scale, (tokens, routes, rows, groups, 1)))
+    weights = Reshape(scaled, (tokens, routes, rows, Dim(x, 3)))
+    return Matmul(x, Permute(weights, (0, 1, 3, 2)))
+
+
+def project(x: Tensor, indices: Tensor, name: str, nvfp4: bool) -> Tensor:
+    result = RoutedLookup(
+        x,
+        indices,
+        Constant(W[name]),
+        Constant(W[name + "_scale"]),
+        Constant(W["e2m1" if nvfp4 else "e4m3"]),
+        Constant(W["e4m3" if nvfp4 else "e8m0"]),
+    )
+    result = Reshape(result, (Dim(x, 0), ROUTES, WIDTH))
+    if nvfp4:
+        outer = Div(Constant(W[name + "_amax"]), Constant(W[name + "_outer_scale_denominator"]))
+        result = Mul(result, Reshape(Gather(outer, indices=indices), (-1, ROUTES, 1)))
+    return Cast(result, "bf16")
+
+
+def softcap(x: Tensor, cap: float) -> Tensor:
+    return Mul(Tanh(Div(x, cap)), cap)
+
+
+def moe(x: Tensor, name: str, nvfp4: bool) -> Tensor:
+    scores = Sigmoid(Linear(Cast(x, "fp32"), W[name + ".gate.weight"]))
+    _, selected = TopK(Add(scores, Constant(W[name + ".gate.bias"])), k=ROUTES, rank=2)
+    indices = Reshape(selected, (Dim(x, 0), ROUTES, 1))
+    positions = Mul(Iota(Dim(x, 0)), Dim(scores, 1))
+    offsets = Add(selected, Reshape(positions, (-1, 1)))
+    weights = Gather(Reshape(scores, (-1,)), indices=Reshape(offsets, (-1, ROUTES, 1)))
+    weights = Div(weights, Add(Sum(weights, axes=(1,), keepdims=True), 1e-20))
+    weights = Reshape(Mul(weights, 8.0), (-1, ROUTES, 1))
+    fused = project(Reshape(x, (Dim(x, 0), 1, 1, WIDTH)), indices, name + ".experts.w13_weight", nvfp4)
+    # Even rows hold gates, odd rows hold up projections.
+    gate = Cast(Slice(fused, axis=2, start=0, step=2, rank=3), "fp32")
+    up = Cast(Slice(fused, axis=2, start=1, step=2, rank=3), "fp32")
+    hidden = Mul(Mul(softcap(gate, 4.0), Sigmoid(gate)), softcap(up, 25.0))
+    hidden = Reshape(Cast(hidden, "bf16"), (Dim(x, 0), ROUTES, 1, INNER))
+    out = project(hidden, indices, name + ".experts.w2_weight", nvfp4)
+    return Cast(Sum(Mul(weights, out), axes=(1,)), "bf16")
+
+
+def short_conv(x: Tensor, name: str, state: Cache, channels: int) -> Tensor:
+    filtered = CausalConv(x, W[name + ".weight"], kernel=4, state=state, groups=channels)
+    return Cast(Mul(Add(Cast(x, "fp32"), filtered), 5 ** -0.5), "bf16")
+
+
+def dynamic_conv(x: Tensor, source: Tensor, name: str, state: Cache) -> Tensor:
+    sequence = Concat((state.read(), Permute(x, (1, 0))), axis=1, rank=2)
+    state.assign(Slice(sequence, axis=1, start=-3, rank=2))
+    # Dynamic taps start at the current token and look back up to three tokens.
+    indices = Sub(Reshape(Add(Iota(Dim(x, 0)), 3), (-1, 1)), Iota(4))
+    windows = Gather(Permute(sequence, (1, 0)), indices=Reshape(indices, (-1, 4, 1)))
+    windows = Reshape(Cast(windows, "fp32"), (-1, 4, KV, DIM))
+    dynamic = Linear(source, W[name + ".weight_proj"])
+    dynamic = Permute(Reshape(dynamic, (-1, KV, 4, 1)), (0, 2, 1, 3))
+    static = Reshape(Constant(W[name + ".static_w"]), (4, KV, DIM))
+    taps = Add(Cast(dynamic, "fp32"), static)
+    filtered = Sum(Mul(windows, taps), axes=(1,))
+    return Cast(Div(Add(x, Reshape(filtered, (-1, KV * DIM))), 3.0), "bf16")
+
+
+def clip_heads(x: Tensor, limit: float, scale: str | None = None) -> Tensor:
+    x = Cast(x, "fp32")
+    if scale is not None:
+        x = Mul(x, Constant(W[scale]))
+    length = Sqrt(Sum(Mul(x, x), axes=(-1,), keepdims=True))
+    factor = Minimum(Div(Constant(limit), Add(length, 1e-6)), 1.0)
+    return Cast(Mul(x, factor), "bf16")
+
+
+def local_kv(cache: Cache, chunk: Tensor) -> Tensor:
+    previous = cache.read()
+    offset, count = Dim(previous, 0), Dim(chunk, 0)
+    joined = FullLike(previous, shape=(Add(offset, count), KV, DIM))
+    joined = Scatter(joined, indices=Reshape(Iota(offset), (-1, 1)), values=previous)
+    # Keep the index count bounded by the chunk size as the cache grows.
+    indices = Reshape(Add(Iota(count), offset), (-1, 1))
+    joined = Scatter(joined, indices=indices, values=chunk)
+    cache.assign(Slice(joined, axis=0, start=1 - WINDOW, rank=3))
+    return joined
+
+
+def attention(q_in: Tensor, k_in: Tensor, v_in: Tensor, name: str, full: bool, visit: int) -> Tensor:
+    q = SplitHeads(Linear(q_in, W[name + ".wq_du.weight"]), heads=HEADS)
+    r = SplitHeads(Linear(q_in, W[name + ".wr_du.weight"]), heads=HEADS)
+    k = Linear(k_in, W[name + ".wk_dv.weight"])
+    v = Linear(v_in, W[name + ".wv_dv.weight"])
+    kc, vc, _, _ = conv[visit]
+    if full:
+        k = dynamic_conv(k, k_in, name + ".k_sconv", kc)
+        v = dynamic_conv(v, v_in, name + ".v_sconv", vc)
+    else:
+        k = short_conv(k, name + ".k_sconv", kc, KV * DIM)
+        v = short_conv(v, name + ".v_sconv", vc, KV * DIM)
+    q = clip_heads(q, 2 * DIM ** 0.5, name + ".q_l2_clip.scale")
+    r = clip_heads(r, 8.0, name + ".rel_l2_clip.scale")
+    k = clip_heads(SplitHeads(k, heads=KV), 2 * DIM ** 0.5)
+    v = RMSNorm(Cast(SplitHeads(v, heads=KV), "fp32"), dtype="bf16")
+    if full:
+        keys[visit].append(k)
+        values[visit].append(v)
+        k, v = keys[visit].read(), values[visit].read()
+    else:
+        k = local_kv(keys[visit], k)
+        v = local_kv(values[visit], v)
+    length, count = Dim(k, 0), Dim(q, 0)
+    position = Add(Iota(count), Sub(length, count))
+    if full:
+        ratio = Div(Cast(Add(position, 1), "fp32"), 8192.0)
+        scale = Reshape(Add(Mul(Log(Maximum(ratio, 1.0)), 0.1), 1.0), (-1, 1, 1))
+        q = Cast(Mul(q, scale), "bf16")
+        r = Cast(Mul(r, scale), "bf16")
+    distance = Sub(Reshape(position, (-1, 1)), Iota(length))
+    near = Compare(distance, WINDOW, predicate="lt")
+    causal = Compare(distance, 0, predicate="ge")
+    local = Select(near, causal, False)
+    rel = Matmul(r, Constant(W[name + ".rel_logits_proj.proj"]))
+    offsets = Add(distance, Reshape(Mul(Iota(count), WINDOW), (-1, 1)))
+    profiles = Reshape(Permute(rel, (0, 2, 1)), (-1, HEADS))
+    bias = Gather(profiles, indices=Reshape(offsets, (count, length, 1)), mask=local)
+    bias = Permute(bias, (2, 0, 1))
+    grouped = Permute(Reshape(q, (count, KV, HEADS // KV, DIM)), (1, 2, 0, 3))
+    kt = Reshape(Permute(k, (1, 2, 0)), (KV, 1, DIM, length))
+    scores = Reshape(Matmul(Cast(grouped, "fp32"), kt), (HEADS, count, length))
+    scores = Add(Mul(scores, DIM ** -0.5), bias)
+    scores = Select(causal if full else local, scores, float("-inf"))
+    sinks = Permute(Linear(q_in, W[name + ".attn_sink_proj.weight"]), (1, 0))
+    probs = Softmax(scores, sinks=Reshape(sinks, (HEADS, count, 1)))
+    probs = Reshape(probs, (KV, HEADS // KV, count, length))
+    vt = Reshape(Permute(v, (1, 0, 2)), (KV, 1, length, DIM))
+    context = Permute(Matmul(probs, vt), (2, 0, 1, 3))
+    gate = Linear(q_in, W[name + ".gate_attn.weight"])
+    gated = Mul(Reshape(context, (count, HEADS * DIM)), Sigmoid(Cast(gate, "fp32")))
+    return Linear(Cast(gated, "bf16"), W[name + ".wo_ud.weight"])
+
+
+def mix(bank: Tensor, query: Tensor) -> Tensor:
+    scores = Matmul(Reshape(query, (-1, WIDTH)), Permute(bank, (0, 2, 1)))
+    return Matmul(Softmax(Mul(scores, WIDTH ** -0.5)), bank)
+
+
+def residual(blocks: list[Tensor], x: Tensor, query: str) -> Tensor:
+    partial = RMSNorm(Cast(x, "fp32"))
+    bank = Stack((*blocks, partial), axis=1, rank=2)
+    return mix(bank, Constant(W[f"{ROOT}.attn_res.{query}"]))
+
+
+def controller(x: Tensor, message: Tensor, name: str) -> Tensor:
+    pair = Concat((RMSNorm(x), RMSNorm(message)), axis=1, rank=2)
+    hidden = Cast(Linear(Cast(pair, "bf16"), W[name + ".down_weight"]), "fp32")
+    forget = Tanh(Linear(hidden, W[name + ".forget_weight"]))
+    gain = Tanh(Linear(hidden, W[name + ".gain_weight"]))
+    return Add(Mul(Sub(Constant(1.0), forget), x), Mul(gain, message))
+
+
+def part(x: Tensor, index: int) -> Tensor:
+    return Take(x, Constant(index), axis=1, rank=3, index_rank=0)
+
+
+def forward(ids: Tensor) -> Tensor:
+    x = Embedding(ids, W[ROOT + ".embed.weight"])
+    x = RMSNorm(x, weight=W[ROOT + ".embed_norm.weight"], dtype="bf16")
+    blocks = []
+    bank = None
+    for visit, i in enumerate(VISITS):
+        name = f"{ROOT}.layers.{i}"
+        full = i % 6 == 5
+        if i == 6:
+            if visit == 6:
+                prelude, saved = x, blocks.copy()
+            else:
+                # Each pass restarts from the prelude. Only the previous core's
+                # two normalized residual blocks supply cross-pass messages.
+                bank = Stack((blocks[-1], RMSNorm(Cast(x, "fp32"))), axis=1, rank=2)
+                x, blocks = prelude, saved.copy()
+        messages = None
+        if bank is not None and i < 18:
+            offset = 2 * (i - 6)
+            queries = tuple(
+                Slice(Constant(W[f"{ROOT}.middle_cycle_cross_pass{suffix}_queries"]),
+                      axis=0, start=offset, stop=offset + 2, rank=2)
+                for suffix in ("", "_kv")
+            )
+            messages = mix(bank, Concat(queries, axis=0, rank=2))
+        mixed = residual(blocks, x, f"attn_queries.{i - 1}") if i else Reshape(x, (-1, 1, WIDTH))
+        inputs = []
+        for j, label in enumerate(("attn", "k", "v")):
+            if not full and j and messages is None:
+                inputs.append(inputs[0])
+                continue
+            value = part(mixed, j if full else 0)
+            if messages is not None:
+                message = part(messages, (0, 2, 3)[j])
+                value = controller(value, message, f"{name}.controllers.{label}")
+            norm = ("q_input_norm", "k_input_norm", "v_input_norm")[j] if full else "attn_norm"
+            inputs.append(RMSNorm(value, weight=W[f"{name}.{norm}.weight"], dtype="bf16"))
+        update = attention(*inputs, name + ".attn", full, visit)
+        update = short_conv(update, name + ".attn_sconv", conv[visit][2], WIDTH)
+        partial = Cast(update, "fp32")
+        if i % 6 == 0:
+            blocks.append(RMSNorm(Cast(x, "fp32")))
+        else:
+            partial = Add(partial, x)
+        hidden = part(residual(blocks, partial, f"mlp_queries.{i}"), 0)
+        if messages is not None:
+            hidden = controller(hidden, part(messages, 1), name + ".controllers.mlp")
+        hidden = RMSNorm(hidden, weight=W[name + ".mlp_norm.weight"], dtype="bf16")
+        hidden = moe(hidden, name + ".mlp", i < 20)
+        hidden = short_conv(hidden, name + ".mlp_sconv", conv[visit][3], WIDTH)
+        x = Cast(Add(partial, hidden), "bf16")
+    last = part(residual(blocks, x, "output_query"), 0)
+    return RMSNorm(Slice(last, axis=0, start=-1, rank=2), weight=W[ROOT + ".norm.weight"], dtype="bf16")
+
+
+def logits(hidden: Tensor) -> Tensor:
+    raw = Linear(Cast(hidden, "fp32"), W[ROOT + ".unembed.weight"])
+    return softcap(Slice(Reshape(raw, (-1,)), axis=0, stop=VOCAB, rank=1), 30.0)
+
+
+def kv_cache(visit: int, name: str) -> Cache:
+    full = VISITS[visit] % 6 == 5
+    # The first query in a chunk needs WINDOW - 1 keys before the chunk.
+    length = CAPACITY if full else WINDOW - 1
+    return Cache(name=f"{visit}.{name}", shape=(length, KV, DIM), dtype="bf16",
+                 mode="append", axis=0)
+
+
+with Graph() as graph:
+    tokens = Input(name="tokens", shape=(None,), dtype="int32", maximum_shape=(MAX_PROMPT,))
+    limit = Input(name="max_gen_tokens", shape=(), dtype="int64", minimum=1, maximum=MAX_NEW)
+    reset = Input(name="reset", shape=(), dtype="bool")
+    history = Cache(name="history", shape=(CAPACITY,), dtype="int32", mode="append", axis=0)
+    keys = [kv_cache(i, "key") for i in range(len(VISITS))]
+    values = [kv_cache(i, "value") for i in range(len(VISITS))]
+    conv = [
+        tuple(Cache(name=f"{i}.conv.{j}", shape=(width, 3), dtype="bf16")
+              for j, width in enumerate((KV * DIM, KV * DIM, WIDTH, WIDTH)))
+        for i in range(len(VISITS))
+    ]
+    # Convolution state forces rollback to restart. On a continuation,
+    # ReusePrefix keeps the entire retained suffix of each local cache.
+    caches = (*keys, *values, *(c for states in conv for c in states))
+    start = ReusePrefix(tokens, history, caches=caches, reset=reset)
+
+    def decode(state: tuple[Tensor, ...]) -> tuple[Tensor, ...]:
+        iteration, count, previous, output, _ = state
+        position = Add(start, Mul(iteration, CHUNK))
+        remaining = Sub(Dim(tokens, 0), position)
+        length = Clip(remaining, 1, CHUNK)
+        ids = If(
+            Compare(remaining, 0, predicate="gt"),
+            then_branch=lambda: (Take(tokens, Add(Iota(length), position)),),
+            else_branch=lambda: (Reshape(previous, (1,)),),
+        )[0]
+        history.append(ids)
+        hidden = forward(ids)
+        emit = Compare(remaining, CHUNK, predicate="le")
+        token = If(
+            emit,
+            then_branch=lambda: (Greedy(logits(hidden)),),
+            else_branch=lambda: (previous,),
+        )[0]
+        output = Scatter(output, indices=Reshape(count, (1,)), values=token)
+        done = Compare(token, EOS, predicate="eq")
+        return Add(iteration, 1), Add(count, Select(emit, 1, 0)), token, output, done
+
+    result = While(
+        (Constant(0), Constant(0), Constant(0, dtype="int32"), Broadcast(Constant(0, dtype="int32"), (MAX_NEW,)), Constant(False)),
+        condition=lambda s: Select(
+            Compare(s[0], MAX_NEW + (MAX_PROMPT - 1) // CHUNK, predicate="lt"),
+            Select(Compare(s[1], limit, predicate="lt"), Compare(s[4], False, predicate="eq"), False),
+            False,
+        ),
+        body=decode,
+    )
+    Output(Slice(result[3], axis=0, stop=result[1], rank=1), name="tokens")
