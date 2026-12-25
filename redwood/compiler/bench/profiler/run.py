@@ -108,6 +108,8 @@ def _run_case(
         target.timing["median_us"],
         roof,
     )
+    rates["traffic_source"] = "override" if req.traffic else "full_input_output_spans"
+    rates["flops_source"] = "override" if req.flops else "logical_rdl"
     profile = None
     if instrumented:
         profile, trace = _profile(
