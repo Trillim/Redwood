@@ -13,7 +13,7 @@ import numpy as np
 from numpy.typing import NDArray
 
 from .... import _VERSION, _VERSION_ROOT
-from ....runtime import Runtime
+from ....runtime import Runtime, TokenEvent
 from ...artifacts.artifact_pydantic_models import _ExecutableManifest
 from ...kernels.kernel_pydantic_models import _KernelIndex
 from .hardware import _device
@@ -181,6 +181,11 @@ def _measure_model(req: _ModelRequest) -> _ModelReport:
     previous: dict[tuple[tuple[str, tuple[int, ...]], ...], int] = {}
     runtime_open_ms = 0.0
     tokens_seen = 0
+    arrivals: list[int] = []
+
+    def record_token(_: TokenEvent) -> None:
+        arrivals.append(perf_counter_ns())
+
     selected = set(
         req.profile_steps if req.profile_steps is not None else range(len(req.inputs))
     )
@@ -192,6 +197,10 @@ def _measure_model(req: _ModelRequest) -> _ModelReport:
                 runtime_open_ms = (perf_counter_ns() - opened) / 1e6
             worker = runtime._backend
             manifest = worker.manifest
+            if req.stream and not any(
+                op.get("token_stream") for op in manifest.program
+            ):
+                raise ValueError("--stream requires an RDL loop that streams tokens")
             if req.probe_metal_weights and manifest.backend != "metal":
                 raise ValueError("--probe-metal-weights requires a Metal bundle")
             if not replay and req.save_outputs:
@@ -208,8 +217,11 @@ def _measure_model(req: _ModelRequest) -> _ModelReport:
                         )
                     count = tensor.shape[req.token_axis]
                     tokens_seen += count
+                arrivals.clear()
                 start = perf_counter_ns()
-                outputs = runtime.run(inputs)
+                outputs = runtime.run(
+                    inputs, on_token=record_token if req.stream else None
+                )
                 wall_ms = (perf_counter_ns() - start) / 1e6
                 if replay and i not in selected:
                     continue
@@ -241,10 +253,23 @@ def _measure_model(req: _ModelRequest) -> _ModelReport:
                             stats.host_copy_bytes,
                         )
                     )
+                    step = steps[-1]
+                    if req.stream:
+                        step.streamed_tokens = len(arrivals)
+                    if arrivals:
+                        step.first_token_ms = (arrivals[0] - start) / 1e6
+                        if arrivals[-1] > arrivals[0]:
+                            step.decode_tokens_per_second = (
+                                (len(arrivals) - 1) * 1e9 / (arrivals[-1] - arrivals[0])
+                            )
                     if req.token_input is not None:
-                        steps[-1].input_tokens_seen = tokens_seen
+                        step.input_tokens_seen = tokens_seen
+                        if step.first_token_ms:
+                            step.prompt_tokens_per_second = (
+                                1000 * count / step.first_token_ms
+                            )
                         if wall_ms:
-                            steps[-1].input_tokens_per_second = 1000 * count / wall_ms
+                            step.input_tokens_per_second = 1000 * count / wall_ms
                     continue
                 step = steps[i]
                 shape = tuple(sorted(step.input_shapes.items()))

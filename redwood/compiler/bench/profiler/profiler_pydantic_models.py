@@ -128,6 +128,7 @@ class _ModelRequest(BaseModel):
     output: _NewFile | None
     replace: tuple[FilePath, ...] = ()
     probe_metal_weights: bool = False
+    stream: bool = False
     token_input: str | None = Field(default=None, min_length=1)
     token_axis: int = Field(default=0, ge=0)
     timing_only: bool

@@ -259,6 +259,11 @@ def _bench(arguments: list[str]) -> None:
         parser.add_argument("inputs", nargs="+", type=Path, metavar="STEP.npz")
         parser.add_argument("--threads", type=int)
         parser.add_argument(
+            "--stream",
+            action="store_true",
+            help="measure first token and decode speed for an RDL generation loop",
+        )
+        parser.add_argument(
             "--token-input",
             metavar="NAME",
             help="count replayed input tokens along one axis of this tensor",
