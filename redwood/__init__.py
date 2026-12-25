@@ -42,6 +42,8 @@ def _main() -> None:
                 _bench(arguments[1:])
             except (OSError, ValueError, RuntimeError) as error:
                 print(f"Benchmark failed: {error}", file=_sys.stderr)
+                for note in getattr(error, "__notes__", ()):
+                    print(note, file=_sys.stderr)
                 raise SystemExit(1) from None
         elif arguments[0] == "compile":
             from .compiler.cli import _compile

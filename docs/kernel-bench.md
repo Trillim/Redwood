@@ -22,7 +22,7 @@ During model development, inspect the kernel list before writing a bundle.
 redwood bench plan model.rdl weights=./checkpoint --backend metal --max-input-size 512
 ```
 
-This uses the compiler's dry run at depth `none`. It reads checkpoint metadata and reports the planned arena, cache, weight and constant sizes in bytes and the number of call sites per kernel in `selected_kernels`. Counts include every branch and each loop condition and body once, regardless of the number of iterations. Check `top_level_loops` for the iteration bounds and whether the compiler recognized a token stream for `bench model --stream`. The `planning_ms` object times each dry-run phase. It excludes queue wait, weight writes and inference. Use the checkpoint names from your model. A kernel in a conditional branch may only run for certain inputs. Other compile depths can select different kernels. Verify the executed calls on a real replay.
+This uses the compiler's dry run at depth `none`. It reads checkpoint metadata and reports the planned arena, cache, weight and constant sizes in bytes and the number of call sites per kernel in `selected_kernels`. Counts include every branch and each loop condition and body once, regardless of the number of iterations. Check `top_level_loops` for the iteration bounds and whether the compiler recognized a token stream for `bench model --stream`. The `planning_ms` object times each dry-run phase. It excludes queue wait, weight writes and inference. Use the checkpoint names from your model. A kernel in a conditional branch may only run for certain inputs. Other compile depths can select different kernels. Verify the executed calls on a real replay. When selection fails, check stderr for the reasons each candidate was rejected.
 
 For an ordinary compiled bundle, save the tensors you pass to `Runtime.run` with `numpy.savez("step.npz", **inputs)`. Use one file per request. Archive names, shapes and dtypes must match the model inputs. Pickle and object arrays are disabled.
 
@@ -70,7 +70,7 @@ redwood bench model ./bundle steps/*.npz --timing-only --replace ./edited.c \
   --save-outputs candidate -o edited.json
 ```
 
-Use a trusted source file with the same symbol, capabilities, parameter schema, layouts, aliasing rules and memory requirements. Bench builds it for the bundle backend and uses a temporary manifest with links to the existing files. Creating symbolic links must be allowed. Repeat `--replace` for different kernels. The `replacements` field maps kernel names to source paths. Check the profiled steps to see whether the changed calls executed.
+Use a trusted source file with the same symbol, capabilities, parameter schema, layouts, aliasing rules and memory requirements. Bench builds it for the bundle backend and uses a temporary manifest with links to the existing files. For Arm and x86 bundles, pass scalar fallback sources as written. Bench applies the same backend prefix to `redwood_scalar_` symbols as the stock build. Creating symbolic links must be allowed. Repeat `--replace` for different kernels. The `replacements` field maps kernel names to source paths. Check the profiled steps to see whether the changed calls executed.
 
 The worker checks the native schema and buffer requirements. It cannot tell whether the math, pattern or binding changed. Check the candidate against scalar first and compare the saved outputs on identical inputs. Recompile when matching, binding or allocation changes, and confirm final results with a fresh build.
 

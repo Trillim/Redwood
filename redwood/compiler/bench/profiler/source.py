@@ -18,6 +18,14 @@ from ...toolchain import _compilers
 from .profiler_pydantic_models import _Request
 
 
+def _source_text(backend: _Backend, path: Path) -> str:
+    text = path.read_text()
+    # The stock build renames scalar fallbacks by path. Bench copies lose that path.
+    if backend in ("neon", "x86"):
+        return text.replace("redwood_scalar_", f"redwood_{backend}_scalar_")
+    return text
+
+
 def _build_source(backend: _Backend, path: Path, root: Path) -> Path:
     request = _KernelRequest(sources=(path,), backend=backend)
     source = request.sources[0]
@@ -25,7 +33,7 @@ def _build_source(backend: _Backend, path: Path, root: Path) -> Path:
     local = root / source.name
     local.write_text(
         "#define REDWOOD_BENCH_BEGIN(name) ((void)0)\n"
-        "#define REDWOOD_BENCH_END(name) ((void)0)\n" + source.read_text()
+        "#define REDWOOD_BENCH_END(name) ((void)0)\n" + _source_text(backend, source)
     )
     compilers = (("clang",),) if backend == "metal" else _compilers()
     toolchain = []
@@ -104,8 +112,10 @@ def _compile(
 
 def _instrument(req: _Request, name: str, directory: Path) -> Path:
     output = directory / "instrumented.so"
+    source = directory / "instrumented.c"
+    source.write_text(_source_text(req.backend, Path(req.target).expanduser()))
     _compile(
-        Path(req.target).expanduser().resolve(),
+        source,
         output,
         metal=name if req.backend == "metal" else None,
         profile=True,
