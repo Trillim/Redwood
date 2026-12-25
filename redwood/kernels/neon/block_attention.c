@@ -11,7 +11,7 @@ enum { ROWS = 48, LANES = 1024 / ROWS, TILE = 256, SEGMENT = 160 };
 static RedwoodStatus requirements(const void *parameters, size_t *inputs, size_t *outputs, size_t *scratch) {
     const Parameters *p = parameters;
     if (!p->kv_heads || !p->heads || p->heads > 1024 || p->heads % p->kv_heads ||
-        !p->keep || p->keep > 2048 || p->length > 32768 || p->queries > p->length ||
+        !p->keep || p->keep > 2048 || p->length > 131072 || p->queries > p->length ||
         p->queries != p->rows || p->values != p->length || p->blocks != (p->length + 3) / 4 ||
         (p->width != 64 && p->width != 128 && p->width != 256)) {
         return REDWOOD_ERROR;
@@ -25,8 +25,8 @@ static RedwoodStatus requirements(const void *parameters, size_t *inputs, size_t
     inputs[0] = span * sizeof(float);
     outputs[0] = (size_t)p->queries * p->heads * p->width * sizeof(float);
     inputs[1] = inputs[2] = (size_t)p->length * p->kv_heads * p->width * sizeof(float);
-    inputs[3] = p->rows * p->blocks * sizeof(float);
-    *scratch = (p->queries * p->blocks + LANES * ROWS * p->length) * sizeof(float);
+    inputs[3] = (size_t)p->rows * p->blocks * sizeof(float);
+    *scratch = ((size_t)p->queries * p->blocks + LANES * ROWS * p->length) * sizeof(float);
     return REDWOOD_OK;
 }
 
@@ -53,7 +53,8 @@ static RedwoodStatus select_blocks(void *data, size_t row, size_t worker) {
     size_t end = p->length - p->queries + row + 1, count = end / 4;
     const float *scores = task->scores + row * p->blocks;
     float *mask = task->mask + row * p->blocks;
-    uint32_t keys[8192];
+    /* Reuse this row's mask storage until the cutoff is known. */
+    uint32_t *keys = (uint32_t *)mask;
     size_t first = 0;
     for (size_t i = 0; i < count; ++i) {
         float x = scores[i];
@@ -434,7 +435,7 @@ REDWOOD_KERNEL RedwoodStatus redwood_neon_block_attention(
         return REDWOOD_OK;
     }
     Task task = {p, context, inputs[0], inputs[1], inputs[2], inputs[3], outputs[0],
-                 scratch, (float *)scratch + p->queries * p->blocks, LANES};
+                 scratch, (float *)scratch + (size_t)p->queries * p->blocks, LANES};
     const RedwoodThreadPool *pool = context->thread_pool;
     RedwoodStatus status = p->queries == 1 ? select_blocks(&task, 0, 0) :
         pool->run(pool->context, p->queries, select_blocks, &task);
@@ -531,7 +532,7 @@ REDWOOD_KERNEL const char *redwood_neon_block_attention_rdl(void) {
            "    if (len(q.shape) != 3 or len(k.shape) != 3 or len(scores.shape) != 2 or\n"
            "        k.shape[1:] != v.shape[1:] or q.shape[2] != k.shape[2] or\n"
            "        q.shape[2].value not in (64, 128, 256) or block != 4 or not 1 <= keep <= 2048 or\n"
-           "        k.maximum_shape[0] > 32768 or q.maximum_shape[0] > 32768):\n"
+           "        k.maximum_shape[0] > 131072 or q.maximum_shape[0] > 131072):\n"
            "        raise ValueError('expected four-token blocks and equal head widths')\n"
            "    strides = q.strides or _contiguous_strides(q.shape)\n"
            "    return dict(q_token=strides[0], q_head=strides[1], q_channel=strides[2], queries=q.shape[0], length=k.shape[0], heads=q.shape[1], kv_heads=k.shape[1],\n"

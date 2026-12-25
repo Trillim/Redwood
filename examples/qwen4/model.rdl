@@ -1,0 +1,553 @@
+from redwood.rdl import *
+
+W = Model("qwen")
+METAL = True
+CAPACITY = 131072
+CHUNK = 4096
+MAX_NEW = 512
+
+
+def unpack(weight, scales, biases):
+    powers = Stack(tuple(Constant(16**i) for i in range(8)), rank=0)
+    codes = Mod(FloorDiv(Reshape(Cast(weight, "int64"), (-1, 1)), powers), 16)
+    groups = Reshape(Cast(codes, "fp32"), (-1, 64))
+    return Add(
+        Mul(groups, Reshape(Cast(scales, "fp32"), (-1, 1))),
+        Reshape(Cast(biases, "fp32"), (-1, 1)),
+    )
+
+
+def pattern(x: Tensor, weight: Tensor, scales: Tensor, biases: Tensor):
+    matrix = Reshape(
+        unpack(weight, scales, biases), (Dim(weight, 0), Mul(Dim(weight, 1), 8))
+    )
+    return (Matmul(x, Permute(matrix, (1, 0))),)
+
+
+def routed_inner(
+    x: Tensor, weight: Tensor, scales: Tensor, biases: Tensor, indices: Tensor
+):
+    bank = Reshape(
+        unpack(weight, scales, biases),
+        (Dim(weight, 0), Dim(weight, 1), Mul(Dim(weight, 2), 8)),
+    )
+    selected = Gather(bank, indices=indices)
+    a = Reshape(x, (Dim(x, 0), Dim(x, 1), 1, Dim(x, 2)))
+    product = Matmul(a, Permute(selected, (0, 1, 3, 2)))
+    return (Reshape(product, (Dim(indices, 0), Dim(indices, 1), Dim(weight, 1))),)
+
+
+routed = Construct(routed_inner)
+
+
+def ple(x: Tensor, ids: Tensor) -> Tensor:
+    name = "model.layers.1.ple"
+    rows = embedding("ngram", Reshape(ids, (-1,)), 128)
+    features = Reshape(rows, (-1, 2048))
+    key = Reshape(linear(features, f"{name}.key_proj"), (-1, 4, 2048))
+    value = Reshape(linear(features, f"{name}.value_proj"), (-1, 1, 2048))
+    key = group_norm(key, f"{name}.norm_key")
+    query = group_norm(x, f"{name}.norm_query")
+    score = Div(Sum(Mul(key, query), axes=(-1,), keepdims=True), 2048**0.5)
+    magnitude = Sqrt(Maximum(Abs(score), 1e-6))
+    signed = Select(Compare(score, 0, predicate="lt"), Mul(magnitude, -1), magnitude)
+    gate = Select(Compare(score, 0, predicate="eq"), 0.0, signed)
+    gated = Mul(Sigmoid(gate), value)
+
+    state = ple_state
+    normalized = Reshape(group_norm(gated, f"{name}.norm_conv"), (-1, 8192))
+    sequence = Concat((state.read(), normalized), axis=0, rank=2)
+    state.assign(Slice(sequence, axis=0, start=-9, rank=2))
+    taps = Reshape(fp(f"{name}.conv1d.weight"), (8192, 1, 4))
+    y = Conv(Permute(sequence, (1, 0)), taps, kernel=(4,), dilation=3, groups=8192)
+    return Add(gated, Silu(Reshape(Permute(y, (1, 0)), (-1, 4, 2048))))
+
+
+def fp(name):
+    return Constant(Weight(f"{W.root}.{name}", dtype="fp32"))
+
+
+def raw(name):
+    return tuple(
+        Constant(W[f"{name}.{suffix}"]) for suffix in ("weight", "scales", "biases")
+    )
+
+
+def linear(x, name):
+    return pattern(x, *raw(name))[0]
+
+
+def embedding(name, ids, width):
+    indices = Reshape(Cast(ids, "int64"), (-1, 1))
+    selected = tuple(Gather(t, indices=indices) for t in raw(name))
+    return Reshape(unpack(*selected), (Dim(ids, 0), width))
+
+
+def group_norm(x, name):
+    y = RMSNorm(x)
+    return Mul(y, Reshape(fp(f"{name}.weight"), (1, 4, 2048)))
+
+
+@Construct
+def conv_silu(
+    x: Tensor, weight: Tensor, previous: Tensor, *, kernel: tuple, groups: int
+):
+    sequence = Concat((previous, Permute(x, (1, 0))), axis=1, rank=2)
+    y = Silu(Permute(Conv(sequence, weight, kernel=kernel, groups=groups), (1, 0)))
+    return y, Slice(sequence, axis=1, start=-(kernel[0] - 1), rank=2)
+
+
+@Construct
+def update_norm(x: Tensor, gate: Tensor, value: Tensor, weight: Tensor, *, eps: float):
+    residual = Add(x, Mul(gate, value))
+    return residual, Mul(RMSNorm(residual, eps=eps), weight)
+
+
+@Construct
+def split_gates(x: Tensor, *, split: int, scale: float, gain: float):
+    left = Slice(x, axis=1, stop=split, rank=2)
+    right = Slice(x, axis=1, start=split, rank=2)
+    return Silu(Mul(left, scale)), Mul(Sigmoid(Mul(right, scale)), gain)
+
+
+@Construct
+def mixed_projection(
+    x: Tensor, weight: Tensor, scales: Tensor, biases: Tensor, h: Tensor
+):
+    (high,) = pattern(x, weight, scales, biases)
+    gates = Reshape(high, (-1, 4, Dim(h, 2)))
+    return (Mean(Mul(h, Sigmoid(gates)), axes=(1,)),)
+
+
+def mixer(x, name, gate=None, update=None, final=False):
+    weight = Reshape(fp(f"{name}.hc_norm.weight"), (1, 4, 2048))
+    if gate is None:
+        h = Mul(RMSNorm(x), weight)
+    else:
+        x, h = update_norm(x, gate, Reshape(update, (-1, 1, 2048)), weight, eps=1e-6)
+    low = linear(Reshape(h, (-1, 8192)), f"{name}.input_mix_weight_down")
+    if final:
+        mix = Silu(Mul(low, 0.25))
+    else:
+        mix, inject = split_gates(low, split=256, scale=0.25, gain=2.0)
+    if METAL:
+        (mixed,) = mixed_projection(mix, *raw(f"{name}.input_mix_weight_up"), h)
+    else:
+        high = linear(mix, f"{name}.input_mix_weight_up")
+        mixed = Mean(Mul(h, Sigmoid(Reshape(high, (-1, 4, 2048)))), axes=(1,))
+    if final:
+        return mixed
+    return x, mixed, Reshape(inject, (-1, 4, 1))
+
+
+def linear_attention(x, name, layer):
+    history = histories[layer]
+    memory = states[layer]
+    qkv = linear(x, f"{name}.in_proj_qkv")
+    taps = Reshape(fp(f"{name}.conv1d.weight"), (8192, 1, 4))
+    qkv, tail = conv_silu(qkv, taps, history.read(), kernel=(4,), groups=8192)
+    history.assign(tail)
+
+    if METAL:
+        heads = Reshape(FloorDiv(Iota(32), 2), (32, 1))
+        length = Dim(qkv, 0)
+
+        def split(start, groups):
+            cols = Reshape(Iota(start + groups * 128, start=start), (groups * 128, 1))
+            rows = Permute(Gather(Permute(qkv, (1, 0)), indices=cols), (1, 0))
+            y = Reshape(rows, (length, groups, 128))
+            if groups == 32:
+                return y
+            return Permute(Gather(Permute(y, (1, 0, 2)), indices=heads), (1, 0, 2))
+
+        q, k, v = split(0, 16), split(2048, 16), split(4096, 32)
+    else:
+        heads = FloorDiv(Iota(32), 2)
+
+        def split(start):
+            part = Slice(qkv, axis=1, start=start, stop=start + 2048, rank=2)
+            return Take(Reshape(part, (-1, 16, 128)), heads, axis=1, rank=3)
+
+        q, k = split(0), split(2048)
+        v = Reshape(Slice(qkv, axis=1, start=4096, rank=2), (-1, 32, 128))
+    beta = Sigmoid(linear(x, f"{name}.in_proj_b"))
+    a = Add(linear(x, f"{name}.in_proj_a"), fp(f"{name}.dt_bias"))
+    decay = Mul(Mul(Exp(fp(f"{name}.A_log")), -1), Softplus(a))
+    y = GatedDelta(q, k, v, beta=beta, log_decay=decay, state=memory)
+    z = linear(x, f"{name}.in_proj_z")
+    h = RMSNorm(y, weight=fp(f"{name}.norm.weight"))
+    return linear(Mul(Reshape(h, (-1, 4096)), Sigmoid(z)), f"{name}.out_proj")
+
+
+@Construct
+def block_mean(x: Tensor, *, block: int) -> tuple[Tensor, ...]:
+    length = Dim(x, 0)
+    count = FloorDiv(Add(length, block - 1), block)
+    starts = Mul(Iota(count), block)
+    ids = Add(Reshape(starts, (-1, 1)), Iota(block))
+    clamped = Minimum(ids, Sub(length, 1))
+    rows = Gather(x, indices=Reshape(clamped, (-1, block, 1)))
+    return (Mean(rows, axes=(1,), keepdims=True),)
+
+
+@Construct
+def block_attention(
+    q: Tensor, k: Tensor, v: Tensor, scores: Tensor, *, block: int, keep: int
+) -> tuple[Tensor, ...]:
+    rows, length = Dim(q, 0), Dim(k, 0)
+    end = Add(Iota(rows), Add(Sub(length, rows), 1))
+    complete = Reshape(FloorDiv(end, block), (-1, 1))
+    visible = Compare(Iota(Dim(scores, 1)), complete, predicate="lt")
+    ranked = Select(visible, scores, float("-inf"))
+    padded = Concat(
+        (ranked, Broadcast(Constant(float("-inf")), (rows, keep))), axis=1, rank=2
+    )
+    _, winners = TopK(padded, k=keep, rank=2)
+    offsets = Reshape(Mul(Iota(rows), Dim(padded, 1)), (-1, 1))
+    indices = Reshape(Add(winners, offsets), (-1, 1))
+    mask = Select(visible, float("-inf"), 0.0)
+    mask = Concat((mask, Broadcast(Constant(0.0), (rows, keep))), axis=1, rank=2)
+    zeros = Broadcast(Constant(0.0), (Mul(rows, keep),))
+    flat = Scatter(Reshape(mask, (-1,)), indices=indices, values=zeros)
+    mask = Take(
+        Reshape(flat, (rows, -1)), FloorDiv(Iota(length), block), axis=1, rank=2
+    )
+    return (Attention(q, k, v, mask=mask),)
+
+
+def index_scores(projected, raw, positions, name, keys):
+    length = Dim(raw, 0)
+    complete = FloorDiv(length, 4)
+    processed = Dim(keys.read(), 0)
+
+    def append():
+        starts = Mul(Iota(complete, start=processed), 4)
+        indices = Add(Reshape(starts, (-1, 1)), Iota(4))
+        blocks = Gather(raw, indices=Reshape(indices, (-1, 4, 1)))
+        pooled = Mean(blocks, axes=(1,), keepdims=True)
+        normalized = RMSNorm(pooled, weight=fp(f"{name}.k_layernorm.weight"))
+        keys.append(Rotary(normalized, starts, dim=64, theta=10000000.0))
+        return (keys.read(),)
+
+    (pooled,) = If(
+        Compare(complete, processed, predicate="gt"),
+        then_branch=append,
+        else_branch=lambda: (keys.read(),),
+    )
+    blocks = Dim(pooled, 0)
+    q = Reshape(Slice(projected, axis=1, stop=512, rank=2), (-1, 4, 128))
+    q = RMSNorm(q, weight=fp(f"{name}.q_layernorm.weight"))
+    q = Rotary(q, positions, dim=64, theta=10000000.0)
+    scores = Matmul(
+        Reshape(q, (-1, 128)), Permute(Reshape(pooled, (blocks, 128)), (1, 0))
+    )
+    scores = Sum(Relu(Reshape(scores, (Dim(q, 0), 4, blocks))), axes=(1,))
+    padded = Concat((scores, Broadcast(Constant(0.0), (Dim(q, 0), 1))), axis=1, rank=2)
+    slots = FloorDiv(Add(length, 3), 4)
+    return Div(Take(padded, Iota(slots), axis=1, rank=2), 128**0.5)
+
+
+def attention(x, name, layer):
+    key = k_cache[layer]
+    value = v_cache[layer]
+    index = i_cache[layer]
+    positions = Add(Iota(Dim(x, 0)), Dim(key.read(), 0))
+    projected = linear(x, f"{name}.indexer.index_qk_proj")
+    index.append(Slice(projected, axis=1, start=512, rank=2))
+    qg = Reshape(linear(x, f"{name}.q_proj"), (-1, 16, 512))
+    q = Slice(qg, axis=2, stop=256, rank=3)
+    gate = Slice(qg, axis=2, start=256, rank=3)
+    k = Reshape(linear(x, f"{name}.k_proj"), (-1, 2, 256))
+    v = Reshape(linear(x, f"{name}.v_proj"), (-1, 2, 256))
+    q = RMSNorm(q, weight=fp(f"{name}.q_norm.weight"))
+    k = RMSNorm(k, weight=fp(f"{name}.k_norm.weight"))
+    q = Rotary(q, positions, dim=64, theta=10000000.0)
+    k = Rotary(k, positions, dim=64, theta=10000000.0)
+    key.append(k)
+    value.append(v)
+    k, v, raw = key.read(), value.read(), index.read()
+
+    if not METAL:
+
+        def sparse():
+            scores = index_scores(
+                projected, raw, positions, f"{name}.indexer", pooled_keys[layer]
+            )
+            return block_attention(q, k, v, scores, block=4, keep=512)
+
+        (y,) = If(
+            Compare(Dim(raw, 0), 2052, predicate="ge"),
+            then_branch=sparse,
+            else_branch=lambda: (Attention(q, k, v),),
+        )
+        return linear(Reshape(Mul(y, Sigmoid(gate)), (-1, 4096)), f"{name}.o_proj")
+
+    iq = Reshape(Slice(projected, axis=1, stop=512, rank=2), (-1, 4, 128))
+    iq = RMSNorm(iq, weight=fp(f"{name}.indexer.q_layernorm.weight"))
+    iq = Rotary(iq, positions, dim=64, theta=10000000.0)
+    length = Dim(raw, 0)
+    blocks = FloorDiv(Add(length, 3), 4)
+    starts = Mul(Iota(blocks), 4)
+    (pooled,) = block_mean(raw, block=4)
+    pooled = RMSNorm(pooled, weight=fp(f"{name}.indexer.k_layernorm.weight"))
+    pooled = Rotary(pooled, starts, dim=64, theta=10000000.0)
+    scores = Matmul(
+        Reshape(iq, (-1, 128)), Permute(Reshape(pooled, (blocks, 128)), (1, 0))
+    )
+    scores = Sum(Relu(Reshape(scores, (Dim(iq, 0), 4, blocks))), axes=(1,))
+    (y,) = block_attention(q, k, v, Div(scores, 128**0.5), block=4, keep=512)
+    gated = Mul(Reshape(y, (-1, 4096)), Sigmoid(Reshape(gate, (-1, 4096))))
+    return linear(gated, f"{name}.o_proj")
+
+
+@Construct
+def gated_residual(x: Tensor, update: Tensor, gate: Tensor):
+    return Add(x, Mul(update, Sigmoid(gate)))
+
+
+@Construct
+def dense_gate(
+    x: Tensor,
+    weight: Tensor,
+    scales: Tensor,
+    biases: Tensor,
+    up: Tensor,
+    us: Tensor,
+    ub: Tensor,
+):
+    (gate,) = pattern(x, weight, scales, biases)
+    (value,) = pattern(x, up, us, ub)
+    return (Mul(Silu(gate), value),)
+
+
+@Construct
+def routed_gate(
+    x: Tensor,
+    weight: Tensor,
+    scales: Tensor,
+    biases: Tensor,
+    up: Tensor,
+    us: Tensor,
+    ub: Tensor,
+    indices: Tensor,
+):
+    (gate,) = routed_inner(x, weight, scales, biases, indices)
+    (value,) = routed_inner(x, up, us, ub, indices)
+    return (Mul(Silu(gate), value),)
+
+
+def moe(x, name):
+    scores, selected = TopK(Linear(x, fp(f"{name}.gate.weight")), k=8, rank=2)
+    weights = Reshape(Softmax(scores), (Dim(x, 0), 8, 1))
+    ids = Reshape(selected, (Dim(x, 0), 8, 1))
+
+    def project(a, part):
+        return routed(a, *raw(f"{name}.switch_mlp.{part}_proj"), ids)[0]
+
+    a = Reshape(x, (-1, 1, 2048))
+    if METAL:
+        (hidden,) = routed_gate(
+            a,
+            *raw(f"{name}.switch_mlp.gate_proj"),
+            *raw(f"{name}.switch_mlp.up_proj"),
+            ids,
+        )
+    else:
+        hidden = Mul(Silu(project(a, "gate")), project(a, "up"))
+    result = Sum(Mul(project(hidden, "down"), weights), axes=(1,))
+    shared = f"{name}.shared_expert"
+    if METAL:
+        (hidden,) = dense_gate(
+            x, *raw(f"{shared}.gate_proj"), *raw(f"{shared}.up_proj")
+        )
+    else:
+        hidden = Mul(
+            Silu(linear(x, f"{shared}.gate_proj")), linear(x, f"{shared}.up_proj")
+        )
+    output = linear(hidden, f"{shared}.down_proj")
+    gate = linear(x, f"{name}.shared_expert_gate")
+    if METAL:
+        return gated_residual(result, output, gate)
+    return Add(result, Mul(output, Sigmoid(gate)))
+
+
+def ngram(tokens, history):
+    seq = Concat((history, tokens), axis=0, rank=1)
+    positions = Iota(Dim(tokens, 0))
+    prev = Gather(seq, indices=Reshape(Add(positions, 1), (-1, 1)))
+    older = Gather(seq, indices=Reshape(positions, (-1, 1)))
+    older = Select(
+        Compare(prev, 248044, predicate="eq"), Constant(248044, dtype="int32"), older
+    )
+    powers = Stack(tuple(Constant(2**i) for i in range(63)) + (Constant(1),), rank=0)
+    weights = Stack(tuple(Constant(2**i) for i in range(63)) + (Constant(0),), rank=0)
+
+    def bits(x, factor):
+        words = Reshape(Mul(Cast(x, "int64"), factor), (-1, 1))
+        return Mod(FloorDiv(words, powers), 2)
+
+    def combine(a):
+        parts = Mul(Mod(a, 2), weights)
+        for i in range(6):
+            pairs = Reshape(parts, (-1, 2))
+            parts = Add(
+                Take(pairs, Constant(0), axis=1, rank=2, index_rank=0),
+                Take(pairs, Constant(1), axis=1, rank=2, index_rank=0),
+            )
+        return Reshape(parts, (-1, 1))
+
+    # XOR is the parity of each bit. The final column pads to a power of two.
+    ab = Add(bits(tokens, 23703573157769), bits(prev, 20109073645365))
+    abc = Add(ab, bits(older, 8052911324071))
+    sizes = (
+        10000019,
+        10000079,
+        10000103,
+        10000121,
+        10000139,
+        10000141,
+        10000169,
+        10000189,
+        10000223,
+        10000229,
+        10000247,
+        10000253,
+        10000261,
+        10000271,
+        10000303,
+        10000339,
+    )
+    offsets = tuple(sum(sizes[:i]) for i in range(len(sizes)))
+
+    def rows(word, start):
+        scale = Stack(tuple(Constant(i) for i in sizes[start : start + 8]), rank=0)
+        offset = Stack(tuple(Constant(i) for i in offsets[start : start + 8]), rank=0)
+        return Cast(Add(Mod(word, scale), offset), "int32")
+
+    result = Concat((rows(combine(ab), 0), rows(combine(abc), 8)), axis=1, rank=2)
+    return result, Gather(seq, indices=Reshape(Add(Iota(2), Dim(tokens, 0)), (2, 1)))
+
+
+with Graph() as graph:
+    prompt = Input(
+        name="tokens", shape=(None,), dtype="int32", maximum_shape=(CAPACITY,)
+    )
+    cap = Input(name="cap", shape=(), dtype="int64", minimum=1, maximum=MAX_NEW)
+    length = Dim(prompt, 0)
+    # The final prompt token produces the first prediction without another cache write.
+    limit = Select(
+        Compare(length, 0, predicate="gt"),
+        Minimum(cap, Sub(Constant(CAPACITY + 1), length)),
+        0,
+    )
+    layers = range(40)
+    ple_state = Cache(name="ple_history", shape=(9, 8192), dtype="fp32")
+    histories = {
+        layer: Cache(name=f"conv_{layer}", shape=(8192, 3), dtype="fp32")
+        for layer in layers
+        if layer % 4 != 3
+    }
+    states = {
+        layer: Cache(name=f"gdn_{layer}", shape=(32, 128, 128), dtype="fp32")
+        for layer in layers
+        if layer % 4 != 3
+    }
+
+    def cache_bank(label, shape):
+        return {
+            i: Cache(
+                name=f"{label}_{i}", shape=shape, dtype="fp32", mode="append", axis=0
+            )
+            for i in range(3, 40, 4)
+        }
+
+    k_cache = cache_bank("key", (CAPACITY, 2, 256))
+    v_cache = cache_bank("value", (CAPACITY, 2, 256))
+    pooled_keys = {} if METAL else cache_bank("pooled", (CAPACITY // 4, 1, 128))
+    i_cache = cache_bank("index", (CAPACITY, 128))
+    for bank in (k_cache, v_cache, i_cache, pooled_keys):
+        for cache in bank.values():
+            cache.assign(
+                Slice(cache.read(), axis=0, stop=0, rank=2 if bank is i_cache else 3)
+            )
+    for cache in (ple_state, *histories.values(), *states.values()):
+        cache.assign(FullLike(cache.read()))
+
+    def decode(state):
+        step, previous, output, done, history, iteration = state
+        offset = Mul(iteration, CHUNK)
+        remaining = Maximum(Sub(length, offset), 0)
+        count = Minimum(remaining, CHUNK)
+        (tokens,) = If(
+            Compare(remaining, 0, predicate="gt"),
+            then_branch=lambda: (
+                Gather(prompt, indices=Reshape(Add(offset, Iota(count)), (-1, 1))),
+            ),
+            else_branch=lambda: (Reshape(previous, (1,)),),
+        )
+        ids, tail = ngram(tokens, history)
+        embedding_rows = embedding("model.embed_tokens", tokens, 2048)
+        h = Concat((Reshape(embedding_rows, (-1, 1, 2048)),) * 4, axis=1, rank=3)
+        for i in layers:
+            name = f"model.layers.{i}"
+            if i == 1:
+                h = Add(h, ple(h, ids))
+            if i <= 1:
+                h, a, inject = mixer(h, f"{name}.attn_hyper_connection")
+            else:
+                h, a, inject = mixer(h, f"{name}.attn_hyper_connection", inject, y)
+            if i % 4 == 3:
+                y = attention(a, f"{name}.self_attn", i)
+            else:
+                y = linear_attention(a, f"{name}.linear_attn", i)
+            h, a, inject = mixer(h, f"{name}.mlp_hyper_connection", inject, y)
+            y = moe(a, f"{name}.mlp")
+            if i == 0 or i == layers[-1]:
+                h = Add(h, Mul(inject, Reshape(y, (-1, 1, 2048))))
+
+        def sample():
+            last = Slice(h, axis=0, start=-1, rank=3)
+            result = mixer(last, "model.hyper_connection_mixer", final=True)
+            return (Greedy(Reshape(linear(result, "lm_head"), (248320,))),)
+
+        # Intermediate prompt chunks advance caches and history without emitting a token.
+        emit = Compare(remaining, CHUNK, predicate="le")
+        (token,) = If(emit, then_branch=sample, else_branch=lambda: (previous,))
+        output = Scatter(output, indices=Reshape(step, (1,)), values=token)
+        done = Select(
+            Compare(token, 248044, predicate="eq"),
+            True,
+            Compare(token, 248046, predicate="eq"),
+        )
+        return (
+            Add(step, Select(emit, 1, 0)),
+            token,
+            output,
+            done,
+            tail,
+            Add(iteration, 1),
+        )
+
+    output = Broadcast(Constant(0, dtype="int32"), (MAX_NEW,))
+    history = Broadcast(Constant(248044, dtype="int32"), (2,))
+    result = While(
+        (
+            Constant(0),
+            Constant(0, dtype="int32"),
+            output,
+            Constant(False),
+            history,
+            Constant(0),
+        ),
+        condition=lambda s: Select(
+            Compare(s[0], limit, predicate="lt"),
+            Select(
+                Compare(s[5], MAX_NEW + CAPACITY // CHUNK, predicate="lt"),
+                Compare(s[3], False, predicate="eq"),
+                False,
+            ),
+            False,
+        ),
+        body=decode,
+    )
+    Output(Slice(result[2], axis=0, stop=result[0], rank=1), name="tokens")
