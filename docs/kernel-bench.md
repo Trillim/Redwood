@@ -32,6 +32,14 @@ redwood bench model ./bundle prefill.npz decode.npz -o before.json
 
 Bench runs the sequence in order in a single session, so later requests see earlier cache writes. It then opens a fresh session and replays the sequence with per-kernel profiling. Use deterministic inputs, including any sampling draws. If an output's bytes, shape or dtype change on the second pass, `profiled_outputs_match` is false. The two runs may have followed different paths. This check measures repeatability. It cannot assess prediction quality.
 
+For models that generate an answer inside an RDL loop, time the whole request with streaming enabled. Repeat the same input on the same worker to measure warm performance. Use the model's reset input when you want to prefill the full prompt again.
+
+```sh
+redwood bench model ./bundle request.npz request.npz --stream --token-input tokens --timing-only
+```
+
+`--stream` requires a compiled loop that streams the `tokens` output during generation. Each step reports `streamed_tokens` and the time from the start of the request to the first callback in `first_token_ms`. With `--token-input`, `prompt_tokens_per_second` divides the input count by that time, including selection of the first token. `decode_tokens_per_second` measures the remaining tokens between the first and last callbacks. Rates without a measurable interval are null. A replay with one request per token also pays for input binding and output transfer each time. Check improvements on the full loop before drawing conclusions about generation speed.
+
 For a long sequence, profile representative steps by zero-based index. The first pass times every request. The second pass replays the prefix up to the last selected step, collecting per-kernel timings only at the requested positions. Skipped steps have empty kernel lists and null profile fields.
 
 ```sh

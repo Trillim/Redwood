@@ -80,7 +80,7 @@ The backend defaults to the host backend. Builds target the current host. Use [k
 redwood bench list [FILTER] [--backend BACKEND]
 redwood bench calibrate [--backend BACKEND] [--threads N]
 redwood bench plan MODEL.rdl [NAME=PATH ...] [--backend BACKEND] [--max-input-size N]
-redwood bench model DIRECTORY STEP.npz [STEP.npz ...] [--threads N] [--profile-steps I,J | --timing-only] [--save-outputs DIR] [--probe-metal-weights] [--replace FILE.c ...]
+redwood bench model DIRECTORY STEP.npz [STEP.npz ...] [--threads N] [--stream] [--token-input NAME] [--token-axis N] [--profile-steps I,J | --timing-only] [--save-outputs DIR] [--probe-metal-weights] [--replace FILE.c ...]
 redwood bench SYMBOL|FILE.c NAME=SHAPE[:DTYPE] ... [options]
 ```
 

@@ -137,6 +137,10 @@ class _Step:
     decode_per_second: float | None
     outputs: dict[str, str]
     host_copy_bytes: int
+    streamed_tokens: int | None = None
+    first_token_ms: float | None = None
+    decode_tokens_per_second: float | None = None
+    prompt_tokens_per_second: float | None = None
     input_tokens_seen: int | None = None
     input_tokens_per_second: float | None = None
     profiled_execute_ms: float | None = None

@@ -102,3 +102,28 @@ def test_model_replacement_runs_only_in_the_temporary_bundle(
     assert (bundle / "executable.json").read_bytes() == manifest
     with pytest.raises(ValueError, match="not selected"):
         _bench([*args, "--replace", str(scalar / "add.c")])
+
+
+def test_stream_counts_tokens_after_early_stop_and_resets_between_requests(
+    token_model: Path, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    args = ["model", str(token_model), "--stream", "--token-input", "script"]
+    for cap in (0, 1, 8):
+        path = tmp_path / f"{cap}.npz"
+        np.savez(path, script=np.arange(8, dtype=np.int32), cap=np.int64(cap))
+        args.append(str(path))
+    capsys.readouterr()
+    _bench(args)
+    empty, one, stopped = json.loads(capsys.readouterr().out)["steps"]
+    assert empty["streamed_tokens"] == 0
+    assert empty["first_token_ms"] is None
+    assert empty["prompt_tokens_per_second"] is None
+    assert one["streamed_tokens"] == 1
+    assert one["decode_tokens_per_second"] is None
+    assert stopped["streamed_tokens"] == 7
+    assert 0 < stopped["first_token_ms"] <= stopped["wall_ms"]
+    assert stopped["prompt_tokens_per_second"] == pytest.approx(
+        8000 / stopped["first_token_ms"]
+    )
+    assert stopped["decode_tokens_per_second"] > 0
+    assert stopped["profiled_outputs_match"]
