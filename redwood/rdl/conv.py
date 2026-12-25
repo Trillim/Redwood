@@ -77,29 +77,26 @@ def _windows(
                 length,
             )
         output.append(length)
-    shape = (Dim(x, 0), *output)
-    grid = _grid(shape)
-    pieces: list[Tensor] = []
-    for offsets in product(*(range(k) for k in kernel)):
-        coords = [grid[0]]
-        valid = Broadcast(Constant(True), shape)
-        for axis, offset in enumerate(offsets):
-            index = Add(
-                Mul(grid[axis + 1], stride[axis]),
-                offset * dilation[axis] - padding[axis],
-            )
-            valid = Select(Compare(index, 0, predicate="ge"), valid, False)
-            valid = Select(Compare(index, sizes[axis], predicate="lt"), valid, False)
-            coords.append(index)
-        pieces.append(
-            Gather(
-                x,
-                indices=Stack(tuple(coords), axis=dimensions + 1, rank=dimensions + 1),
-                mask=valid,
-                fill=fill,
-            )
-        )
-    return Stack(tuple(pieces), axis=dimensions + 1, rank=dimensions + 1), tuple(output)
+    # Gather all channels together, with taps in flattened kernel order.
+    offsets = np.indices(kernel, dtype=np.int64).reshape(dimensions, -1)
+    rank = dimensions + 1
+    coords: list[Tensor] = []
+    valid = Constant(True)
+    for axis, length in enumerate(output):
+        shape: list[int | Tensor] = [1] * rank
+        shape[axis] = length
+        origin = Reshape(Mul(Iota(length), stride[axis]), tuple(shape))
+        index = Add(origin, Constant(offsets[axis] * dilation[axis] - padding[axis]))
+        valid = Select(Compare(index, 0, predicate="ge"), valid, False)
+        valid = Select(Compare(index, sizes[axis], predicate="lt"), valid, False)
+        coords.append(Broadcast(index, (*output, offsets.shape[1])))
+    windows = Gather(
+        Permute(x, (*range(1, rank), 0)),
+        indices=Stack(tuple(coords), axis=rank, rank=rank),
+        mask=valid,
+        fill=fill,
+    )
+    return Permute(windows, (rank, *range(rank))), tuple(output)
 
 
 @Construct
