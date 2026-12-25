@@ -91,7 +91,7 @@ static inline float4 load_tile(
     return result;
 }
 
-template <bool aligned_bf16, typename A = float, typename B = float, uint tm = 64, uint tn = 32>
+template <bool aligned_bf16, typename A = float, typename B = float, uint tm = 64, uint tn = 32, bool aligned_float = false>
 kernel void project_matrix(
     device const uchar *x [[buffer(0)]], device const uchar *w [[buffer(1)]],
     device uchar *out [[buffer(2)]], constant Projection &p [[buffer(3)]],
@@ -99,7 +99,7 @@ kernel void project_matrix(
     uint2 group [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
     uint simd [[simdgroup_index_in_threadgroup]]
 ) {
-    constexpr bool native = sizeof(B) == 2;
+    constexpr bool native = sizeof(B) == 2 || aligned_float;
     constexpr uint depth = sizeof(A) == 2 ? 32 : 16, stride = native ? depth : 20;
     constexpr uint buffers = native ? 2 : 1;
     alignas(16) threadgroup A a_tiles[buffers][tm * stride];
@@ -182,6 +182,10 @@ template [[host_name("project_bf16")]] kernel decltype(project_matrix<true, bflo
 template [[host_name("project_wide")]]
 kernel decltype(project_matrix<true, bfloat, bfloat, 64, 64>) project_matrix<true, bfloat, bfloat, 64, 64>;
 template [[host_name("project_small")]] kernel decltype(project_matrix<true, bfloat, bfloat, 32>) project_matrix<true, bfloat, bfloat, 32>;
+template [[host_name("project_float")]]
+kernel decltype(project_matrix<false, float, float, 64, 32, true>) project_matrix<false, float, float, 64, 32, true>;
+template [[host_name("project_half_weight")]]
+kernel decltype(project_matrix<false, float, half>) project_matrix<false, float, half>;
 template [[host_name("project_mixed")]] kernel decltype(project_matrix<true, float, bfloat>) project_matrix<true, float, bfloat>;
 
 #else
@@ -267,6 +271,10 @@ REDWOOD_KERNEL RedwoodStatus redwood_metal_linear_bias_bf16(
     RedwoodMetalGrid grid = {
         {((p->n + 31) / 32) * 128, (p->m + 63) / 64, 1}, {128, 1, 1}
     };
+    if (contiguous_k && p->a_dtype == REDWOOD_FP32 && p->b_dtype != REDWOOD_BF16 && p->k % 16 == 0) {
+        const char *entry = p->b_dtype == REDWOOD_FP32 ? "project_float" : "project_half_weight";
+        return REDWOOD_METAL_DISPATCH(context, redwood_metal_linear_bias_bf16, entry, bindings, grid);
+    }
     if (contiguous_k && p->a_dtype != REDWOOD_FP16 && p->b_dtype == REDWOOD_BF16 && p->k % 32 == 0) {
         const char *entry = p->a_dtype == REDWOOD_BF16 ? "project_bf16" : "project_mixed";
         // Smaller row tiles expose more parallelism when there are few threadgroups.
