@@ -65,6 +65,12 @@ For long contexts, add `--token-input tokens` to model replay and profile early 
 
 Use `redwood bench list FILTER` to find symbols and arguments. Benchmark the edited file directly, for example `redwood bench redwood/kernels/neon/dense_neon.c x=Mx256 weight=512x256 --sweep M=1,8,64 --threads 4 --against redwood_neon_dense`. In a checkout use `uv run` and build stock kernels once. Inspect per-shape correctness, speedup, dispersion and distance to the estimated roof. The ratio omits fixed costs such as Metal synchronization. Use `--against old/kernel.c --reference scalar/kernel.c` for private builds. Exercise packed words with `--random-bits weight` and bound indices with e.g. `--range ids=0:256`. Use `--fixture ids=routes.npy` to reproduce uneven routing. Keep other input sizes and distributions as holdouts. For a custom fusion without a scalar kernel, use `--parity prior/file.c` to check bitwise agreement with a trusted version. Compare Metal `--batch 1` latency with `--batch 16` throughput. Treat unchecked runs as exploratory. Add `REDWOOD_BENCH_BEGIN(name)` and `REDWOOD_BENCH_END(name)` around host phases and run with `--profile` for a separate instrumented build. See `docs/kernel-bench.md`.
 
+## Experiments with request size
+
+Sweep prefill chunk size separately from context length. Hold the token sequence and KV capacity fixed. Compare one large request with several smaller requests on the same compiled graph. Include a partial final chunk and a decode step near the cache limit. Measure total prompt time and recheck the selected kernels and arena bytes when changing `--max-input-size`.
+
+For sparse attention, vary both the number of queries and the number of visible blocks. Exercise the last block each selector can handle, the first complete block beyond it, ties across the boundary and the partial causal tail. Check scratch sizing and index arithmetic at maximum shape.
+
 ## Build and verify
 
 1. Build stock kernels with `uv run task kernels --backend BACKEND` or custom kernels with `redwood kernels --backend BACKEND FILE.c`. Use unique symbols. Never edit kernel indexes.
