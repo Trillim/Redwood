@@ -9,6 +9,7 @@ typedef struct {
 using namespace metal;
 
 // Select complete blocks only. The unfinished causal tail is always kept.
+template<uint per_thread>
 kernel void select_blocks(
     device const float *scores [[buffer(0)]], device uint *selected [[buffer(1)]],
     constant Parameters &p [[buffer(2)]], uint query [[threadgroup_position_in_grid]],
@@ -19,12 +20,11 @@ kernel void select_blocks(
     selected += query * (p.keep + 1);
     uint first = 0;
     // Bias IEEE bits into ascending integer order, with one key for both zeros.
-    constexpr uint per_thread = 16;
     uint base = tid * per_thread;
     uint keys[per_thread] = {};
     for (uint i = 0; i < per_thread; ++i) {
         if (base + i < complete) {
-            uint bits = as_type<uint>(scores[query * p.blocks + base + i]);
+            uint bits = as_type<uint>(scores[ulong(query) * p.blocks + base + i]);
             if ((bits & 0x7fffffffu) > 0x7f800000u) first = base + i + 1;
             if (!(bits << 1)) bits = 0;
             keys[i] = bits >> 31 ? ~bits : bits ^ 0x80000000u;
@@ -80,6 +80,9 @@ kernel void select_blocks(
         skip += tie;
     }
 }
+
+template [[host_name("select_short")]] kernel decltype(select_blocks<16>) select_blocks<16>;
+template [[host_name("select_long")]] kernel decltype(select_blocks<64>) select_blocks<64>;
 
 static inline uint lookup(device const uint *selected, uint kept, uint end, uint pos, uint shift) {
     uint block = pos >> shift;
@@ -235,8 +238,8 @@ static RedwoodStatus requirements(const void *parameters, size_t *inputs, size_t
     const Parameters *p = parameters;
     if (!p->kv_heads || !p->heads || p->heads > 1024 || p->heads % p->kv_heads ||
         !p->keep || p->keep > 2048 || p->shift > 8 || p->queries > p->length ||
-        p->length > (8192u << p->shift) || p->blocks != (p->length + (1u << p->shift) - 1) >> p->shift ||
-        (size_t)p->queries * p->blocks > UINT32_MAX || (size_t)p->queries * (p->keep + 1) > UINT32_MAX ||
+        p->length > (32768u << p->shift) || p->blocks != (p->length + (1u << p->shift) - 1) >> p->shift ||
+        (size_t)p->queries * (p->keep + 1) > UINT32_MAX ||
         p->queries != p->rows || p->values != p->length || p->length > UINT32_MAX / p->heads / 256 ||
         (p->width != 64 && p->width != 128 && p->width != 256)) return REDWOOD_ERROR;
     const size_t shape[] = {p->queries, p->heads, p->width};
@@ -246,7 +249,7 @@ static RedwoodStatus requirements(const void *parameters, size_t *inputs, size_t
     inputs[0] = span * sizeof(float);
     outputs[0] = p->queries * p->heads * p->width * sizeof(float);
     inputs[1] = inputs[2] = p->length * p->kv_heads * p->width * sizeof(float);
-    inputs[3] = p->rows * p->blocks * sizeof(float);
+    inputs[3] = (size_t)p->rows * p->blocks * sizeof(float);
     *scratch = ((size_t)p->queries * (p->keep + 1) + 256 * p->heads * (p->width + 4)) * sizeof(float);
     return REDWOOD_OK;
 }
@@ -259,7 +262,8 @@ REDWOOD_KERNEL RedwoodStatus redwood_metal_block_attention(
     if (!p->queries) return REDWOOD_OK;
     const RedwoodMetalBinding pick[] = {{inputs[3], 0}, {scratch, 0}, {p, sizeof(*p)}};
     const RedwoodMetalGrid rows = {{p->queries * 512, 1, 1}, {512, 1, 1}};
-    RedwoodStatus status = REDWOOD_METAL_DISPATCH(context, redwood_metal_block_attention, "select_blocks", pick, rows);
+    const char *selector = p->blocks <= 8192 ? "select_short" : "select_long";
+    RedwoodStatus status = REDWOOD_METAL_DISPATCH(context, redwood_metal_block_attention, selector, pick, rows);
     if (status != REDWOOD_OK) return status;
     // Divide a fixed partial-result budget among short query batches.
     uint32_t parts = p->queries < 128 ? 256 / p->queries : 1;
@@ -316,7 +320,7 @@ REDWOOD_KERNEL const char *redwood_metal_block_attention_rdl(void) {
            "    if (len(q.shape) != 3 or len(k.shape) != 3 or len(scores.shape) != 2 or\n"
            "        k.shape[1:] != v.shape[1:] or q.shape[2] != k.shape[2] or\n"
            "        q.shape[2].value not in (64, 128, 256) or not 1 <= block <= 256 or block & (block - 1) or\n"
-           "        not 1 <= keep <= 2048 or k.maximum_shape[0] > block * 8192):\n"
+           "        not 1 <= keep <= 2048 or k.maximum_shape[0] > block * 32768):\n"
            "        raise ValueError('expected power-of-two blocks and equal head widths')\n"
            "    strides = q.strides or _contiguous_strides(q.shape)\n"
            "    return dict(q_token=strides[0], q_head=strides[1], q_channel=strides[2],\n"
