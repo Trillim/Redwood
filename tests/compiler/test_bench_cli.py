@@ -89,7 +89,7 @@ def test_parity_rejects_roundoff_even_when_scalar_tolerance_accepts_it(
             "--parity",
             "original.c",
             "--batch",
-            "32",
+            "1024",
             "--samples",
             "3",
         ]
@@ -117,7 +117,7 @@ def test_parity_rejects_roundoff_even_when_scalar_tolerance_accepts_it(
     assert case.target.correct is False
     assert case.baseline and case.baseline.correct
     assert case.speedup is None
-    assert case.target.calls_per_sample == 32
+    assert case.target.calls_per_sample == 1024
     assert len(case.target.samples_us) == 3
 
 
