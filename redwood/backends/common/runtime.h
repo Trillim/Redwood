@@ -39,7 +39,7 @@ struct Mapping {
     uint8_t *data = nullptr;
     size_t size = 0;
     Mapping() = default;
-    explicit Mapping(const std::filesystem::path &path, bool writable);
+    explicit Mapping(const std::filesystem::path &path, bool shared);
     ~Mapping();
     Mapping(Mapping &&other) noexcept;
     Mapping &operator=(Mapping &&other) noexcept;
