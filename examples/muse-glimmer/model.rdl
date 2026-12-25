@@ -1,0 +1,150 @@
+from redwood.rdl import *
+
+W = Model("checkpoint")
+processing = {"post": "text", "assets": {"tokenizer": W.root}}
+
+LAYERS = 52
+HEADS, KV_HEADS, DIM = 32, 2, 128
+VOCAB = 202048
+MAX_PROMPT, MAX_NEW = 32768, 1024
+CHUNK = 4096
+MAX_STEPS = (MAX_PROMPT - 1) // CHUNK + MAX_NEW
+CAPACITY = MAX_PROMPT + MAX_NEW
+TEXT = "model.language_model"
+
+
+def unpack(packed: Tensor, scale: Tensor, offset: Tensor) -> Tensor:
+    # The low nibble stores the even column. Offsets are in units of the scale.
+    codes = Stack((Mod(packed, 16), FloorDiv(packed, 16)), axis=2, rank=2)
+    groups = Cast(Reshape(codes, (-1, 256)), "fp32")
+    shifted = Add(groups, Cast(Reshape(offset, (-1, 1)), "fp32"))
+    values = Mul(shifted, Cast(Reshape(scale, (-1, 1)), "fp32"))
+    return Cast(Reshape(values, (Dim(packed, 0), -1)), "bf16")
+
+
+@Construct
+def AffineQ4Linear(x: Tensor, packed: Tensor, scale: Tensor, offset: Tensor) -> Tensor:
+    return Linear(x, unpack(packed, scale, offset))
+
+
+def linear(x: Tensor, name: str) -> Tensor:
+    return AffineQ4Linear(
+        x,
+        Constant(W[f"{name}.weight_packed"]),
+        Constant(W[f"{name}.weight_scale"]),
+        Constant(W[f"{name}.weight_offset"]),
+    )
+
+
+def embed(ids: Tensor) -> Tensor:
+    name = f"{TEXT}.embed_tokens"
+    rows = unpack(
+        Embedding(ids, W[f"{name}.weight_packed"]),
+        Embedding(ids, W[f"{name}.weight_scale"]),
+        Embedding(ids, W[f"{name}.weight_offset"]),
+    )
+    return RMSNorm(Reshape(rows, (-1, 6656)), eps=1e-5, dtype="bf16")
+
+
+def norm(x: Tensor, name: str, eps: float = 1e-5) -> Tensor:
+    return RMSNorm(x, weight=W[f"{name}.weight"], weight_offset=1.0, eps=eps, dtype="bf16")
+
+
+def attention(
+    x: Tensor, name: str, positions: Tensor, key: Cache, value: Cache, local: bool
+) -> Tensor:
+    q = SplitHeads(linear(x, f"{name}.q_proj"), heads=HEADS)
+    k = SplitHeads(linear(x, f"{name}.k_proj"), heads=KV_HEADS)
+    v = SplitHeads(linear(x, f"{name}.v_proj"), heads=KV_HEADS)
+    q = Cast(Mul(RMSNorm(q, eps=1e-5, dtype="bf16"), 3.87), "bf16")
+    k = RMSNorm(k, eps=1e-5, dtype="bf16")
+    if local:
+        q = Rotary(q, positions, dim=DIM, theta=500000.0, dtype="bf16")
+        k = Rotary(k, positions, dim=DIM, theta=500000.0, dtype="bf16")
+    key.append(k)
+    value.append(v)
+    context = Attention(q, key.read(), value.read(), window=2048 if local else None, dtype="bf16")
+    gate = Sigmoid(linear(x, f"{name}.gate_proj"))
+    return linear(Cast(Mul(Reshape(context, (-1, HEADS * DIM)), gate), "bf16"), f"{name}.o_proj")
+
+
+def mlp(x: Tensor, name: str) -> Tensor:
+    gate = linear(x, f"{name}.gate_proj")
+    up = linear(x, f"{name}.up_proj")
+    return linear(SiluMul(gate, up, dtype="bf16"), f"{name}.down_proj")
+
+
+with Graph() as graph:
+    tokens = Input(name="tokens", shape=(None,), dtype="int32", maximum_shape=(MAX_PROMPT,))
+    reset = Input(name="reset", shape=(), dtype="bool")
+    limit = Input(name="max_gen_tokens", shape=(), dtype="int64", minimum=1, maximum=MAX_NEW)
+    history = Cache(name="history", shape=(CAPACITY,), dtype="int32", mode="append", axis=0)
+    shape = (CAPACITY, KV_HEADS, DIM)
+    keys = [
+        Cache(name=f"{i}.key", shape=shape, dtype="bf16", mode="append", axis=0)
+        for i in range(LAYERS)
+    ]
+    values = [
+        Cache(name=f"{i}.value", shape=shape, dtype="bf16", mode="append", axis=0)
+        for i in range(LAYERS)
+    ]
+    start = ReusePrefix(tokens, history, caches=(*keys, *values), reset=reset)
+
+    def step(state: tuple[Tensor, ...]) -> tuple[Tensor, ...]:
+        index, previous, output, _, iteration = state
+        prefill = Compare(index, 0, predicate="eq")
+        position = Select(
+            prefill, Add(start, Mul(iteration, CHUNK)), Add(Dim(tokens, 0), Sub(index, 1))
+        )
+        count = Minimum(Sub(Dim(tokens, 0), position), CHUNK)
+        ids = If(
+            prefill,
+            then_branch=lambda: (Take(tokens, Add(Iota(count), position)),),
+            else_branch=lambda: (Reshape(previous, (1,)),),
+        )[0]
+        history.append(ids)
+        positions = Add(Iota(Dim(ids, 0)), position)
+        x = embed(ids)
+        for i in range(LAYERS):
+            name = f"{TEXT}.layers.{i}"
+            update = attention(
+                norm(x, f"{name}.input_layernorm"),
+                f"{name}.self_attn",
+                positions,
+                keys[i],
+                values[i],
+                local=i % 4 != 3,
+            )
+            x = Cast(Add(x, norm(update, f"{name}.post_attention_layernorm", 1e-8)), "bf16")
+            update = mlp(norm(x, f"{name}.pre_feedforward_layernorm"), f"{name}.mlp")
+            x = Cast(Add(x, norm(update, f"{name}.post_feedforward_layernorm", 1e-8)), "bf16")
+        last = Slice(x, axis=0, start=-1, rank=2)
+        last = RMSNorm(last, weight=W[f"{TEXT}.norm.weight"], eps=1e-5, dtype="bf16")
+        logits = Reshape(Cast(linear(last, "lm_head"), "fp32"), (VOCAB,))
+        logits = Mul(Tanh(Mul(logits, 0.19611613513818404 / 20.0)), 20.0)
+        token = Greedy(logits)
+        # Partial chunks overwrite the same slot until we have the whole prompt.
+        emit = Compare(Add(position, Dim(ids, 0)), Dim(tokens, 0), predicate="ge")
+        output = Scatter(output, indices=Reshape(index, (1,)), values=token)
+        done = Select(
+            Compare(token, 200001, predicate="eq"), True, Compare(token, 200008, predicate="eq")
+        )
+        return (
+            Add(index, Select(emit, 1, 0)),
+            token,
+            output,
+            Select(emit, done, False),
+            Add(iteration, 1),
+        )
+
+    output = Broadcast(Constant(0, dtype="int32"), (MAX_NEW,))
+    result = While(
+        (Constant(0), Constant(0, dtype="int32"), output, Constant(False), Constant(0)),
+        condition=lambda s: Select(
+            Compare(s[4], MAX_STEPS, predicate="lt"),
+            Select(Compare(s[0], limit, predicate="lt"), Compare(s[3], False, predicate="eq"), False),
+            False,
+        ),
+        body=step,
+    )
+    Output(Slice(result[2], axis=0, stop=result[0], rank=1), name="tokens")
