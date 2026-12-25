@@ -1,6 +1,6 @@
 typedef struct {
     unsigned int queries, length, heads, kv_heads, width, keep, shift;
-    unsigned int blocks, rows, values, q_token, q_head, q_channel;
+    unsigned int blocks, rows, values, q_token, q_head, q_channel, kv_half;
 } Parameters;
 
 #if defined(__METAL_VERSION__)
@@ -91,16 +91,18 @@ static inline uint lookup(device const uint *selected, uint kept, uint end, uint
 }
 
 // Each of eight SIMD groups owns a channel slice for eight heads sharing KV rows.
-template<uint width>
+template<uint width, typename KV>
 kernel void attend(
-    device const float *q [[buffer(0)]], device const float *k [[buffer(1)]],
-    device const float *v [[buffer(2)]], device uint *scratch [[buffer(3)]],
+    device const float *q [[buffer(0)]], device const KV *k [[buffer(1)]],
+    device const KV *v [[buffer(2)]], device uint *scratch [[buffer(3)]],
     device float *out [[buffer(4)]], constant Parameters &p [[buffer(5)]],
     constant uint &parts [[buffer(6)]], uint3 group [[threadgroup_position_in_grid]],
     uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]]
 ) {
     constexpr uint splits = 8, columns = width / splits;
-    threadgroup float2 dots[32 * splits];
+    // Alternating pages lets the next tile start before every group finishes reading.
+    threadgroup float2 staging[2][32 * splits];
+    uint page = 0;
     uint row = ((lane & 16) >> 2) + ((lane >> 1) & 3);
     uint col = ((lane & 8) >> 1) + ((lane & 1) << 1);
     uint ratio = p.heads / p.kv_heads;
@@ -138,6 +140,8 @@ kernel void attend(
             simdgroup_multiply_accumulate(score, queries[i], key, score);
         }
         thread auto &s = score.thread_elements();
+        auto dots = staging[page];
+        page ^= 1;
         dots[sg * 32 + lane] = float2(s[0], s[1]);
         threadgroup_barrier(mem_flags::mem_threadgroup);
         float2 tmp = 0;
@@ -166,7 +170,6 @@ kernel void attend(
             acc[i].thread_elements()[1] *= old;
             simdgroup_multiply_accumulate(acc[i], score, val, acc[i]);
         }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
     }
     mass += simd_shuffle_xor(mass, ushort(1));
     mass += simd_shuffle_xor(mass, ushort(8));
@@ -189,9 +192,12 @@ kernel void attend(
     }
 }
 
-template [[host_name("attend64")]] kernel decltype(attend<64>) attend<64>;
-template [[host_name("attend128")]] kernel decltype(attend<128>) attend<128>;
-template [[host_name("attend256")]] kernel decltype(attend<256>) attend<256>;
+template [[host_name("attend64_float")]] kernel decltype(attend<64, float>) attend<64, float>;
+template [[host_name("attend128_float")]] kernel decltype(attend<128, float>) attend<128, float>;
+template [[host_name("attend256_float")]] kernel decltype(attend<256, float>) attend<256, float>;
+template [[host_name("attend64_half")]] kernel decltype(attend<64, half>) attend<64, half>;
+template [[host_name("attend128_half")]] kernel decltype(attend<128, half>) attend<128, half>;
+template [[host_name("attend256_half")]] kernel decltype(attend<256, half>) attend<256, half>;
 
 kernel void merge(
     device const float *scratch [[buffer(0)]], device float *out [[buffer(1)]],
@@ -248,7 +254,7 @@ static RedwoodStatus requirements(const void *parameters, size_t *inputs, size_t
     if (!redwood_span(3, shape, stride, &span) || span > UINT32_MAX) return REDWOOD_ERROR;
     inputs[0] = span * sizeof(float);
     outputs[0] = p->queries * p->heads * p->width * sizeof(float);
-    inputs[1] = inputs[2] = p->length * p->kv_heads * p->width * sizeof(float);
+    inputs[1] = inputs[2] = p->length * p->kv_heads * p->width * (p->kv_half ? sizeof(uint16_t) : sizeof(float));
     inputs[3] = (size_t)p->rows * p->blocks * sizeof(float);
     *scratch = ((size_t)p->queries * (p->keep + 1) + 256 * p->heads * (p->width + 4)) * sizeof(float);
     return REDWOOD_OK;
@@ -275,7 +281,9 @@ REDWOOD_KERNEL RedwoodStatus redwood_metal_block_attention(
         {outputs[0], 0}, {p, sizeof(*p)}, {&parts, sizeof(parts)}
     };
     const RedwoodMetalGrid grid = {{parts * 256, groups, p->queries}, {256, 1, 1}};
-    const char *entry = p->width == 64 ? "attend64" : p->width == 128 ? "attend128" : "attend256";
+    const char *entry = p->kv_half
+        ? (p->width == 64 ? "attend64_half" : p->width == 128 ? "attend128_half" : "attend256_half")
+        : (p->width == 64 ? "attend64_float" : p->width == 128 ? "attend128_float" : "attend256_float");
     status = REDWOOD_METAL_DISPATCH(context, redwood_metal_block_attention, entry, b, grid);
     if (status != REDWOOD_OK || parts == 1) return status;
     const RedwoodMetalBinding merge[] = {b[3], b[4], b[5], b[6]};
@@ -313,8 +321,8 @@ REDWOOD_KERNEL const char *redwood_metal_block_attention_rdl(void) {
            "def bind(ctx):\n"
            "    q, k, v, scores = (ctx.inputs[name] for name in ('q', 'k', 'v', 'scores'))\n"
            "    block, keep = ctx.attrs['block'], ctx.attrs['keep']\n"
-           "    if any(x.dtype != 'fp32' for x in (q, k, v, scores)):\n"
-           "        raise ValueError('expected FP32 attention inputs')\n"
+           "    if (q.dtype != 'fp32' or scores.dtype != 'fp32' or k.dtype != v.dtype or k.dtype not in ('fp16', 'fp32')):\n"
+           "        raise ValueError('expected FP32 queries and scores with FP16 or FP32 KV')\n"
            "    if any(x.strides and x.strides != _contiguous_strides(x.shape) for x in (k, v, scores)):\n"
            "        raise ValueError('expected contiguous KV tensors and block scores')\n"
            "    if (len(q.shape) != 3 or len(k.shape) != 3 or len(scores.shape) != 2 or\n"
@@ -326,17 +334,17 @@ REDWOOD_KERNEL const char *redwood_metal_block_attention_rdl(void) {
            "    return dict(q_token=strides[0], q_head=strides[1], q_channel=strides[2],\n"
            "                queries=q.shape[0], length=k.shape[0], heads=q.shape[1], kv_heads=k.shape[1],\n"
            "                width=q.shape[2], keep=keep, shift=block.bit_length() - 1,\n"
-           "                blocks=scores.shape[1], rows=scores.shape[0], values=v.shape[0])\n";
+           "                blocks=scores.shape[1], rows=scores.shape[0], values=v.shape[0], kv_half=int(k.dtype == 'fp16'))\n";
 }
 
 REDWOOD_KERNEL const RedwoodParameterSchema *redwood_metal_block_attention_parameters(void) {
 #define FIELD(name) {#name, "uint32_t", offsetof(Parameters, name), NULL}
     static const RedwoodParameter fields[] = {
         FIELD(queries), FIELD(length), FIELD(heads), FIELD(kv_heads), FIELD(width),
-        FIELD(keep), FIELD(shift), FIELD(blocks), FIELD(rows), FIELD(values), FIELD(q_token), FIELD(q_head), FIELD(q_channel)
+        FIELD(keep), FIELD(shift), FIELD(blocks), FIELD(rows), FIELD(values), FIELD(q_token), FIELD(q_head), FIELD(q_channel), FIELD(kv_half)
     };
 #undef FIELD
-    static const size_t inputs[] = {4, 4, 4, 4}, outputs[] = {4};
+    static const size_t inputs[] = {4, 2, 2, 4}, outputs[] = {4};
     static const RedwoodParameterSchema schema = {
         sizeof(Parameters), REDWOOD_ALIGNOF(Parameters), sizeof(fields) / sizeof(fields[0]),
         fields, 4, 1, requirements, NULL, inputs, outputs, 4

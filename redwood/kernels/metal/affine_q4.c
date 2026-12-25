@@ -179,7 +179,7 @@ kernel void group_routes(
     device atomic_uint *error [[buffer(4)]],
     uint expert [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]]
 ) {
-    constexpr uint rows = 32;
+    constexpr uint rows = 64;
     uint slots = p.tokens * p.routes;
     uint first = 0, count = 0;
     bool invalid = false;
@@ -220,7 +220,7 @@ inline void tiled_projection(
     threadgroup float *b, uint3 group, uint splits, uint tid, uint sg, uint lane
 ) {
     uint col = group.x * (gated ? 16 : 32), k = p.k;
-    constexpr uint threads = rows == 32 ? 64 : 32;
+    constexpr uint threads = rows == 64 ? 128 : 32;
     constexpr uint fragments = rows == 8 ? 1 : 2;
     size_t expert = size_t(tile.x) * p.n;
 
@@ -238,26 +238,26 @@ inline void tiled_projection(
         for (uint j = 0; j < 4; ++j) sum[i][j] = simdgroup_float8x8(0);
     }
     out += size_t(group.z) * p.tokens * p.n * (gated ? 2 : 1);
-    for (uint base = group.z * 32; base < k; base += splits * 32) {
+    for (uint base = group.z * 64; base < k; base += splits * 64) {
         if (threads == 32) simdgroup_barrier(mem_flags::mem_threadgroup);
         else threadgroup_barrier(mem_flags::mem_threadgroup);
-        for (uint i = tid / 4; i < 32; i += threads / 4) {
+        for (uint i = tid / 8; i < 32; i += threads / 8) {
             size_t index = expert + min(col + (gated ? i % 16 : i), uint(p.n) - 1);
-            size_t offset = index * (k / 8) + base / 8 + tid % 4;
+            size_t offset = index * (k / 8) + base / 8 + tid % 8;
             // The two halves of a gated tile hold matching output channels.
             Bank bank = gated && i >= 16 ? up : weights;
             uint bits = bank.weights[offset];
             float scale = bf16(bank.scales[offset / 8]);
             float bias = bf16(bank.biases[offset / 8]);
             uint4 codes = uint4(bits) >> uint4(0, 4, 8, 12);
-            threadgroup float4 *dest = reinterpret_cast<threadgroup float4 *>(b + i * 32 + tid % 4 * 8);
+            threadgroup float4 *dest = reinterpret_cast<threadgroup float4 *>(b + i * 64 + tid % 8 * 8);
             dest[0] = fma(float4(codes & 15), scale, bias);
             dest[1] = fma(float4((codes >> 16) & 15), scale, bias);
         }
         if (threads == 32) simdgroup_barrier(mem_flags::mem_threadgroup);
         else threadgroup_barrier(mem_flags::mem_threadgroup);
         #pragma clang loop unroll(full)
-        for (uint d = 0; d < 32; d += 8) {
+        for (uint d = 0; d < 64; d += 8) {
             simdgroup_float8x8 left[fragments], right[4];
             for (uint i = 0; i < fragments; ++i) {
                 float2 v = *reinterpret_cast<device const packed_float2 *>(x + offsets[i] + base + d + column);
@@ -265,7 +265,7 @@ inline void tiled_projection(
                 left[i].thread_elements()[1] = v.y;
             }
             for (uint j = 0; j < 4; ++j) {
-                simdgroup_load(right[j], b + j * 8 * 32 + d, 32, ulong2(0), true);
+                simdgroup_load(right[j], b + j * 8 * 64 + d, 64, ulong2(0), true);
             }
             for (uint i = 0; i < fragments; ++i) {
                 for (uint j = 0; j < 4; ++j) {
@@ -309,9 +309,9 @@ kernel void matrix_projection(
     uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]
 ) {
     Bank weights = {w, scales, biases}, second = {up, us, ub};
-    threadgroup float b[32 * 32];
-    uint m = group.y * 32;
-    uint4 tile = p.experts ? tiles[group.y] : uint4(0, m, min(32u, uint(p.tokens) - m), 0);
+    threadgroup float b[32 * 64];
+    uint m = group.y * 64;
+    uint4 tile = p.experts ? tiles[group.y] : uint4(0, m, min(64u, uint(p.tokens) - m), 0);
     if (!tile.z || (tile.z <= 16 && sg)) return;
 
     // A partial expert tile needs only one SIMD group for up to 16 rows.
@@ -320,7 +320,7 @@ kernel void matrix_projection(
     } else if (tile.z <= 16) {
         tiled_projection<16, gated>(x, weights, second, out, p, order, tile, b, group, grid.z, tid, sg, lane);
     } else {
-        tiled_projection<32, gated>(x, weights, second, out, p, order, tile, b, group, grid.z, tid, sg, lane);
+        tiled_projection<64, gated>(x, weights, second, out, p, order, tile, b, group, grid.z, tid, sg, lane);
     }
 }
 
@@ -423,12 +423,12 @@ REDWOOD_KERNEL RedwoodStatus redwood_metal_affine_q4(
         return REDWOOD_METAL_DISPATCH(context, redwood_metal_affine_q4, entry, bindings, grid);
     }
 
-    size_t groups = (slots + 31) / 32;
+    size_t groups = (slots + 63) / 64;
     size_t columns = p->gated ? (p->n + 15) / 16 : (p->n + 31) / 32;
     uint32_t splits = 1;
     void *tiles = scratch;
     if (p->experts) {
-        groups = slots / 32 + p->experts;
+        groups = slots / 64 + p->experts;
         tiles = (uint32_t *)scratch + ((slots + 3) & ~(size_t)3);
         const RedwoodMetalBinding bindings[] = {
             {inputs[4], 0}, {scratch, 0}, {tiles, 0}, {p, sizeof(*p)}, {NULL, 0}
@@ -440,7 +440,7 @@ REDWOOD_KERNEL RedwoodStatus redwood_metal_affine_q4(
         if (status != REDWOOD_OK) return status;
     } else {
         // Keep the summation order of the two independent projections.
-        size_t blocks = groups * ((p->n + 31) / 32);
+        size_t blocks = ((slots + 31) / 32) * ((p->n + 31) / 32);
         while (splits < MAX_SPLITS && blocks * (2 * splits) <= TARGET_GROUPS &&
                p->k >= 512 * splits) {
             splits *= 2;
@@ -451,7 +451,7 @@ REDWOOD_KERNEL RedwoodStatus redwood_metal_affine_q4(
         {splits > 1 || p->mixed ? scratch : outputs[0], 0}, {p, sizeof(*p)}, {scratch, 0}, {tiles, 0},
         {inputs[5], 0}, {inputs[6], 0}, {inputs[7], 0}
     };
-    RedwoodMetalGrid grid = {{columns * 64, groups, splits}, {64, 1, 1}};
+    RedwoodMetalGrid grid = {{columns * 128, groups, splits}, {128, 1, 1}};
     const char *entry = p->gated ? "gate_matrix" : "matrix";
     RedwoodStatus status = REDWOOD_METAL_DISPATCH(context, redwood_metal_affine_q4, entry, bindings, grid);
     if (status != REDWOOD_OK) return status;

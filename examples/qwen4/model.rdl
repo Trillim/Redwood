@@ -4,6 +4,7 @@ W = Model("qwen")
 METAL = True
 CAPACITY = 131072
 CHUNK = 4096
+METAL_KV_DTYPE = "fp32"
 MAX_NEW = 512
 
 
@@ -187,7 +188,7 @@ def block_mean(x: Tensor, *, block: int) -> tuple[Tensor, ...]:
     ids = Add(Reshape(starts, (-1, 1)), Iota(block))
     clamped = Minimum(ids, Sub(length, 1))
     rows = Gather(x, indices=Reshape(clamped, (-1, block, 1)))
-    return (Mean(rows, axes=(1,), keepdims=True),)
+    return (Mean(Cast(rows, "fp32"), axes=(1,), keepdims=True),)
 
 
 @Construct
@@ -247,13 +248,26 @@ def index_scores(projected, raw, positions, name, keys):
     return Div(Take(padded, Iota(slots), axis=1, rank=2), 128**0.5)
 
 
+@Construct
+def positive_scores(q: Tensor, k: Tensor) -> tuple[Tensor, ...]:
+    blocks = Dim(k, 0)
+    scores = Matmul(
+        Reshape(q, (-1, 128)), Permute(Reshape(k, (blocks, 128)), (1, 0))
+    )
+    scores = Sum(Relu(Reshape(scores, (Dim(q, 0), 4, blocks))), axes=(1,))
+    return (Div(scores, 128**0.5),)
+
+
 def attention(x, name, layer):
     key = k_cache[layer]
     value = v_cache[layer]
     index = i_cache[layer]
     positions = Add(Iota(Dim(x, 0)), Dim(key.read(), 0))
     projected = linear(x, f"{name}.indexer.index_qk_proj")
-    index.append(Slice(projected, axis=1, start=512, rank=2))
+    index_key = Slice(projected, axis=1, start=512, rank=2)
+    if cache_dtype != "fp32":
+        index_key = Cast(index_key, cache_dtype)
+    index.append(index_key)
     qg = Reshape(linear(x, f"{name}.q_proj"), (-1, 16, 512))
     q = Slice(qg, axis=2, stop=256, rank=3)
     gate = Slice(qg, axis=2, start=256, rank=3)
@@ -263,6 +277,8 @@ def attention(x, name, layer):
     k = RMSNorm(k, weight=fp(f"{name}.k_norm.weight"))
     q = Rotary(q, positions, dim=64, theta=10000000.0)
     k = Rotary(k, positions, dim=64, theta=10000000.0)
+    if cache_dtype != "fp32":
+        k, v = Cast(k, cache_dtype), Cast(v, cache_dtype)
     key.append(k)
     value.append(v)
     k, v, raw = key.read(), value.read(), index.read()
@@ -291,11 +307,8 @@ def attention(x, name, layer):
     (pooled,) = block_mean(raw, block=4)
     pooled = RMSNorm(pooled, weight=fp(f"{name}.indexer.k_layernorm.weight"))
     pooled = Rotary(pooled, starts, dim=64, theta=10000000.0)
-    scores = Matmul(
-        Reshape(iq, (-1, 128)), Permute(Reshape(pooled, (blocks, 128)), (1, 0))
-    )
-    scores = Sum(Relu(Reshape(scores, (Dim(iq, 0), 4, blocks))), axes=(1,))
-    (y,) = block_attention(q, k, v, Div(scores, 128**0.5), block=4, keep=512)
+    (scores,) = positive_scores(iq, pooled)
+    (y,) = block_attention(q, k, v, scores, block=4, keep=512)
     gated = Mul(Reshape(y, (-1, 4096)), Sigmoid(Reshape(gate, (-1, 4096))))
     return linear(gated, f"{name}.o_proj")
 
@@ -453,18 +466,19 @@ with Graph() as graph:
         if layer % 4 != 3
     }
 
-    def cache_bank(label, shape):
+    def cache_bank(label, shape, dtype="fp32"):
         return {
             i: Cache(
-                name=f"{label}_{i}", shape=shape, dtype="fp32", mode="append", axis=0
+                name=f"{label}_{i}", shape=shape, dtype=dtype, mode="append", axis=0
             )
             for i in range(3, 40, 4)
         }
 
-    k_cache = cache_bank("key", (CAPACITY, 2, 256))
-    v_cache = cache_bank("value", (CAPACITY, 2, 256))
+    cache_dtype = METAL_KV_DTYPE if METAL else "fp32"
+    k_cache = cache_bank("key", (CAPACITY, 2, 256), cache_dtype)
+    v_cache = cache_bank("value", (CAPACITY, 2, 256), cache_dtype)
     pooled_keys = {} if METAL else cache_bank("pooled", (CAPACITY // 4, 1, 128))
-    i_cache = cache_bank("index", (CAPACITY, 128))
+    i_cache = cache_bank("index", (CAPACITY, 128), cache_dtype)
     for bank in (k_cache, v_cache, i_cache, pooled_keys):
         for cache in bank.values():
             cache.assign(
@@ -510,9 +524,12 @@ with Graph() as graph:
             result = mixer(last, "model.hyper_connection_mixer", final=True)
             return (Greedy(Reshape(linear(result, "lm_head"), (248320,))),)
 
-        # Intermediate prompt chunks advance caches and history without emitting a token.
         emit = Compare(remaining, CHUNK, predicate="le")
-        (token,) = If(emit, then_branch=sample, else_branch=lambda: (previous,))
+        # A conditional after the layers forces a second GPU wait per decoded token.
+        if METAL:
+            (token,) = sample()
+        else:
+            (token,) = If(emit, then_branch=sample, else_branch=lambda: (previous,))
         output = Scatter(output, indices=Reshape(step, (1,)), values=token)
         done = Select(
             Compare(token, 248044, predicate="eq"),
@@ -523,7 +540,7 @@ with Graph() as graph:
             Add(step, Select(emit, 1, 0)),
             token,
             output,
-            done,
+            Select(emit, done, False) if METAL else done,
             tail,
             Add(iteration, 1),
         )
