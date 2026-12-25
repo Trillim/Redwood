@@ -1,0 +1,146 @@
+from redwood.rdl import *
+
+W = Model("checkpoint")
+processing = {"post": "text", "assets": {"tokenizer": W.root}}
+
+# LiquidAI/LFM2.5-350M
+LAYERS, WIDTH = 16, 1024
+ATTENTION = (2, 5, 8, 10, 12, 14)
+HEADS, KV_HEADS, HEAD_DIM = 16, 8, 64
+CAPACITY, CHUNK, MAX_NEW = 128000, 1024, 4096
+VOCAB, EOS = 65536, 7
+PROJECTION_DTYPE = "bf16"
+
+
+def weight(name: str) -> Weight:
+    return Weight(f"{W.root}.{name}.weight", dtype=PROJECTION_DTYPE)
+
+
+def project(x: Tensor, name: str) -> Tensor:
+    return Cast(Linear(x, weight(name)), "bf16")
+
+
+def norm(x: Tensor, name: str) -> Tensor:
+    return RMSNorm(x, weight=W[f"{name}.weight"], eps=1e-5, dtype="bf16")
+
+
+def attention(
+    x: Tensor, position: Tensor, name: str, key: Cache, value: Cache
+) -> Tensor:
+    q = SplitHeads(project(x, f"{name}.q_proj"), heads=HEADS)
+    k = SplitHeads(project(x, f"{name}.k_proj"), heads=KV_HEADS)
+    v = SplitHeads(project(x, f"{name}.v_proj"), heads=KV_HEADS)
+    q = norm(q, f"{name}.q_layernorm")
+    k = norm(k, f"{name}.k_layernorm")
+    q = Rotary(q, position, dim=HEAD_DIM, theta=1_000_000, dtype="bf16")
+    k = Rotary(k, position, dim=HEAD_DIM, theta=1_000_000, dtype="bf16")
+    key.append(k)
+    value.append(v)
+    context = Attention(q, key.read(), value.read(), dtype="bf16")
+    return project(MergeHeads(context), f"{name}.out_proj")
+
+
+def short_conv(x: Tensor, name: str, state: Cache) -> Tensor:
+    mixed = project(x, f"{name}.in_proj")
+    b = Slice(mixed, axis=1, stop=WIDTH, rank=2)
+    c = Slice(mixed, axis=1, start=WIDTH, stop=2 * WIDTH, rank=2)
+    x = Slice(mixed, axis=1, start=2 * WIDTH, rank=2)
+    y = CausalConv(
+        Mul(b, x), W[f"{name}.conv.weight"], kernel=3, state=state, groups=WIDTH
+    )
+    return project(Mul(c, Cast(y, "bf16")), f"{name}.out_proj")
+
+
+def forward(ids: Tensor, positions: Tensor) -> Tensor:
+    x = Cast(Embedding(ids, W["model.embed_tokens.weight"]), "bf16")
+    for i in range(LAYERS):
+        name = f"model.layers.{i}"
+        h = norm(x, f"{name}.operator_norm")
+        if i in ATTENTION:
+            update = attention(h, positions, f"{name}.self_attn", keys[i], values[i])
+        else:
+            update = short_conv(h, f"{name}.conv", states[i])
+        x = Add(x, update)
+        h = norm(x, f"{name}.ffn_norm")
+        h = FFN(
+            h,
+            gate=weight(f"{name}.feed_forward.w1"),
+            up=weight(f"{name}.feed_forward.w3"),
+            down=weight(f"{name}.feed_forward.w2"),
+        )
+        x = Add(x, Cast(h, "bf16"))
+    h = norm(Slice(x, axis=0, start=-1, rank=2), "model.embedding_norm")
+    return Reshape(Linear(Cast(h, "fp32"), W["model.embed_tokens.weight"]), (VOCAB,))
+
+
+with Graph() as graph:
+    tokens = Input(
+        name="tokens", shape=(None,), dtype="int32", maximum_shape=(CAPACITY - 1,)
+    )
+    reset = Input(name="reset", shape=(), dtype="bool")
+    maximum = Input(
+        name="max_gen_tokens", shape=(), dtype="int64", minimum=1, maximum=MAX_NEW
+    )
+    length = Dim(tokens, 0)
+    limit = Minimum(maximum, Sub(Constant(CAPACITY), length))
+    history = Cache(
+        name="history", shape=(CAPACITY,), dtype="int32", mode="append", axis=0
+    )
+    shape = (CAPACITY, KV_HEADS, HEAD_DIM)
+    keys = {
+        i: Cache(name=f"{i}.key", shape=shape, dtype="bf16", mode="append", axis=0)
+        for i in ATTENTION
+    }
+    values = {
+        i: Cache(name=f"{i}.value", shape=shape, dtype="bf16", mode="append", axis=0)
+        for i in ATTENTION
+    }
+    states = {
+        i: Cache(name=f"{i}.conv", shape=(WIDTH, 2), dtype="bf16")
+        for i in range(LAYERS)
+        if i not in ATTENTION
+    }
+    start = ReusePrefix(
+        tokens,
+        history,
+        caches=(*keys.values(), *values.values(), *states.values()),
+        reset=reset,
+    )
+
+    def step(state: tuple[Tensor, ...]) -> tuple[Tensor, ...]:
+        iteration, count, previous, output, _ = state
+        prefill = Compare(count, 0, predicate="eq")
+        position = Select(
+            prefill, Add(start, Mul(iteration, CHUNK)), Add(length, Sub(count, 1))
+        )
+        size = Minimum(Sub(length, position), CHUNK)
+        ids = If(
+            prefill,
+            then_branch=lambda: (Take(tokens, Add(Iota(size), position)),),
+            else_branch=lambda: (Reshape(previous, (1,)),),
+        )[0]
+        history.append(ids)
+        logits = forward(ids, Add(Iota(Dim(ids, 0)), position))
+        token = Greedy(logits)
+        emit = Compare(Add(position, Dim(ids, 0)), length, predicate="ge")
+        # Intermediate chunks overwrite slot zero. Only the last chunk emits a token.
+        output = Scatter(output, indices=Reshape(count, (1,)), values=token)
+        done = Select(emit, Compare(token, EOS, predicate="eq"), False)
+        return Add(iteration, 1), Add(count, Select(emit, 1, 0)), token, output, done
+
+    output = Broadcast(Constant(0, dtype="int32"), (MAX_NEW,))
+    # Each non-emitting iteration consumes a full prompt chunk.
+    result = While(
+        (Constant(0), Constant(0), Constant(0, dtype="int32"), output, Constant(False)),
+        condition=lambda s: Select(
+            Compare(s[0], MAX_NEW + (CAPACITY - 1) // CHUNK, predicate="lt"),
+            Select(
+                Compare(s[1], limit, predicate="lt"),
+                Compare(s[4], False, predicate="eq"),
+                False,
+            ),
+            False,
+        ),
+        body=step,
+    )
+    Output(Slice(result[3], axis=0, stop=result[1], rank=1), name="tokens")

@@ -88,6 +88,21 @@ static inline float4 load_weight(
 ) {
     uint type = p.weight_dtype;
     size_t total = size_t(p.outputs) * p.groups;
+    // Keep fixed-width group addressing independent of the variable-width formats.
+    if (type == GRP_INT4 || type == GRP_INT8) {
+        size_t group = size_t(row) * p.groups + k / 32;
+        size_t bytes = type == GRP_INT4 ? 16 : 32;
+        device const uchar *scales = weight + total * bytes;
+        ushort bits = as_type<ushort>(*reinterpret_cast<device const packed_uchar2 *>(scales + 2 * group));
+        float scale = as_type<float>(uint(bits) << 16);
+        if (type == GRP_INT8) {
+            auto codes = reinterpret_cast<device const packed_char4 *>(weight + group * 32 + k % 32);
+            return float4(*codes) * scale;
+        }
+        auto packed = reinterpret_cast<device const packed_uchar4 *>(weight + group * 16 + k % 16);
+        uint4 codes = (uint4(*packed) >> (k % 32 / 16 * 4)) & 15;
+        return (float4(codes) - 8) * scale;
+    }
     uint offset = k % p.group_width;
     size_t block = size_t(row) * p.groups + k / p.group_width;
     device const uchar *data = weight + block * p.group_bytes;
@@ -103,7 +118,7 @@ static inline float4 load_weight(
     }
     ushort bits = as_type<ushort>(*reinterpret_cast<device const packed_uchar2 *>(scales + 2 * block));
     float scale = as_type<float>(uint(bits) << 16);
-    if (type == GRP_INT8 || type == ROW_INT8) {
+    if (type == ROW_INT8) {
         auto codes = reinterpret_cast<device const char *>(data);
         if (offset + 4 <= p.group_width) {
             return float4(*reinterpret_cast<device const packed_char4 *>(codes + offset)) * scale;
@@ -127,12 +142,9 @@ static inline float4 load_weight(
     }
     uint4 packed = uint4(*reinterpret_cast<device const packed_uchar4 *>(data + offset % 16));
     uint4 codes = (packed >> (offset / 16 * 4)) & 15;
-    if (type == GRP_INT5) {
-        uint upper = high[block * 4 + offset / 8] >> (offset % 8);
-        codes |= ((uint4(upper) >> uint4(0, 1, 2, 3)) & 1) << 4;
-        return (float4(codes) - 16) * scale;
-    }
-    return (float4(codes) - 8) * scale;
+    uint upper = high[block * 4 + offset / 8] >> (offset % 8);
+    codes |= ((uint4(upper) >> uint4(0, 1, 2, 3)) & 1) << 4;
+    return (float4(codes) - 16) * scale;
 }
 
 kernel void project_vector(
