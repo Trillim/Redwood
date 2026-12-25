@@ -11,6 +11,7 @@ typedef struct {
     void *output;
     const void *input;
     const Parameters *p;
+    size_t grain;
     const RedwoodKernelContext *context;
 } Task;
 
@@ -159,9 +160,8 @@ static float32x4_t sigmoid_fp16_4(uint16x4_t bits) {
 static float32x4_t sigmoid4(float32x4_t value) {
     float32x4_t e = exp4(vnegq_f32(vabsq_f32(value)));
     float32x4_t denominator = vaddq_f32(e, vdupq_n_f32(1.0f));
-    float32x4_t positive = vdivq_f32(vdupq_n_f32(1.0f), denominator);
-    float32x4_t negative = vdivq_f32(e, denominator);
-    return vbslq_f32(vcgeq_f32(value, vdupq_n_f32(0.0f)), positive, negative);
+    float32x4_t numerator = vbslq_f32(vcgeq_f32(value, vdupq_n_f32(0.0f)), vdupq_n_f32(1.0f), e);
+    return vdivq_f32(numerator, denominator);
 }
 
 static float32x4_t apply4(float32x4_t value) {
@@ -175,8 +175,8 @@ static RedwoodStatus activate(void *opaque, size_t tile, size_t worker) {
     if (task->context->is_cancelled(task->context->cancellation_context)) {
         return REDWOOD_CANCELLED;
     }
-    size_t begin = tile * 1024;
-    size_t end = p->count - begin < 1024 ? p->count : begin + 1024;
+    size_t begin = tile * task->grain;
+    size_t end = p->count - begin < task->grain ? p->count : begin + task->grain;
     size_t i = begin;
     if (p->dtype == REDWOOD_FP32) {
         for (; end - i >= 4; i += 4) {
@@ -212,8 +212,9 @@ REDWOOD_KERNEL RedwoodStatus redwood_neon_activation_sigmoid(
     if (context->is_cancelled(context->cancellation_context)) {
         return REDWOOD_CANCELLED;
     }
-    Task task = {outputs[0], inputs[0], p, context};
-    size_t tiles = p->count / 1024 + (p->count % 1024 != 0);
+    size_t grain = p->count >= 262144 ? 8192 : 1024;
+    Task task = {outputs[0], inputs[0], p, grain, context};
+    size_t tiles = p->count / grain + (p->count % grain != 0);
     if (tiles == 1) {
         return activate(&task, 0, 0);
     }

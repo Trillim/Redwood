@@ -97,6 +97,7 @@ typedef struct {
     const void *input;
     const RedwoodRMSNormParameters *parameters;
     const RedwoodKernelContext *context;
+    size_t grain;
 } RedwoodRMSNormTask;
 
 static inline RedwoodStatus redwood_rms_requirements(const void *parameters, size_t *inputs, size_t *outputs,
@@ -122,9 +123,7 @@ static inline RedwoodStatus redwood_rms_requirements(const void *parameters, siz
     return REDWOOD_OK;
 }
 
-static RedwoodStatus normalize(void *opaque, size_t row, size_t worker) {
-    (void)worker;
-    const RedwoodRMSNormTask *task = (const RedwoodRMSNormTask *)opaque;
+static RedwoodStatus normalize(const RedwoodRMSNormTask *task, size_t row) {
     const RedwoodRMSNormParameters *p = task->parameters;
     size_t start = row * p->width;
     float sum = 0.0f;
@@ -182,6 +181,21 @@ static RedwoodStatus normalize(void *opaque, size_t row, size_t worker) {
     return REDWOOD_OK;
 }
 
+static RedwoodStatus normalize_batch(void *opaque, size_t tile, size_t worker) {
+    (void)worker;
+    const RedwoodRMSNormTask *task = opaque;
+    size_t first = tile * task->grain;
+    size_t rows = task->parameters->rows;
+    size_t count = rows - first < task->grain ? rows - first : task->grain;
+    for (size_t i = first; i < first + count; ++i) {
+        RedwoodStatus status = normalize(task, i);
+        if (status != REDWOOD_OK) {
+            return status;
+        }
+    }
+    return REDWOOD_OK;
+}
+
 static bool can_alias(const void *parameters, size_t output, size_t input) {
     if (parameters == NULL) {
         return output == 0 && input == 0;
@@ -199,9 +213,23 @@ REDWOOD_KERNEL RedwoodStatus redwood_neon_rmsnorm_plain(
         return REDWOOD_CANCELLED;
     }
     const RedwoodRMSNormParameters *p = (const RedwoodRMSNormParameters *)parameters;
-    RedwoodRMSNormTask task = {outputs[0], inputs[0], p, context};
-    return p->rows == 1 ? normalize(&task, 0, 0) :
-        context->thread_pool->run(context->thread_pool->context, p->rows, normalize, &task);
+    const RedwoodThreadPool *pool = context->thread_pool;
+    if (!p->rows || !p->width) {
+        return REDWOOD_OK;
+    }
+    size_t grain = pool->worker_count ? p->rows / pool->worker_count / 2 : 1;
+    if (!grain) {
+        grain = 1;
+    } else if (grain > 512) {
+        grain = 512;
+    }
+    RedwoodRMSNormTask task = {outputs[0], inputs[0], p, context, grain};
+    if (p->rows == 1 || p->rows <= 4096 / p->width) {
+        task.grain = p->rows;
+        return normalize_batch(&task, 0, 0);
+    }
+    size_t tasks = p->rows / grain + (p->rows % grain != 0);
+    return pool->run(pool->context, tasks, normalize_batch, &task);
 }
 
 REDWOOD_KERNEL const char *redwood_neon_rmsnorm_plain_rdl(void) {
