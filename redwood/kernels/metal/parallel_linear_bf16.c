@@ -30,7 +30,7 @@ static inline void stage(threadgroup bfloat *dest, device const ushort *src) {
         ushort4(*reinterpret_cast<device const packed_ushort4 *>(src));
 }
 
-template<bool matrix, uint group_size = 0, uint depth = 16, uint rows = 64, uint columns = 32>
+template<bool matrix, uint group_size = 0, uint count = 1, uint depth = 16, uint rows = 64, uint columns = 32>
 kernel void project(
     device const ushort *x [[buffer(0)]],
     device const ushort *a [[buffer(1)]], device const ushort *b [[buffer(2)]],
@@ -111,35 +111,47 @@ kernel void project(
         }
         return;
     }
-    uint row = group.y;
     if (!split) col += simd;
-    x += size_t(row) * p.width;
+    x += size_t(group.y) * p.width;
     w += size_t(col) * p.width;
-    float sum = 0;
     uint step = split ? group_size * 4 : 128;
+    float sum[count] = {};
     #pragma clang loop unroll_count(4)
     for (uint k = (split ? tid : lane) * 4; k < p.width; k += step) {
-        sum += dot(read_four(x + k), read_four(w + k));
+        float4 v = read_four(w + k);
+        for (uint r = 0; r < count; ++r) sum[r] += dot(read_four(x + size_t(r) * p.width + k), v);
     }
-    sum = simd_sum(sum);
+    for (uint r = 0; r < count; ++r) sum[r] = simd_sum(sum[r]);
     if (split) {
-        threadgroup float partial[4];
-        if (lane == 0) partial[simd] = sum;
+        threadgroup float partial[count][4];
+        if (lane == 0) {
+            for (uint r = 0; r < count; ++r) partial[r][simd] = sum[r];
+        }
         threadgroup_barrier(mem_flags::mem_threadgroup);
         if (simd != 0) return;
-        sum = simd_sum(lane < group_size / 32 ? partial[lane] : 0.0f);
+        for (uint r = 0; r < count; ++r) {
+            sum[r] = simd_sum(lane < group_size / 32 ? partial[r][lane] : 0.0f);
+        }
     }
-    if (lane == 0) y[size_t(row) * n + col] = finish(sum, bias, col);
+    if (lane == 0) {
+        for (uint r = 0; r < count; ++r) y[size_t(group.y + r) * n + col] = finish(sum[r], bias, col);
+    }
 }
 
 template [[host_name("vector_proj")]] kernel decltype(project<false>) project<false>;
-template [[host_name("split_proj64")]] kernel decltype(project<false, 64>) project<false, 64>;
-template [[host_name("split_proj128")]] kernel decltype(project<false, 128>) project<false, 128>;
+template [[host_name("split_proj64_1")]] kernel decltype(project<false, 64, 1>) project<false, 64, 1>;
+template [[host_name("split_proj64_2")]] kernel decltype(project<false, 64, 2>) project<false, 64, 2>;
+template [[host_name("split_proj64_3")]] kernel decltype(project<false, 64, 3>) project<false, 64, 3>;
+template [[host_name("split_proj64_4")]] kernel decltype(project<false, 64, 4>) project<false, 64, 4>;
+template [[host_name("split_proj128_1")]] kernel decltype(project<false, 128, 1>) project<false, 128, 1>;
+template [[host_name("split_proj128_2")]] kernel decltype(project<false, 128, 2>) project<false, 128, 2>;
+template [[host_name("split_proj128_3")]] kernel decltype(project<false, 128, 3>) project<false, 128, 3>;
+template [[host_name("split_proj128_4")]] kernel decltype(project<false, 128, 4>) project<false, 128, 4>;
 template [[host_name("matrix_proj")]] kernel decltype(project<true>) project<true>;
-template [[host_name("matrix_small")]] kernel decltype(project<true, 0, 32, 32>) project<true, 0, 32, 32>;
+template [[host_name("matrix_small")]] kernel decltype(project<true, 0, 1, 32, 32>) project<true, 0, 1, 32, 32>;
 template [[host_name("matrix_wide")]]
-kernel decltype(project<true, 0, 32, 64, 64>) project<true, 0, 32, 64, 64>;
-template [[host_name("matrix_deep")]] kernel decltype(project<true, 0, 32>) project<true, 0, 32>;
+kernel decltype(project<true, 0, 1, 32, 64, 64>) project<true, 0, 1, 32, 64, 64>;
+template [[host_name("matrix_deep")]] kernel decltype(project<true, 0, 1, 32>) project<true, 0, 1, 32>;
 
 #else
 
@@ -172,6 +184,7 @@ REDWOOD_KERNEL RedwoodStatus redwood_metal_parallel_linear_bf16(
 ) {
     (void)scratch;
     const Projections *p = parameters;
+    if (!p->rows) return REDWOOD_OK;
     const RedwoodMetalBinding bindings[] = {
         {inputs[0], 0}, {inputs[1], 0}, {inputs[2], 0}, {inputs[3], 0},
         {outputs[0], 0}, {outputs[1], 0}, {outputs[2], 0}, {p, sizeof(*p)},
@@ -194,8 +207,12 @@ REDWOOD_KERNEL RedwoodStatus redwood_metal_parallel_linear_bf16(
     }
     if (p->width >= 2048) {
         size_t threads = p->width >= 4096 ? 128 : 64;
-        const RedwoodMetalGrid grid = {{columns * threads, p->rows, 1}, {threads, 1, 1}};
-        const char *name = threads == 128 ? "split_proj128" : "split_proj64";
+        const RedwoodMetalGrid grid = {{columns * threads, 1, 1}, {threads, 1, 1}};
+        const char *names[2][4] = {
+            {"split_proj64_1", "split_proj64_2", "split_proj64_3", "split_proj64_4"},
+            {"split_proj128_1", "split_proj128_2", "split_proj128_3", "split_proj128_4"}
+        };
+        const char *name = names[threads == 128][p->rows - 1];
         return REDWOOD_METAL_DISPATCH(context, redwood_metal_parallel_linear_bf16, name, bindings, grid);
     }
     const RedwoodMetalGrid grid = {{columns * 32, p->rows, 1}, {128, 1, 1}};

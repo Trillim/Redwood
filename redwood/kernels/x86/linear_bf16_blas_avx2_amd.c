@@ -132,6 +132,50 @@ VECTOR static inline __attribute__((always_inline)) RedwoodStatus direct_columns
     return REDWOOD_OK;
 }
 
+// Reuse each BF16 weight vector across the small batch, preserving reduction order.
+VECTOR static inline __attribute__((always_inline)) RedwoodStatus small_rows(
+    const Task *task, size_t first, size_t end, size_t rows
+) {
+    const Parameters *p = task->p;
+    size_t count = 8 / rows;
+    for (size_t column = first; column < end; column += count) {
+        __m256 totals[8] = {0};
+        for (size_t k = 0; k < p->width; k += 8) {
+            if (!(k % 4096) && task->context->is_cancelled(task->context->cancellation_context)) {
+                return REDWOOD_CANCELLED;
+            }
+            __m256 x[4];
+            for (size_t r = 0; r < rows; ++r) {
+                x[r] = expand8(task->input + (r * p->width + k) * 2);
+            }
+            for (size_t c = 0; c < count; ++c) {
+                __m256 w = expand8(task->weight + ((column + c) * p->width + k) * 2);
+                for (size_t r = 0; r < rows; ++r) {
+                    size_t i = r * count + c;
+                    totals[i] = _mm256_fmadd_ps(x[r], w, totals[i]);
+                }
+            }
+        }
+        for (size_t i = 0; i < 8; ++i) {
+            __m128 sum = _mm_add_ps(_mm256_castps256_ps128(totals[i]), _mm256_extractf128_ps(totals[i], 1));
+            sum = _mm_hadd_ps(sum, sum);
+            float value = _mm_cvtss_f32(_mm_hadd_ps(sum, sum));
+            size_t index = (i / count) * p->columns + column + i % count;
+            redwood_store(task->output, index, REDWOOD_BF16, (RedwoodValue){.f = value});
+        }
+    }
+    return REDWOOD_OK;
+}
+
+VECTOR static RedwoodStatus small_tile(void *opaque, size_t tile, size_t worker) {
+    (void)worker;
+    const Task *task = opaque;
+    const Parameters *p = task->p;
+    size_t first = tile * DIRECT_N;
+    size_t end = p->columns - first < DIRECT_N ? p->columns : first + DIRECT_N;
+    return p->rows == 2 ? small_rows(task, first, end, 2) : small_rows(task, first, end, 4);
+}
+
 VECTOR static RedwoodStatus direct(void *opaque, size_t tile, size_t worker) {
     (void)worker;
     const Task *task = opaque;
@@ -382,6 +426,9 @@ REDWOOD_KERNEL RedwoodStatus redwood_x86_linear_bf16_blas_avx2_amd(
         // Narrow rows need fewer concurrent streams on Zen.
         task.group = 4;
         task.tile_width = share < 144 ? ceil_div(share, 4) * 4 : 144;
+    }
+    if ((p->rows == 2 || p->rows == 4) && p->columns % 4 == 0 && p->width % 8 == 0) {
+        return pool->run(pool->context, ceil_div(p->columns, DIRECT_N), small_tile, &task);
     }
     task.column_tiles = ceil_div(p->columns, task.tile_width);
     return pool->run(pool->context, p->rows * task.column_tiles, direct, &task);
