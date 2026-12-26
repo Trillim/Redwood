@@ -81,17 +81,25 @@ static inline float group(const Task *t, size_t g, const uint16_t *x, float *des
     return dot(x, t->packed + g * 128, lo, hi, dest);
 }
 
+enum { BLOCK = 16 };
+
 static RedwoodStatus project(void *data, size_t index, size_t worker) {
     (void)worker;
     const Task *t = data;
     const Parameters *p = t->p;
-    size_t row = index / p->outputs, col = index % p->outputs, groups = p->width / 256;
-    float sum = 0;
-    for (size_t g = 0; g < groups; ++g) {
-        if (!(g % 16) && t->ctx->is_cancelled(t->ctx->cancellation_context)) return REDWOOD_CANCELLED;
-        sum += group(t, col * groups + g, t->x + row * p->width + g * 256, NULL);
+    size_t blocks = (p->outputs + BLOCK - 1) / BLOCK;
+    size_t row = index / blocks, first = index % blocks * BLOCK;
+    size_t groups = p->width / 256;
+    for (size_t col = first; col < first + BLOCK && col < p->outputs; ++col) {
+        float sum = 0;
+        for (size_t g = 0; g < groups; ++g) {
+            if (!(g % 16) && t->ctx->is_cancelled(t->ctx->cancellation_context)) {
+                return REDWOOD_CANCELLED;
+            }
+            sum += group(t, col * groups + g, t->x + row * p->width + g * 256, NULL);
+        }
+        t->out[row * p->outputs + col] = redwood_to_bf16(sum);
     }
-    t->out[index] = redwood_to_bf16(sum);
     return REDWOOD_OK;
 }
 
@@ -141,7 +149,8 @@ REDWOOD_KERNEL RedwoodStatus redwood_neon_affine_q4_linear(
     Task task = {p, inputs[0], inputs[1], inputs[2], inputs[3], outputs[0], context, scratch};
     if (p->tokens >= 8) return redwood_run_blas(context, LANES, tile, &task);
     const RedwoodThreadPool *pool = context->thread_pool;
-    return pool->run(pool->context, p->tokens * p->outputs, project, &task);
+    size_t blocks = (p->outputs + BLOCK - 1) / BLOCK;
+    return pool->run(pool->context, p->tokens * blocks, project, &task);
 }
 
 REDWOOD_KERNEL const char *redwood_neon_affine_q4_linear_rdl(void) {

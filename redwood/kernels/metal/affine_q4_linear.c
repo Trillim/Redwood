@@ -13,8 +13,10 @@ typedef struct {
 #if defined(__METAL_VERSION__)
 
 static inline bfloat4 unpack4(ushort bits, float offset, float scale) {
-    ushort4 codes = (ushort4(bits) >> ushort4(0, 4, 8, 12)) & 15;
-    return bfloat4((float4(codes) + offset) * scale);
+    // Multiplying by exact powers of two undoes the nibble shifts while adding the offset.
+    ushort4 codes = ushort4(bits) & ushort4(0x000f, 0x00f0, 0x0f00, 0xf000);
+    float4 factors(1, 1.0f / 16, 1.0f / 256, 1.0f / 4096);
+    return bfloat4((float4(codes) * factors + offset) * scale);
 }
 
 kernel void vector_q4(
@@ -24,15 +26,18 @@ kernel void vector_q4(
     uint2 id [[thread_position_in_grid]], uint lane [[thread_index_in_simdgroup]]
 ) {
     uint col = id.x / 32;
-    size_t groups = p.width / 256;
+    uint groups = uint(p.width / 256);
+    size_t base = size_t(col) * groups;
+    packed += base * 64 + lane;
+    x += id.y * (p.width / 4) + lane;
     float sum = 0;
+    #pragma unroll 4
     for (uint g = 0; g < groups; ++g) {
-        size_t group = col * groups + g;
-        float s = scale[group], z = offset[group];
-        for (uint j = lane; j < 64; j += 32) {
-            float4 w = float4(unpack4(packed[group * 64 + j], z, s));
-            sum += dot(float4(x[(id.y * groups + g) * 64 + j]), w);
-        }
+        float s = scale[base + g], z = offset[base + g];
+        float4 w0 = float4(unpack4(packed[g * 64], z, s));
+        float4 w1 = float4(unpack4(packed[g * 64 + 32], z, s));
+        sum += dot(float4(x[g * 64]), w0);
+        sum += dot(float4(x[g * 64 + 32]), w1);
     }
     sum = simd_sum(sum);
     if (!lane) out[id.y * p.outputs + col] = bfloat(sum);
@@ -53,19 +58,20 @@ kernel void matrix_q4(
         #pragma unroll
         for (uint j = 0; j < 4; ++j) sum[i][j] = simdgroup_float8x8(0);
     }
+    uint t = tid * 4;
+    size_t r = min(row + tid / 2, uint(p.tokens) - 1);
+    size_t c = min(col + tid / 2, uint(p.outputs) - 1);
+    size_t x0 = r * (p.width / 4) + t % 8;
+    size_t w0 = c * (p.width / 4) + t % 8;
+    size_t g0 = c * (p.width / 256);
     for (uint k = 0; k < p.width; k += 32) {
         uint bank = k / 32 % 2;
+        float z = offset[g0 + k / 256], s = scale[g0 + k / 256];
+        ushort4 bits = *reinterpret_cast<device const packed_ushort4 *>(packed + w0 + k / 4);
         #pragma unroll
-        for (uint t = tid; t < 512; t += 128) {
-            uint r = row + t / 8, c = col + t / 8;
-            uint index = k / 4 + t % 8;
-            left[bank][t] = r < p.tokens ? x[r * (p.width / 4) + index] : bfloat4(0);
-            bfloat4 w = 0;
-            if (c < p.outputs) {
-                size_t g = c * (p.width / 256) + k / 256;
-                w = unpack4(packed[c * (p.width / 4) + index], offset[g], scale[g]);
-            }
-            right[bank][t] = w;
+        for (uint i = 0; i < 4; ++i) {
+            left[bank][t + i] = x[x0 + k / 4 + i];
+            right[bank][t + i] = unpack4(bits[i], z, s);
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
         auto a = (threadgroup bfloat *)left[bank] + sg / 2 * 1024;

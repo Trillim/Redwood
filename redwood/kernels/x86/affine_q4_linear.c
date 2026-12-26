@@ -5,39 +5,48 @@
 typedef __m256 Vector;
 typedef __m128i Bytes;
 
-SIMD static inline Vector load8(const uint16_t *x) {
-    __m128i bits = _mm_loadu_si128((const __m128i *)x);
+SIMD static inline Vector widen(Bytes bits) {
     return _mm256_castsi256_ps(_mm256_slli_epi32(_mm256_cvtepu16_epi32(bits), 16));
 }
 
-SIMD static inline void expand(const uint8_t *p, Bytes lo, Bytes hi, Vector *a, Vector *b) {
-    Bytes pair = _mm_loadl_epi64((const Bytes *)p);
-    Bytes codes = _mm_and_si128(_mm_unpacklo_epi8(pair, _mm_srli_epi16(pair, 4)), _mm_set1_epi8(15));
-    Bytes l = _mm_shuffle_epi8(lo, codes), h = _mm_shuffle_epi8(hi, codes);
-    *a = _mm256_castsi256_ps(_mm256_slli_epi32(_mm256_cvtepu16_epi32(_mm_unpacklo_epi8(l, h)), 16));
-    *b = _mm256_castsi256_ps(_mm256_slli_epi32(_mm256_cvtepu16_epi32(_mm_unpackhi_epi8(l, h)), 16));
-}
-
 SIMD static inline float dot(const uint16_t *x, const uint8_t *p, Bytes lo, Bytes hi, float *out) {
-    Vector sa = _mm256_setzero_ps(), sb = sa;
-    for (int i = 0; i < 256; i += 16) {
-        Vector a, b;
-        expand(p + i / 2, lo, hi, &a, &b);
-        if (out) {
-            _mm256_storeu_ps(out + i, a);
-            _mm256_storeu_ps(out + i + 8, b);
-        } else {
-            sa = _mm256_fmadd_ps(load8(x + i), a, sa);
-            sb = _mm256_fmadd_ps(load8(x + i + 8), b, sb);
+    Vector even = _mm256_setzero_ps(), odd = even;
+    __m256i low = _mm256_broadcastsi128_si256(lo), high = _mm256_broadcastsi128_si256(hi);
+    for (int i = 0; i < 256; i += 64) {
+        __m256i pair = _mm256_loadu_si256((const __m256i *)(p + i / 2));
+        __m256i e = _mm256_and_si256(pair, _mm256_set1_epi8(15));
+        __m256i o = _mm256_and_si256(_mm256_srli_epi16(pair, 4), _mm256_set1_epi8(15));
+        __m256i el = _mm256_shuffle_epi8(low, e), eh = _mm256_shuffle_epi8(high, e);
+        __m256i ol = _mm256_shuffle_epi8(low, o), oh = _mm256_shuffle_epi8(high, o);
+        // Unpack within each 128-bit lane, then visit the resulting eight-pair blocks in order.
+        __m256i a = _mm256_unpacklo_epi8(el, eh), b = _mm256_unpackhi_epi8(el, eh);
+        __m256i c = _mm256_unpacklo_epi8(ol, oh), d = _mm256_unpackhi_epi8(ol, oh);
+        for (int j = 0; j < 4; ++j) {
+            __m256i u = j % 2 ? b : a, v = j % 2 ? d : c;
+            Bytes we = j < 2 ? _mm256_castsi256_si128(u) : _mm256_extracti128_si256(u, 1);
+            Bytes wo = j < 2 ? _mm256_castsi256_si128(v) : _mm256_extracti128_si256(v, 1);
+            int start = i + j * 16;
+            if (out) {
+                _mm256_storeu_ps(out + start, widen(_mm_unpacklo_epi16(we, wo)));
+                _mm256_storeu_ps(out + start + 8, widen(_mm_unpackhi_epi16(we, wo)));
+            } else {
+                __m256i bits = _mm256_loadu_si256((const __m256i *)(x + start));
+                Vector xe = _mm256_castsi256_ps(_mm256_slli_epi32(bits, 16));
+                Vector xo = _mm256_castsi256_ps(_mm256_and_si256(bits, _mm256_set1_epi32(-65536)));
+                even = _mm256_fmadd_ps(xe, widen(we), even);
+                odd = _mm256_fmadd_ps(xo, widen(wo), odd);
+            }
         }
     }
-    Vector total = _mm256_add_ps(sa, sb);
-    __m128 partial = _mm_add_ps(_mm256_castps256_ps128(total), _mm256_extractf128_ps(total, 1));
-    partial = _mm_add_ps(partial, _mm_movehl_ps(partial, partial));
-    return _mm_cvtss_f32(_mm_add_ss(partial, _mm_shuffle_ps(partial, partial, 1)));
+    // Preserve the 16-way reduction order after separating even and odd columns.
+    __m128 a = _mm_add_ps(_mm256_castps256_ps128(even), _mm256_extractf128_ps(even, 1));
+    __m128 b = _mm_add_ps(_mm256_castps256_ps128(odd), _mm256_extractf128_ps(odd, 1));
+    __m128 sum = _mm_add_ps(_mm_movelh_ps(a, b), _mm_movehl_ps(b, a));
+    sum = _mm_hadd_ps(sum, sum);
+    return _mm_cvtss_f32(_mm_hadd_ps(sum, sum));
 }
 
-enum { M = 256, N = 128, K = 512, LANES = 32, SPACE = (M + N) * K + M * N };
+enum { M = 256, N = 128, K = 512, LANES = 32, OUTPUT_TILE = 8, SPACE = (M + N) * K + M * N };
 
 typedef struct {
     size_t tokens, width, outputs;
@@ -70,32 +79,43 @@ typedef struct {
     float *scratch;
 } Task;
 
-// Reuse the 16 rounded BF16 values across each group, in register byte tables.
-SIMD static inline float group(const Task *t, size_t g, const uint16_t *x, float *dest) {
-    float offset = redwood_fp16(t->offsets[g]), scale = redwood_fp16(t->scales[g]);
-    uint8_t low[16], high[16];
-    for (int i = 0; i < 16; ++i) {
-        uint16_t bits = redwood_to_bf16((i + offset) * scale);
-        low[i] = (uint8_t)bits;
-        high[i] = (uint8_t)(bits >> 8);
-    }
-    Bytes lo, hi;
-    memcpy(&lo, low, 16);
-    memcpy(&hi, high, 16);
-    return dot(x, t->packed + g * 128, lo, hi, dest);
+SIMD static inline __m256i rounded(Vector values) {
+    __m256i bits = _mm256_castps_si256(values);
+    __m256i odd = _mm256_and_si256(_mm256_srli_epi32(bits, 16), _mm256_set1_epi32(1));
+    __m256i bias = _mm256_add_epi32(odd, _mm256_set1_epi32(0x7fff));
+    __m256i normal = _mm256_srli_epi32(_mm256_add_epi32(bits, bias), 16);
+    __m256i nan = _mm256_or_si256(_mm256_srli_epi32(bits, 16), _mm256_set1_epi32(64));
+    return _mm256_blendv_epi8(normal, nan, _mm256_castps_si256(_mm256_cmp_ps(values, values, _CMP_UNORD_Q)));
 }
 
-SIMD static RedwoodStatus project(void *data, size_t index, size_t worker) {
+// Reuse the 16 rounded BF16 values across each group, in register byte tables.
+SIMD static inline float group(const Task *t, size_t g, const uint16_t *x, float *dest) {
+    Vector scale = _mm256_set1_ps(redwood_fp16(t->scales[g]));
+    Vector offset = _mm256_set1_ps(redwood_fp16(t->offsets[g]));
+    Vector a = _mm256_add_ps(offset, _mm256_setr_ps(0, 1, 2, 3, 4, 5, 6, 7));
+    Vector b = _mm256_add_ps(offset, _mm256_setr_ps(8, 9, 10, 11, 12, 13, 14, 15));
+    __m256i bits = _mm256_packus_epi32(rounded(_mm256_mul_ps(a, scale)), rounded(_mm256_mul_ps(b, scale)));
+    bits = _mm256_permute4x64_epi64(bits, 0xd8);
+    __m256i low = _mm256_and_si256(bits, _mm256_set1_epi16(255));
+    __m256i lut = _mm256_permute4x64_epi64(_mm256_packus_epi16(low, _mm256_srli_epi16(bits, 8)), 0xd8);
+    return dot(x, t->packed + g * 128, _mm256_castsi256_si128(lut), _mm256_extracti128_si256(lut, 1), dest);
+}
+
+SIMD static RedwoodStatus project(void *data, size_t tile, size_t worker) {
     (void)worker;
     const Task *t = data;
     const Parameters *p = t->p;
-    size_t row = index / p->outputs, col = index % p->outputs, groups = p->width / 256;
-    float sum = 0;
-    for (size_t g = 0; g < groups; ++g) {
-        if (!(g % 16) && t->ctx->is_cancelled(t->ctx->cancellation_context)) return REDWOOD_CANCELLED;
-        sum += group(t, col * groups + g, t->x + row * p->width + g * 256, NULL);
+    size_t groups = p->width / 256;
+    size_t first = tile * OUTPUT_TILE;
+    for (size_t index = first; index < first + OUTPUT_TILE && index < p->tokens * p->outputs; ++index) {
+        size_t row = index / p->outputs, col = index % p->outputs;
+        float sum = 0;
+        for (size_t g = 0; g < groups; ++g) {
+            if (!(g % 16) && t->ctx->is_cancelled(t->ctx->cancellation_context)) return REDWOOD_CANCELLED;
+            sum += group(t, col * groups + g, t->x + row * p->width + g * 256, NULL);
+        }
+        t->out[index] = redwood_to_bf16(sum);
     }
-    t->out[index] = redwood_to_bf16(sum);
     return REDWOOD_OK;
 }
 
@@ -145,7 +165,8 @@ REDWOOD_KERNEL RedwoodStatus redwood_x86_affine_q4_linear(
     Task task = {p, inputs[0], inputs[1], inputs[2], inputs[3], outputs[0], context, scratch};
     if (p->tokens >= 8) return redwood_run_blas(context, LANES, tile, &task);
     const RedwoodThreadPool *pool = context->thread_pool;
-    return pool->run(pool->context, p->tokens * p->outputs, project, &task);
+    size_t tiles = (p->tokens * p->outputs + OUTPUT_TILE - 1) / OUTPUT_TILE;
+    return pool->run(pool->context, tiles, project, &task);
 }
 
 REDWOOD_KERNEL const char *redwood_x86_affine_q4_linear_rdl(void) {

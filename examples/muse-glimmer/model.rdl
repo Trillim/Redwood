@@ -46,8 +46,20 @@ def embed(ids: Tensor) -> Tensor:
     return RMSNorm(Reshape(rows, (-1, 6656)), eps=1e-5, dtype="bf16")
 
 
-def norm(x: Tensor, name: str, eps: float = 1e-5) -> Tensor:
-    return RMSNorm(x, weight=W[f"{name}.weight"], weight_offset=1.0, eps=eps, dtype="bf16")
+@Construct
+def ResidualNorm(
+    x: Tensor,
+    weight: Tensor,
+    residual: Tensor,
+    next_weight: Tensor,
+    *,
+    eps: float = 1e-8,
+    next_eps: float = 1e-5,
+    weight_offset: float = 1.0,
+) -> tuple[Tensor, Tensor]:
+    update = RMSNorm(x, weight=weight, weight_offset=weight_offset, eps=eps, dtype="bf16")
+    y = Add(residual, update)
+    return y, RMSNorm(y, weight=next_weight, weight_offset=weight_offset, eps=next_eps, dtype="bf16")
 
 
 def attention(
@@ -105,19 +117,37 @@ with Graph() as graph:
         history.append(ids)
         positions = Add(Iota(Dim(ids, 0)), position)
         x = embed(ids)
+        normalized = RMSNorm(
+            x,
+            weight=W[f"{TEXT}.layers.0.input_layernorm.weight"],
+            weight_offset=1.0,
+            eps=1e-5,
+            dtype="bf16",
+        )
         for i in range(LAYERS):
             name = f"{TEXT}.layers.{i}"
             update = attention(
-                norm(x, f"{name}.input_layernorm"),
+                normalized,
                 f"{name}.self_attn",
                 positions,
                 keys[i],
                 values[i],
                 local=i % 4 != 3,
             )
-            x = Cast(Add(x, norm(update, f"{name}.post_attention_layernorm", 1e-8)), "bf16")
-            update = mlp(norm(x, f"{name}.pre_feedforward_layernorm"), f"{name}.mlp")
-            x = Cast(Add(x, norm(update, f"{name}.post_feedforward_layernorm", 1e-8)), "bf16")
+            x, normalized = ResidualNorm(
+                update,
+                Constant(W[f"{name}.post_attention_layernorm.weight"]),
+                x,
+                Constant(W[f"{name}.pre_feedforward_layernorm.weight"]),
+            )
+            update = mlp(normalized, f"{name}.mlp")
+            post = Constant(W[f"{name}.post_feedforward_layernorm.weight"])
+            if i + 1 < LAYERS:
+                x, normalized = ResidualNorm(
+                    update, post, x, Constant(W[f"{TEXT}.layers.{i + 1}.input_layernorm.weight"])
+                )
+            else:
+                x = Add(x, RMSNorm(update, weight=post, weight_offset=1.0, eps=1e-8, dtype="bf16"))
         last = Slice(x, axis=0, start=-1, rank=2)
         last = RMSNorm(last, weight=W[f"{TEXT}.norm.weight"], eps=1e-5, dtype="bf16")
         logits = Reshape(Cast(linear(last, "lm_head"), "fp32"), (VOCAB,))
