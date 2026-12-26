@@ -1,5 +1,6 @@
 #include "common.h"
 #include <limits.h>
+#include <math.h>
 
 #if defined(__FLT16_MANT_DIG__)
 __extension__ typedef _Float16 RedwoodFloat16;
@@ -28,6 +29,7 @@ typedef struct {
     const Parameters *p;
     size_t input_volume, output_volume, kernel_volume, width, column_stride, lanes, pack_positions;
     const RedwoodKernelContext *context;
+    uint8_t *nonfinite;
 } Task;
 
 static bool product(size_t a, size_t b, size_t *result) {
@@ -91,7 +93,12 @@ static bool workspace(const Parameters *p, size_t width, size_t positions,
         return false;
     }
     size_t budget = WORKSPACE_LIMIT - *weights;
-    if (*columns <= COLUMN_LIMIT && *columns <= budget) {
+    /* Pack long 1D windows in the worker that immediately consumes them. */
+    bool local = p->dimensions == 1 && p->groups == 1 && positions >= 4096 &&
+                 p->kernel[0] > 1 && p->input_strides[0] == 1 && p->stride[0] == 1 &&
+                 p->input_dtype == REDWOOD_FP32 && p->weight_dtype == REDWOOD_FP32 &&
+                 p->outputs <= 128 && width <= 2048;
+    if (!local && *columns <= COLUMN_LIMIT && *columns <= budget) {
         return true;
     }
     if (width > budget) {
@@ -105,6 +112,10 @@ static bool workspace(const Parameters *p, size_t width, size_t positions,
     size_t tiles = positions / *stride + (positions % *stride != 0);
     if (!product(p->groups, tiles, lanes)) {
         return false;
+    }
+    /* Leave the tail for a second pass if a full tile would exceed the reservation. */
+    if (local && *lanes > positions / *stride) {
+        *lanes = positions / *stride;
     }
     if (*lanes > PACK_LANES) {
         *lanes = PACK_LANES;
@@ -351,14 +362,20 @@ static RedwoodStatus pack_weight(void *opaque, size_t tile, size_t worker) {
 static RedwoodStatus im2col(void *opaque, size_t tile, size_t worker) {
     (void)worker;
     const Task *task = opaque;
-    size_t width = task->pack_positions;
-    size_t tiles = task->output_volume / width + (task->output_volume % width != 0);
-    size_t row = tile / tiles, first = tile % tiles * width;
-    size_t count = task->output_volume - first < width ? task->output_volume - first : width;
-    size_t kernel = row % task->kernel_volume;
-    size_t input = row / task->kernel_volume;
-    return pack_columns(task, input, kernel, first, count,
-                        task->columns + row * task->output_volume + first);
+    size_t total = task->p->channels * task->kernel_volume * task->output_volume;
+    size_t first = tile * task->pack_positions;
+    size_t end = total - first < task->pack_positions ? total : first + task->pack_positions;
+    while (first < end) {
+        size_t row = first / task->output_volume, pos = first % task->output_volume;
+        size_t count = task->output_volume - pos < end - first ? task->output_volume - pos : end - first;
+        RedwoodStatus status = pack_columns(task, row / task->kernel_volume, row % task->kernel_volume,
+                                            pos, count, task->columns + first);
+        if (status != REDWOOD_OK) {
+            return status;
+        }
+        first += count;
+    }
+    return REDWOOD_OK;
 }
 
 static RedwoodStatus finish(const Task *task, size_t output, size_t rows, size_t position, size_t columns) {
@@ -376,10 +393,40 @@ static RedwoodStatus finish(const Task *task, size_t output, size_t rows, size_t
     return REDWOOD_OK;
 }
 
-#ifdef __APPLE__
-/* In time-major audio each tap already addresses a matrix of channel vectors.
-   Transpose the small filters once and feed those matrices directly to BLAS. */
-static RedwoodStatus pack_time_major(void *opaque, size_t output, size_t worker) {
+/* Each tap addresses a contiguous input window. Accumulate into the output directly. */
+static RedwoodStatus convolve_taps(void *opaque, size_t tile, size_t worker) {
+    (void)worker;
+    const Task *task = opaque;
+    const Parameters *p = task->p;
+    const RedwoodBlas *blas = redwood_blas(task->context);
+    const size_t n = task->output_volume;
+    size_t start = tile * 512, end = n - start < 512 ? n : start + 512;
+    for (size_t k = 0; k < task->kernel_volume; ++k) {
+        if (task->context->is_cancelled(task->context->cancellation_context)) {
+            return REDWOOD_CANCELLED;
+        }
+        size_t shift = k * p->dilation[0], pad = p->padding[0];
+        size_t first = start + shift < pad ? pad - shift : start;
+        size_t last = end + shift > pad + p->input_shape[0] ? pad + p->input_shape[0] - shift : end;
+        /* Only the left padding is outside the first product. */
+        if (!k && first > start) {
+            for (size_t row = 0; row < p->outputs; ++row) {
+                memset((float *)task->output + row * n + start, 0, (first - start) * sizeof(float));
+            }
+        }
+        if (first < last) {
+            blas->sgemm(101, 111, 111, (int)p->outputs, (int)(last - first), (int)p->channels, 1.0f,
+                        task->weights + k * p->outputs * p->channels, (int)p->channels,
+                        (const float *)task->input + (first + shift - pad), (int)p->channel_stride,
+                        k ? 1.0f : 0.0f,
+                        (float *)task->output + first, (int)n);
+        }
+    }
+    return finish(task, 0, p->outputs, start, end - start);
+}
+
+/* Store one output-by-input matrix for each tap. */
+static RedwoodStatus pack_taps(void *opaque, size_t output, size_t worker) {
     (void)worker;
     const Task *task = opaque;
     const Parameters *p = task->p;
@@ -387,12 +434,21 @@ static RedwoodStatus pack_time_major(void *opaque, size_t output, size_t worker)
         return REDWOOD_CANCELLED;
     }
     for (size_t tap = 0; tap < task->kernel_volume; ++tap) {
-        unpack(task->weight, p->weight_dtype, output * task->width + tap, p->channels, task->kernel_volume,
-               task->weights + (tap * p->outputs + output) * p->channels);
+        float *row = task->weights + (tap * p->outputs + output) * p->channels;
+        unpack(task->weight, p->weight_dtype, output * task->width + tap, p->channels, task->kernel_volume, row);
+        if (task->nonfinite) {
+            for (size_t c = 0; c < p->channels; ++c) {
+                if (!isfinite(row[c])) {
+                    task->nonfinite[output] = 1;
+                    return REDWOOD_OK;
+                }
+            }
+        }
     }
     return REDWOOD_OK;
 }
 
+#ifdef __APPLE__
 static RedwoodStatus convolve_time_major(void *opaque, size_t tile, size_t worker) {
     (void)worker;
     const Task *task = opaque;
@@ -518,7 +574,7 @@ REDWOOD_KERNEL RedwoodStatus redwood_scalar_conv_bias_blas(void *const *outputs,
             return REDWOOD_OK;
         }
     }
-    Task task = {outputs[0], inputs[0], inputs[1], inputs[2], (float *)scratch, NULL, p, 0, 0, 0, 0, 0, 0, 0, context};
+    Task task = {outputs[0], inputs[0], inputs[1], inputs[2], (float *)scratch, NULL, p, 0, 0, 0, 0, 0, 0, 0, context, NULL};
     if (!volume(p->dimensions, p->input_shape, &task.input_volume) ||
         !volume(p->dimensions, p->output_shape, &task.output_volume) ||
         !volume(p->dimensions, p->kernel, &task.kernel_volume) ||
@@ -533,6 +589,26 @@ REDWOOD_KERNEL RedwoodStatus redwood_scalar_conv_bias_blas(void *const *outputs,
     task.weights = column_count ? task.columns + column_count : task.columns;
     task.pack_positions = p->channels * task.kernel_volume / 4 >= context->thread_pool->worker_count ? PACK_POSITIONS : 256;
     RedwoodStatus status;
+    if (p->dimensions == 1 && p->groups == 1 && p->stride[0] == 1 &&
+        p->input_dtype == REDWOOD_FP32 && p->weight_dtype == REDWOOD_FP32 &&
+        p->channels <= 256 && p->outputs <= 256 && task.kernel_volume > 1 && task.kernel_volume <= 16 &&
+        p->input_strides[0] == 1 && task.output_volume >= 2048 && p->channel_stride == task.output_volume &&
+        p->input_shape[0] == task.output_volume && p->padding[0] < 512 &&
+        p->outputs * task.width <= column_count) {
+        uint8_t nonfinite[256] = {0};
+        task.nonfinite = nonfinite;
+        task.weights = task.columns;
+        const RedwoodThreadPool *pool = context->thread_pool;
+        status = pool->run(pool->context, p->outputs, pack_taps, &task);
+        if (status != REDWOOD_OK) {
+            return status;
+        }
+        /* Skipping padded products is valid only for finite filters. */
+        task.nonfinite = NULL;
+        if (!memchr(nonfinite, 1, p->outputs)) {
+            return redwood_run_blas(context, (task.output_volume + 511) / 512, convolve_taps, &task);
+        }
+    }
 #ifdef __APPLE__
     const RedwoodBlas *blas = redwood_blas(context);
     if (blas->get_threading && blas->set_threading &&
@@ -541,7 +617,7 @@ REDWOOD_KERNEL RedwoodStatus redwood_scalar_conv_bias_blas(void *const *outputs,
         p->channel_stride == 1 && p->input_strides[0] == p->channels &&
         p->channels <= 1024 && p->stride[0] <= INT_MAX / p->channels && task.kernel_volume <= 32) {
         const RedwoodThreadPool *pool = context->thread_pool;
-        status = pool->run(pool->context, p->outputs, pack_time_major, &task);
+        status = pool->run(pool->context, p->outputs, pack_taps, &task);
         if (status != REDWOOD_OK) {
             return status;
         }
@@ -564,8 +640,8 @@ REDWOOD_KERNEL RedwoodStatus redwood_scalar_conv_bias_blas(void *const *outputs,
         status = redwood_run_blas(context, task.lanes, convolve_blocked, &task);
     } else {
         if (!pointwise(p)) {
-            size_t positions = task.output_volume / task.pack_positions + (task.output_volume % task.pack_positions != 0);
-            status = context->thread_pool->run(context->thread_pool->context, p->channels * task.kernel_volume * positions, im2col, &task);
+            size_t tiles = column_count / task.pack_positions + (column_count % task.pack_positions != 0);
+            status = context->thread_pool->run(context->thread_pool->context, tiles, im2col, &task);
             if (status != REDWOOD_OK) {
                 return status;
             }

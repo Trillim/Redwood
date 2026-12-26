@@ -1,0 +1,215 @@
+from redwood.rdl import *
+
+W = Model("checkpoint")
+processing = {"post": "audio", "assets": {"tokenizer": W.root}, "options": {"sample_rate": 16000}}
+MAX_TOKENS = 257
+MAX_FRAMES = 512
+
+
+def conv(x: Tensor, name: str, kernel: int = 1, dilation: int = 1, groups: int = 1) -> Tensor:
+    return Conv(
+        x, W[f"{name}.weight"], bias=W[f"{name}.bias"], kernel=(kernel,),
+        padding=dilation * (kernel // 2), dilation=dilation, groups=groups,
+    )
+
+
+def norm(x: Tensor, name: str) -> Tensor:
+    return LayerNorm(x, weight=W[f"{name}.weight"], bias=W[f"{name}.bias"])
+
+
+def linear(x: Tensor, name: str) -> Tensor:
+    return Linear(x, W[f"{name}.weight"], bias=W[f"{name}.bias"])
+
+
+def attention(x: Tensor, name: str) -> Tensor:
+    q, k, v = (
+        Permute(SplitHeads(linear(x, f"{name}.{proj}_proj"), heads=2, head_dim=96), (1, 0, 2))
+        for proj in ("q", "k", "v")
+    )
+    q = Mul(q, 96 ** -0.5)
+    logits = Matmul(q, Permute(k, (0, 2, 1)))
+    keys = Constant(W[f"{name}.emb_rel_k"])
+    values = Constant(W[f"{name}.emb_rel_v"])
+    length = Dim(x, 0)
+    row = Reshape(Iota(length), (-1, 1))
+
+    # Relative embeddings are zero outside the nine positions around each query.
+    def relative(tensor: Tensor, columns: Tensor, width: int | Tensor) -> Tensor:
+        coords = Stack((Broadcast(row, Shape(columns)), columns), axis=2, rank=2)
+        valid = Select(Compare(columns, 0, predicate="ge"), Compare(columns, width, predicate="lt"), False)
+        result = Gather(Permute(tensor, (1, 2, 0)), indices=coords, mask=valid, fill=0.0)
+        return Permute(result, (2, 0, 1))
+
+    rel_logits = Matmul(q, Permute(keys, (0, 2, 1)))
+    offsets = Add(Sub(Iota(length), row), 4)
+    weights = Softmax(Add(logits, relative(rel_logits, offsets, 9)))
+    rel_weights = relative(weights, Add(row, Iota(5, start=-4)), length)
+    output = Add(Matmul(weights, v), Matmul(rel_weights, values))
+    return linear(MergeHeads(Permute(output, (1, 0, 2))), f"{name}.out_proj")
+
+
+def encode(tokens: Tensor) -> Tensor:
+    x = Mul(Embedding(tokens, W["text_encoder.embed_tokens.weight"]), 192 ** 0.5)
+    for i in range(6):
+        name = f"text_encoder.encoder.layers.{i}"
+        x = norm(Add(x, attention(x, f"{name}.attention")), f"{name}.layer_norm")
+        y = conv(Permute(x, (1, 0)), f"{name}.feed_forward.conv_1", 3)
+        y = conv(Relu(y), f"{name}.feed_forward.conv_2", 3)
+        x = norm(Add(x, Permute(y, (1, 0))), f"{name}.final_layer_norm")
+    return Permute(x, (1, 0))
+
+
+def dds(x: Tensor, name: str) -> Tensor:
+    for i in range(3):
+        y = conv(x, f"{name}.convs_dilated.{i}", 3, dilation=3**i, groups=192)
+        y = Gelu(norm(Permute(y, (1, 0)), f"{name}.norms_1.{i}"))
+        y = conv(Permute(y, (1, 0)), f"{name}.convs_pointwise.{i}")
+        y = Gelu(norm(Permute(y, (1, 0)), f"{name}.norms_2.{i}"))
+        x = Add(x, Permute(y, (1, 0)))
+    return x
+
+
+def inverse_spline(x: Tensor, params: Tensor) -> Tensor:
+    # Prefix sums of ten bin sizes give the nine interior knots.
+    indices = Iota(10)
+    prefix = Cast(Compare(Reshape(indices, (10, 1)), Iota(9), predicate="le"), "fp32")
+
+    def knots(start: int) -> Tensor:
+        logits = Slice(params, axis=1, start=start, stop=start + 10, rank=2)
+        sizes = Add(Mul(Softmax(Div(logits, 192 ** 0.5)), 0.99), 0.001)
+        return Sub(Mul(Matmul(sizes, prefix), 10.0), 5.0)
+
+    widths, heights = knots(0), knots(10)
+    slopes = Add(Softplus(Slice(params, axis=1, start=20, rank=2)), 0.001)
+    slopes = Pad(slopes, padding=((0, 0), (1, 1)), fill=1.0)
+    y = Clip(x, -5.0, 5.0)
+    passed = Compare(Reshape(y, (-1, 1)), heights, predicate="ge")
+    bins = Cast(Sum(Cast(passed, "fp32"), axes=(1,)), "int64")
+    rows = Iota(Dim(y, 0))
+    left = Stack((rows, bins), axis=1, rank=1)
+    right = Stack((rows, Add(bins, 1)), axis=1, rank=1)
+
+    def interval(interior: Tensor) -> tuple[Tensor, Tensor]:
+        table = Pad(interior, padding=((0, 0), (1, 0)), fill=-5.0)
+        table = Pad(table, padding=((0, 0), (0, 1)), fill=5.0)
+        start = Gather(table, indices=left)
+        return start, Sub(Gather(table, indices=right), start)
+
+    x0, width = interval(widths)
+    y0, height = interval(heights)
+    d0, d1 = Gather(slopes, indices=left), Gather(slopes, indices=right)
+    delta = Div(height, width)
+    offset = Sub(y, y0)
+    term = Mul(offset, Sub(Add(d0, d1), Mul(delta, 2)))
+    a = Add(Mul(height, Sub(delta, d0)), term)
+    b = Sub(Mul(height, d0), term)
+    c = Mul(delta, offset)
+    discriminant = Add(Mul(b, b), Mul(Mul(a, c), 4))
+    root = Div(Mul(c, 2), Add(b, Sqrt(discriminant)))
+    return Select(Compare(x, y, predicate="eq"), Add(x0, Mul(root, width)), x)
+
+
+def durations(hidden: Tensor, noise: Tensor) -> Tensor:
+    name = "duration_predictor"
+    context = dds(conv(hidden, f"{name}.conv_pre"), f"{name}.conv_dds")
+    context = conv(context, f"{name}.conv_proj")
+    z = Mul(noise, 0.8)
+    a, b = (Gather(z, indices=Iota(i + 1, start=i)) for i in (0, 1))
+    for i in (4, 3, 2):
+        flow = f"{name}.flows.{i}"
+        h = Add(conv(Reshape(b, (1, -1)), f"{flow}.conv_pre"), context)
+        h = conv(dds(h, f"{flow}.conv_dds"), f"{flow}.conv_proj")
+        a, b = b, inverse_spline(a, Permute(h, (1, 0)))
+    shifts = Constant(W[f"{name}.flows.0.translate"])
+    scales = Constant(W[f"{name}.flows.0.log_scale"])
+    shift = Gather(shifts, indices=Iota(1))
+    log_scale = Gather(scales, indices=Iota(1))
+    return Mul(Sub(b, shift), Exp(Mul(log_scale, -1.0)))
+
+
+def split(x: Tensor, size: int) -> tuple[Tensor, Tensor]:
+    return Slice(x, axis=0, stop=size, rank=2), Slice(x, axis=0, start=size, rank=2)
+
+
+def sample_prior(hidden: Tensor, log_duration: Tensor, noise: Tensor) -> tuple[Tensor, Tensor]:
+    lengths = Exp(log_duration)
+    whole = Cast(lengths, "int64")
+    durations = Add(whole, Cast(Compare(lengths, Cast(whole, "fp32"), predicate="gt"), "int64"))
+    durations = Cast(durations, "fp32")
+    count = Cast(Sum(durations, axes=(0,)), "int64")
+    truncated = Compare(count, MAX_FRAMES, predicate="gt")
+    # Keep the frame count in the output shape so the decoder can reuse it without GPU reads.
+    frames, = If(
+        truncated,
+        then_branch=lambda: (Iota(MAX_FRAMES),),
+        else_branch=lambda: (Iota(Clip(count, 1, MAX_FRAMES)),),
+    )
+
+    # A frame belongs to the first token whose cumulative end is past it.
+    ends = CumSum(durations, rank=1)
+    past = Compare(Cast(Reshape(frames, (-1, 1)), "fp32"), ends, predicate="ge")
+    index = Cast(Sum(Cast(past, "fp32"), axes=(1,)), "int64")
+    stats = conv(hidden, "text_encoder.project")
+    means, logs = split(Take(stats, index, axis=1, rank=2), 192)
+    eps = Permute(Take(noise, frames, rank=2), (1, 0))
+    return Add(means, Mul(Mul(eps, Exp(logs)), 0.667)), truncated
+
+
+def wavenet(x: Tensor, name: str) -> Tensor:
+    for i in range(4):
+        a, b = split(conv(x, f"{name}.in_layers.{i}", 5), 192)
+        y = conv(Mul(Tanh(a), Sigmoid(b)), f"{name}.res_skip_layers.{i}")
+        if i < 3:
+            residual, y = split(y, 192)
+            x = Add(x, residual)
+        result = y if i == 0 else Add(result, y)
+    return result
+
+
+def reverse_flow(x: Tensor) -> Tensor:
+    reverse = Iota(-1, start=191, step=-1)
+    for i in reversed(range(4)):
+        name = f"flow.flows.{i}"
+        first, second = split(Take(x, reverse, rank=2), 96)
+        y = wavenet(conv(first, f"{name}.conv_pre"), f"{name}.wavenet")
+        second = Sub(second, conv(y, f"{name}.conv_post"))
+        x = Concat((first, second), axis=0, rank=2)
+    return x
+
+
+def leaky_relu(x: Tensor, slope: float = 0.1) -> Tensor:
+    return Maximum(x, Mul(x, slope))
+
+
+def decode(x: Tensor) -> Tensor:
+    x = conv(x, "decoder.conv_pre", 7)
+    for i, stride in enumerate((8, 8, 2, 2)):
+        name = f"decoder.upsampler.{i}"
+        x = ConvTranspose(
+            leaky_relu(x), W[f"{name}.weight"], bias=W[f"{name}.bias"],
+            kernel=(2 * stride,), stride=stride, padding=stride // 2,
+        )
+        activated = leaky_relu(x)
+        for j, kernel in enumerate((3, 7, 11)):
+            name = f"decoder.resblocks.{3 * i + j}"
+            y = x
+            for k, dilation in enumerate((1, 3, 5)):
+                z = activated if k == 0 else leaky_relu(y)
+                z = conv(z, f"{name}.convs1.{k}", kernel, dilation)
+                y = Add(y, conv(leaky_relu(z), f"{name}.convs2.{k}", kernel))
+            total = y if j == 0 else Add(total, y)
+        x = Div(total, 3.0)
+    x = Conv(leaky_relu(x, 0.01), W["decoder.conv_post.weight"], kernel=(7,), padding=3)
+    return Reshape(Tanh(x), (-1,))
+
+
+with Graph() as graph:
+    tokens = Input(name="tokens", shape=(None,), dtype="int32", maximum_shape=(MAX_TOKENS,))
+    duration_noise = Input(name="duration_noise", shape=(2, None), dtype="fp32", maximum_shape=(2, MAX_TOKENS))
+    noise = Input(name="noise", shape=(MAX_FRAMES, 192), dtype="fp32")
+    hidden = encode(tokens)
+    log_duration = durations(hidden, duration_noise)
+    prior, truncated = sample_prior(hidden, log_duration, noise)
+    spectrogram = reverse_flow(prior)
+    Output(decode(spectrogram), name="audio")
+    Output(truncated, name="truncated")
