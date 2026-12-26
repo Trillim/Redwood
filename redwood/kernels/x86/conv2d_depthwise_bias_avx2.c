@@ -1,8 +1,11 @@
 #include "common.h"
 #include <immintrin.h>
 
+enum { CHANNELS = 32, ROWS = 8 };
+
 typedef struct {
     size_t channels, height, width, size, pixel_stride;
+    uint32_t flattened;
 } Parameters;
 typedef struct {
     const float *x, *w, *bias;
@@ -15,6 +18,7 @@ static RedwoodStatus requirements(const void *parameters, size_t *inputs, size_t
     const Parameters *p = parameters;
     inputs[0] = inputs[1] = inputs[2] = outputs[0] = *scratch = 0;
     if (!p->channels || !p->width || !p->height || p->channels > 4096 || p->width > 1024 || p->height > 1024 ||
+        (p->flattened && (p->channels % CHANNELS || p->pixel_stride != p->channels)) ||
         (p->pixel_stride != 1 && p->pixel_stride != p->channels) ||
         (p->size != 3 && p->size != 5 && p->size != 7)) {
         return REDWOOD_ERROR;
@@ -76,6 +80,51 @@ __attribute__((target("avx2,fma"))) static RedwoodStatus compute(void *opaque, s
     return REDWOOD_OK;
 }
 
+__attribute__((target("avx2,fma"))) static RedwoodStatus channels_last(void *opaque, size_t tile, size_t worker) {
+    (void)worker;
+    const Task *t = opaque;
+    const Parameters *p = t->p;
+    size_t k = p->size, n = p->channels;
+    size_t ch = tile % (n / CHANNELS) * CHANNELS, row = tile / (n / CHANNELS) * ROWS;
+    const float padding[CHANNELS] = {0};
+    __m256 filters[49][CHANNELS / 8];
+    for (size_t i = 0; i < k * k; ++i) {
+        for (size_t j = 0; j < CHANNELS; j += 8) {
+            float block[8];
+            for (size_t c = 0; c < 8; ++c) {
+                block[c] = t->w[(ch + j + c) * k * k + i];
+            }
+            filters[i][j / 8] = _mm256_loadu_ps(block);
+        }
+    }
+    for (size_t y = row; y < row + ROWS && y < p->height; ++y) {
+        for (size_t x = 0; x < p->width; ++x) {
+            if (!(x % 64) && t->ctx->is_cancelled(t->ctx->cancellation_context)) {
+                return REDWOOD_CANCELLED;
+            }
+            __m256 sums[CHANNELS / 8];
+            for (size_t c = 0; c < CHANNELS; c += 8) {
+                sums[c / 8] = _mm256_loadu_ps(t->bias + ch + c);
+            }
+            for (size_t j = 0; j < k; ++j) {
+                size_t iy = y + j - k / 2;
+                for (size_t i = 0; i < k; ++i) {
+                    size_t ix = x + i - k / 2;
+                    const float *input = iy < p->height && ix < p->width
+                        ? t->x + (iy * p->width + ix) * n + ch : padding;
+                    for (size_t c = 0; c < CHANNELS; c += 8) {
+                        sums[c / 8] = _mm256_fmadd_ps(_mm256_loadu_ps(input + c), filters[j * k + i][c / 8], sums[c / 8]);
+                    }
+                }
+            }
+            for (size_t c = 0; c < CHANNELS; c += 8) {
+                _mm256_storeu_ps(t->y + (y * p->width + x) * n + ch + c, sums[c / 8]);
+            }
+        }
+    }
+    return REDWOOD_OK;
+}
+
 REDWOOD_KERNEL RedwoodStatus redwood_x86_conv2d_depthwise_bias_avx2(void *const *outputs,
                                                                     const void *const *inputs, void *scratch,
                                                                     const void *parameters,
@@ -86,6 +135,10 @@ REDWOOD_KERNEL RedwoodStatus redwood_x86_conv2d_depthwise_bias_avx2(void *const 
     }
     Task t = {inputs[0], inputs[1], inputs[2], outputs[0], parameters, context};
     const RedwoodThreadPool *pool = context->thread_pool;
+    if (t.p->flattened) {
+        size_t tiles = (t.p->channels / CHANNELS) * ((t.p->height + ROWS - 1) / ROWS);
+        return pool->run(pool->context, tiles, channels_last, &t);
+    }
     return pool->run(pool->context, t.p->channels, compute, &t);
 }
 
@@ -119,6 +172,13 @@ REDWOOD_KERNEL const char *redwood_x86_conv2d_depthwise_bias_avx2_rdl(void) {
            "    )\n"
            "\n"
            "\n"
+           "def flattened(x: Tensor, weight: Tensor, bias: Tensor, *, kernel: tuple[int, ...],\n"
+           "              stride=1, padding=0, dilation=1, groups: int = 1) -> tuple[Tensor, ...]:\n"
+           "    y, = pattern(x, weight, bias, kernel=kernel, stride=stride, padding=padding, dilation=dilation, groups=groups)\n"
+           "    return (Reshape(Permute(y, (1, 2, 0)), (-1,)),)\n"
+           "\n"
+           "pattern_variants = {flattened: ('x', 'weight', 'bias')}\n"
+           "\n"
            "def bind(c):\n"
            "    x, w, b = (c.inputs[name] for name in ('x', 'weight', 'bias'))\n"
            "    for v in (x, w, b, c.outputs[0]):\n"
@@ -147,7 +207,6 @@ REDWOOD_KERNEL const char *redwood_x86_conv2d_depthwise_bias_avx2_rdl(void) {
            "        c.attrs.get('groups', 1) != ch\n"
            "        or tuple(d.value for d in w.shape) != (ch, 1, *k)\n"
            "        or b.shape != x.shape[:1]\n"
-           "        or c.outputs[0].shape != x.shape\n"
            "        or ch > 4096\n"
            "        or max(h, width) > 1024\n"
            "    ):\n"
@@ -158,7 +217,13 @@ REDWOOD_KERNEL const char *redwood_x86_conv2d_depthwise_bias_avx2_rdl(void) {
            "        if x.strides != (sc, sy, sx):\n"
            "            raise ValueError('requires CHW or HWC storage')\n"
            "        stride = ch\n"
-           "    return dict(channels=ch, height=h, width=width, size=k[0], pixel_stride=stride)\n";
+           "    flat = len(c.outputs[0].shape) == 1\n"
+           "    if flat:\n"
+           "        if stride != ch or ch % 32 or c.outputs[0].shape[0].value != h * width * ch:\n"
+           "            raise ValueError('requires channels-last storage in blocks of 32')\n"
+           "    elif c.outputs[0].shape != x.shape:\n"
+           "        raise ValueError('requires matching output shape')\n"
+           "    return dict(channels=ch, height=h, width=width, size=k[0], pixel_stride=stride, flattened=int(flat))\n";
 }
 
 REDWOOD_KERNEL const RedwoodParameterSchema *redwood_x86_conv2d_depthwise_bias_avx2_parameters(void) {
@@ -166,10 +231,11 @@ REDWOOD_KERNEL const RedwoodParameterSchema *redwood_x86_conv2d_depthwise_bias_a
                                               {"height", "size_t", offsetof(Parameters, height), NULL},
                                               {"width", "size_t", offsetof(Parameters, width), NULL},
                                               {"size", "size_t", offsetof(Parameters, size), NULL},
-                                              {"pixel_stride", "size_t", offsetof(Parameters, pixel_stride), NULL}};
+                                              {"pixel_stride", "size_t", offsetof(Parameters, pixel_stride), NULL},
+                                              {"flattened", "uint32_t", offsetof(Parameters, flattened), NULL}};
     static const size_t inputs[] = {4, 4, 4}, outputs[] = {4};
     static const RedwoodParameterSchema schema = {
-        sizeof(Parameters), REDWOOD_ALIGNOF(Parameters), 5, fields, 3, 1, requirements, NULL, inputs, outputs, 1};
+        sizeof(Parameters), REDWOOD_ALIGNOF(Parameters), 6, fields, 3, 1, requirements, NULL, inputs, outputs, 1};
     return &schema;
 }
 
