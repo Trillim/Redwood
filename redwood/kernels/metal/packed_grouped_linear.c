@@ -83,11 +83,27 @@ kernel void prepare(
     }
 }
 
+template<uint format>
 static inline float4 load_weight(
     device const uchar *weight, constant Layout &p, uint row, uint k
 ) {
-    uint type = p.weight_dtype;
+    uint type = format ? format : p.weight_dtype;
     size_t total = size_t(p.outputs) * p.groups;
+    // Keep fixed-width group addressing independent of the variable-width formats.
+    if (type == GRP_INT4 || type == GRP_INT8) {
+        size_t group = size_t(row) * p.groups + k / 32;
+        size_t bytes = type == GRP_INT4 ? 16 : 32;
+        device const uchar *scales = weight + total * bytes;
+        ushort bits = as_type<ushort>(*reinterpret_cast<device const packed_uchar2 *>(scales + 2 * group));
+        float scale = as_type<float>(uint(bits) << 16);
+        if (type == GRP_INT8) {
+            auto codes = reinterpret_cast<device const packed_char4 *>(weight + group * 32 + k % 32);
+            return float4(*codes) * scale;
+        }
+        auto packed = reinterpret_cast<device const packed_uchar4 *>(weight + group * 16 + k % 16);
+        uint4 codes = (uint4(*packed) >> (k % 32 / 16 * 4)) & 15;
+        return (float4(codes) - 8) * scale;
+    }
     uint offset = k % p.group_width;
     size_t block = size_t(row) * p.groups + k / p.group_width;
     device const uchar *data = weight + block * p.group_bytes;
@@ -103,7 +119,7 @@ static inline float4 load_weight(
     }
     ushort bits = as_type<ushort>(*reinterpret_cast<device const packed_uchar2 *>(scales + 2 * block));
     float scale = as_type<float>(uint(bits) << 16);
-    if (type == GRP_INT8 || type == ROW_INT8) {
+    if (type == ROW_INT8) {
         auto codes = reinterpret_cast<device const char *>(data);
         if (offset + 4 <= p.group_width) {
             return float4(*reinterpret_cast<device const packed_char4 *>(codes + offset)) * scale;
@@ -127,14 +143,12 @@ static inline float4 load_weight(
     }
     uint4 packed = uint4(*reinterpret_cast<device const packed_uchar4 *>(data + offset % 16));
     uint4 codes = (packed >> (offset / 16 * 4)) & 15;
-    if (type == GRP_INT5) {
-        uint upper = high[block * 4 + offset / 8] >> (offset % 8);
-        codes |= ((uint4(upper) >> uint4(0, 1, 2, 3)) & 1) << 4;
-        return (float4(codes) - 16) * scale;
-    }
-    return (float4(codes) - 8) * scale;
+    uint upper = high[block * 4 + offset / 8] >> (offset % 8);
+    codes |= ((uint4(upper) >> uint4(0, 1, 2, 3)) & 1) << 4;
+    return (float4(codes) - 16) * scale;
 }
 
+template<uint format>
 kernel void project_vector(
     device const float *x [[buffer(0)]], device const uchar *weight [[buffer(1)]],
     device uchar *output [[buffer(2)]], constant Layout &p [[buffer(3)]],
@@ -143,61 +157,76 @@ kernel void project_vector(
     uint column = pos.x / 32;
     x += size_t(pos.y) * p.padded;
     float sum = 0;
+    #pragma clang loop unroll_count(4)
     for (uint k = lane * 4; k < p.width; k += 128) {
         float4 values = *reinterpret_cast<device const float4 *>(x + k);
-        sum += dot(values, load_weight(weight, p, column, k));
+        sum += dot(values, load_weight<format>(weight, p, column, k));
     }
     sum = simd_sum(sum);
     if (!lane) store_value(output, size_t(pos.y) * p.outputs + column, p.output_dtype, sum);
 }
 
+template<uint tile, uint format>
 kernel void project_matrix(
     device const float *x [[buffer(0)]], device const uchar *weight [[buffer(1)]],
     device uchar *output [[buffer(2)]], constant Layout &p [[buffer(3)]],
     uint2 group [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
     uint simd [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]
 ) {
-    constexpr uint tile = 32, stride = 36;
+    // Narrower depth panels leave space for a second tile while the first is consumed.
+    constexpr uint depth = format ? 16 : 32, stride = format ? 16 : 36, fragments = tile / 16;
+    constexpr uint buffers = format ? 2 : 1;
     uint row = group.y * tile, column = group.x * tile;
-    uint m = simd / 2 * 16, n = simd % 2 * 16;
-    threadgroup float a[tile * stride], b[tile * stride];
-    simdgroup_float8x8 sum[2][2];
-    for (uint i = 0; i < 2; ++i) {
-        for (uint j = 0; j < 2; ++j) sum[i][j] = simdgroup_float8x8(0);
+    uint m = simd / 2 * (tile / 2), n = simd % 2 * (tile / 2);
+    alignas(16) threadgroup float left_tiles[buffers][tile * stride], right_tiles[buffers][tile * stride];
+    simdgroup_float8x8 sum[fragments][fragments];
+    #pragma clang loop unroll(full)
+    for (uint i = 0; i < fragments; ++i) {
+        #pragma clang loop unroll(full)
+        for (uint j = 0; j < fragments; ++j) sum[i][j] = simdgroup_float8x8(0);
     }
-    for (uint k = 0; k < p.width; k += tile) {
-        for (uint t = tid; t < tile * tile / 4; t += 128) {
-            uint i = t / 8, j = t % 8 * 4;
+    for (uint k = 0; k < p.width; k += depth) {
+        auto a = left_tiles[k / depth % buffers];
+        auto b = right_tiles[k / depth % buffers];
+        #pragma clang loop unroll(full)
+        for (uint t = tid; t < tile * (depth / 4); t += 128) {
+            uint i = t / (depth / 4), j = t % (depth / 4) * 4;
             float4 left = 0, right = 0;
             if (row + i < p.rows) {
                 left = *reinterpret_cast<device const float4 *>(x + size_t(row + i) * p.padded + k + j);
             }
             if (column + i < p.outputs && k + j < p.width) {
-                right = load_weight(weight, p, column + i, k + j);
+                right = load_weight<format>(weight, p, column + i, k + j);
             }
             *reinterpret_cast<threadgroup float4 *>(a + i * stride + j) = left;
             *reinterpret_cast<threadgroup float4 *>(b + i * stride + j) = right;
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        for (uint d = 0; d < tile; d += 8) {
-            simdgroup_float8x8 left[2], right[2];
-            for (uint i = 0; i < 2; ++i) {
+        #pragma clang loop unroll(full)
+        for (uint d = 0; d < depth; d += 8) {
+            simdgroup_float8x8 left[fragments], right[fragments];
+            #pragma clang loop unroll(full)
+            for (uint i = 0; i < fragments; ++i) {
                 simdgroup_load(left[i], a + (m + i * 8) * stride + d, stride);
                 simdgroup_load(right[i], b + (n + i * 8) * stride + d, stride, ulong2(0), true);
             }
-            for (uint i = 0; i < 2; ++i) {
-                for (uint j = 0; j < 2; ++j) {
+            #pragma clang loop unroll(full)
+            for (uint i = 0; i < fragments; ++i) {
+                #pragma clang loop unroll(full)
+                for (uint j = 0; j < fragments; ++j) {
                     simdgroup_multiply_accumulate(sum[i][j], left[i], right[j], sum[i][j]);
                 }
             }
         }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (buffers == 1) threadgroup_barrier(mem_flags::mem_threadgroup);
     }
     row += m + ((lane & 16) >> 2) + ((lane >> 1) & 3);
     column += n + ((lane & 8) >> 1) + ((lane & 1) << 1);
-    for (uint i = 0; i < 2; ++i) {
+    #pragma clang loop unroll(full)
+    for (uint i = 0; i < fragments; ++i) {
         if (row + i * 8 >= p.rows) continue;
-        for (uint j = 0; j < 2; ++j) {
+        #pragma clang loop unroll(full)
+        for (uint j = 0; j < fragments; ++j) {
             auto values = sum[i][j].thread_elements();
             uint c = column + j * 8;
             size_t start = size_t(row + i * 8) * p.outputs + c;
@@ -206,6 +235,13 @@ kernel void project_matrix(
         }
     }
 }
+
+template [[host_name("project_vector")]] kernel decltype(project_vector<0>) project_vector<0>;
+template [[host_name("project_matrix")]] kernel decltype(project_matrix<32, 0>) project_matrix<32, 0>;
+template [[host_name("project_vector_q4")]] kernel decltype(project_vector<GRP_INT4>) project_vector<GRP_INT4>;
+template [[host_name("project_matrix_q4")]] kernel decltype(project_matrix<64, GRP_INT4>) project_matrix<64, GRP_INT4>;
+template [[host_name("project_vector_q8")]] kernel decltype(project_vector<GRP_INT8>) project_vector<GRP_INT8>;
+template [[host_name("project_matrix_q8")]] kernel decltype(project_matrix<64, GRP_INT8>) project_matrix<64, GRP_INT8>;
 
 #else
 
@@ -276,11 +312,18 @@ REDWOOD_KERNEL RedwoodStatus redwood_metal_packed_grouped_linear(
             {&layout, sizeof(layout)}
         };
         bool vector = layout.rows < 8;
+        size_t tile = 32;
+        const char *entry = vector ? "project_vector" : "project_matrix";
+        if ((vector || layout.rows >= 64) && (type == REDWOOD_GRP_INT4 || type == REDWOOD_GRP_INT8)) {
+            tile = 64;
+            if (vector) entry = type == REDWOOD_GRP_INT4 ? "project_vector_q4" : "project_vector_q8";
+            else entry = type == REDWOOD_GRP_INT4 ? "project_matrix_q4" : "project_matrix_q8";
+        }
         grid = vector
             ? (RedwoodMetalGrid){{p->outputs * 32, layout.rows, 1}, {128, 1, 1}}
-            : (RedwoodMetalGrid){{(p->outputs + 31) / 32 * 128, (layout.rows + 31) / 32, 1}, {128, 1, 1}};
+            : (RedwoodMetalGrid){{(p->outputs + tile - 1) / tile * 128, (layout.rows + tile - 1) / tile, 1}, {128, 1, 1}};
         status = REDWOOD_METAL_DISPATCH(
-            context, redwood_metal_packed_grouped_linear, vector ? "project_vector" : "project_matrix",
+            context, redwood_metal_packed_grouped_linear, entry,
             projection, grid
         );
         if (status != REDWOOD_OK) return status;
