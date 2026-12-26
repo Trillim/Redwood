@@ -2,8 +2,6 @@ typedef struct {
     unsigned int queries, length, values, heads, kv, window, full;
 } Parameters;
 
-enum { PREFILL_GROUPS = 4 };
-
 #if defined(__METAL_VERSION__)
 
 #include <metal_stdlib>
@@ -29,7 +27,7 @@ static inline bfloat4 load_four(device const bfloat *data) {
     return as_type<bfloat4>(ushort4(*reinterpret_cast<device const packed_ushort4 *>(data)));
 }
 
-template <bool shared>
+template <bool shared, uint groups = 1>
 kernel void attention(
     device const bfloat *q [[buffer(0)]], device const bfloat *k [[buffer(1)]],
     device const bfloat *v [[buffer(2)]], device const bfloat *rel [[buffer(3)]],
@@ -43,8 +41,7 @@ kernel void attention(
     uint row = ((lane & 16) >> 2) + ((lane >> 1) & 3);
     uint col = ((lane & 8) >> 1) + ((lane & 1) << 1);
     uint ratio = p.heads / p.kv;
-    // Four SIMD groups share a padded 32-key tile. Split decode shares KV across heads.
-    constexpr uint groups = shared ? PREFILL_GROUPS : 1;
+    // SIMD groups share a padded 32-key tile. Split decode shares KV across heads.
     constexpr uint tiles = shared ? 4 : 2;
     constexpr uint pitch = 128 + 8;
     threadgroup bfloat4 staged_k[shared ? tiles * 8 * pitch / 4 : 1];
@@ -84,11 +81,14 @@ kernel void attention(
     for (uint token = first; token < last; token += 8 * tiles) {
         if (shared) {
             #pragma unroll
-            for (uint j = simd; j < 8 * tiles; j += groups) {
-                uint offset = min(token + j, last - 1) * stride + lane * 4;
-                uint slot = j * (pitch / 4) + lane;
-                staged_k[slot] = load_four(k + offset);
-                staged_v[slot] = bfloat4(float4(load_four(v + offset)) * scale);
+            for (uint j = simd * 2 + lane / 16; j < 8 * tiles; j += groups * 2) {
+                uint offset = min(token + j, last - 1) * stride + lane % 16 * 8;
+                uint slot = j * (pitch / 4) + lane % 16 * 2;
+                #pragma unroll
+                for (uint z = 0; z < 2; ++z) {
+                    staged_k[slot + z] = load_four(k + offset + z * 4);
+                    staged_v[slot + z] = bfloat4(float4(load_four(v + offset + z * 4)) * scale);
+                }
             }
             threadgroup_barrier(mem_flags::mem_threadgroup);
         }
@@ -201,7 +201,8 @@ kernel void attention(
 }
 
 template [[host_name("attention")]] kernel decltype(attention<false>) attention<false>;
-template [[host_name("prefill")]] kernel decltype(attention<true>) attention<true>;
+template [[host_name("prefill")]] kernel decltype(attention<true, 4>) attention<true, 4>;
+template [[host_name("wide")]] kernel decltype(attention<true, 8>) attention<true, 8>;
 
 kernel void merge(
     device const float *partial [[buffer(0)]], device const bfloat *gate [[buffer(1)]],
@@ -270,13 +271,15 @@ REDWOOD_KERNEL RedwoodStatus redwood_metal_gated_relative_attention_bf16(
         {inputs[0], 0}, {inputs[1], 0}, {inputs[2], 0}, {inputs[3], 0}, {inputs[4], 0},
         {inputs[5], 0}, {outputs[0], 0}, {blocks ? scratch : outputs[0], 0}, {p, sizeof(*p)}, {&blocks, sizeof(blocks)}
     };
-    const uint32_t rows = 8 * PREFILL_GROUPS, threads = 32 * PREFILL_GROUPS;
-    if (p->queries >= rows) {
+    if (p->queries >= 32) {
+        // Reuse each tile across more queries for long global reads.
+        const bool wide = p->full && p->queries >= 64 && p->length > p->window;
+        const uint32_t rows = wide ? 64 : 32, threads = rows * 4;
         const RedwoodMetalGrid prefill = {
             {threads * ((p->queries + rows - 1) / rows), p->heads, 1}, {threads, 1, 1}
         };
         return REDWOOD_METAL_DISPATCH(
-            context, redwood_metal_gated_relative_attention_bf16, "prefill", bindings, prefill
+            context, redwood_metal_gated_relative_attention_bf16, wide ? "wide" : "prefill", bindings, prefill
         );
     }
     const RedwoodMetalGrid grid = {

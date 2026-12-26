@@ -31,3 +31,9 @@ uv run python "$example/run.py" "$work/metal" "What is the capital of Italy?" --
 The example accepts up to 32,768 prompt tokens, including the chat template, and 1–512 generated tokens. The graph runs prefill and greedy decoding through EOS or the requested limit. Each of the 48 layer visits has its own KV and convolution state, including all three passes through layers 6–17.
 
 Local attention sees the current token and at most 1,023 earlier positions. Before a prompt chunk would use the space reserved for generation, the graph keeps the last 1,023 positions and discards older local entries. This lets decode append without copying a window per token. Global attention retains the full history and scales queries logarithmically beyond position 8,192. Rewinding a prompt replays it from the start because the short convolution histories have already advanced.
+
+## Metal prefill experiments
+
+For long prompts on a Mac with memory to spare, try replacing `4096` with `8192` in the compile command above. The chunk limit controls how many prompt tokens can share expert weights in one pass. It leaves the attention window and generation limit unchanged.
+
+On an M3 Ultra, the 8,192-token build improved prefill on prompts over 31,000 tokens. It reserved 8.36 GiB for intermediate buffers and caches, compared with 4.82 GiB at 4,096. These figures exclude weights. A 4,096-token prompt fits in a single chunk with either build.

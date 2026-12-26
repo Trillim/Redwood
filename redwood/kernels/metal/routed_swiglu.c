@@ -230,35 +230,38 @@ kernel void grouped_matrix(
     uint lane [[thread_index_in_simdgroup]]
 ) {
     constexpr uint K = 32;
+    constexpr uint rows_per_load = sizeof(T) == 2 ? 16 : 32;
+    constexpr uint cols = 2 * rows_per_load;
     constexpr uint rows = sizeof(T) == 2 ? BF16_ROWS : MATRIX_ROWS;
     constexpr uint fragments = rows / 16;
-    threadgroup T input[rows * K], weights[MATRIX_COLS * K];
+    threadgroup T input[rows * K], weights[cols * K];
+    uint pack = sizeof(T) == 2 ? 2 : p.pack;
     uint expert = pos.y;
     order += expert * (p.tokens * p.routes + 1);
     if (bool(order[0] >> 31) != (sizeof(T) == 4)) return;
     uint count = order[0] & 0x7fffffffu;
     if (pos.z * rows >= count) return;
     order += 1;
-    float scale = p.pack == 2 ? outer_scale(amax[expert], denominator[0]) : 1.0f;
+    float scale = pack == 2 ? outer_scale(amax[expert], denominator[0]) : 1.0f;
     uint k = p.k;
-    uint col = pos.x * MATRIX_COLS;
+    uint col = pos.x * cols;
     uint row = tid / 4;
     uint segment = tid % 4;
     auto table = reinterpret_cast<constant packed_float2 *>(values);
     size_t bank = size_t(expert) * p.rows + col + row;
-    codes += bank * (k / p.pack);
-    scales += bank * (k / (32 / p.pack));
-    uint m = sg / 2 * (rows / 2);
-    uint n = sg % 2 * 32;
+    codes += bank * (k / pack);
+    scales += bank * (k / (32 / pack));
+    uint m = sg / (cols / 32) * (rows / 2);
+    uint n = sg % (cols / 32) * 32;
     // Each lane writes one adjacent pair from each 8 x 8 fragment.
     uint item = m + ((lane & 16) >> 2) + ((lane >> 1) & 3);
     uint dest = col + n + ((lane & 8) >> 1) + ((lane & 1) << 1);
 
     for (uint start = pos.z * rows; start < count; start += grid.z * rows) {
-        uint source[rows / 32];
+        uint source[rows / rows_per_load];
         #pragma clang loop unroll(full)
-        for (uint r = 0; r < rows / 32; ++r) {
-            uint slot = order[min(start + row + 32 * r, count - 1)];
+        for (uint r = 0; r < rows / rows_per_load; ++r) {
+            uint slot = order[min(start + row + rows_per_load * r, count - 1)];
             source[r] = (p.gate ? slot / p.routes : slot) * (k / 4) + segment * 2;
         }
         simdgroup_float8x8 sums[fragments][4];
@@ -271,16 +274,16 @@ kernel void grouped_matrix(
             threadgroup_barrier(mem_flags::mem_threadgroup);
             auto activations = reinterpret_cast<threadgroup vec<T, 4> *>(input) + tid * 2;
             #pragma clang loop unroll(full)
-            for (uint r = 0; r < rows / 32; ++r) {
+            for (uint r = 0; r < rows / rows_per_load; ++r) {
                 uint offset = source[r] + i / 4;
-                activations[256 * r] = vec<T, 4>(as_type<float4>(uint4(x[offset]) << 16));
-                activations[256 * r + 1] = vec<T, 4>(as_type<float4>(uint4(x[offset + 1]) << 16));
+                activations[8 * rows_per_load * r] = vec<T, 4>(as_type<bfloat4>(ushort4(x[offset])));
+                activations[8 * rows_per_load * r + 1] = vec<T, 4>(as_type<bfloat4>(ushort4(x[offset + 1])));
             }
             #pragma clang loop unroll(full)
-            for (uint r = 0; r < MATRIX_COLS; r += 32) {
+            for (uint r = 0; r < cols; r += rows_per_load) {
                 uint j = r * k + i + segment * 8;
                 auto dst = reinterpret_cast<threadgroup vec<T, 4> *>(weights + r * K) + tid * 2;
-                if (p.pack == 2) {
+                if (pack == 2) {
                     uchar4 c = reinterpret_cast<device const packed_uchar4 *>(codes)[j / 8];
                     float scale = factors[scales[j / 16]];
                     dst[0] = vec<T, 4>(float4(float2(table[c.x]), float2(table[c.y])) * scale);
@@ -295,6 +298,8 @@ kernel void grouped_matrix(
                 }
             }
             threadgroup_barrier(mem_flags::mem_threadgroup);
+            // Even an empty SIMD group must help stage tiles and reach both barriers.
+            if (start + m >= count) continue;
             #pragma clang loop unroll(full)
             for (uint j = 0; j < K; j += 8) {
                 simdgroup_matrix<T, 8, 8> left[fragments], right[4];
@@ -429,6 +434,8 @@ REDWOOD_KERNEL RedwoodStatus redwood_metal_routed_swiglu(
         RedwoodStatus status = REDWOOD_METAL_DISPATCH(context, redwood_metal_routed_swiglu, entry, bindings, grid);
         if (status != REDWOOD_OK) return status;
         if (p->pack == 2 && items >= p->experts * MIN_ROUTES) {
+            // BF16 tiles have twice as many rows and half as many columns.
+            grid.group[0] = 64;
             grid.threads[2] = (grid.threads[2] + 1) / 2;
             status = REDWOOD_METAL_DISPATCH(context, redwood_metal_routed_swiglu, "grouped_bf16", bindings, grid);
             if (status != REDWOOD_OK) return status;

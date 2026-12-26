@@ -283,10 +283,13 @@ REDWOOD_KERNEL RedwoodStatus redwood_metal_linear_bf16(
 }
 
 REDWOOD_KERNEL const char *redwood_metal_linear_bf16_rdl(void) {
-    return "from redwood.rdl import Linear, Tensor\n"
+    return "from redwood.rdl import Cast, Linear, Tensor\n"
            "from redwood.compiler.kernels.bindings import _linear\n"
            "def pattern(x: Tensor, weight: Tensor) -> tuple[Tensor, ...]:\n"
            "    return (Linear(x, weight),)\n"
+           "def promoted(x: Tensor, weight: Tensor) -> tuple[Tensor, ...]:\n"
+           "    return (Linear(Cast(x, 'fp32'), weight),)\n"
+           "pattern_variants = {promoted: ('x', 'weight')}\n"
            "def bind(context):\n"
            "    for tensor in context.inputs.values():\n"
            "        if tensor.dtype not in ('bf16', 'fp16', 'fp32'):\n"
