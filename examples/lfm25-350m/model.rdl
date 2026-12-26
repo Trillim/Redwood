@@ -7,7 +7,7 @@ processing = {"post": "text", "assets": {"tokenizer": W.root}}
 LAYERS, WIDTH = 16, 1024
 ATTENTION = (2, 5, 8, 10, 12, 14)
 HEADS, KV_HEADS, HEAD_DIM = 16, 8, 64
-CAPACITY, CHUNK, MAX_NEW = 128000, 1024, 4096
+CAPACITY, CHUNK, MAX_NEW = 128000, 4096, 4096
 VOCAB, EOS = 65536, 7
 PROJECTION_DTYPE = "bf16"
 
@@ -40,15 +40,24 @@ def attention(
     return project(MergeHeads(context), f"{name}.out_proj")
 
 
+@Construct
+def gated_conv(
+    mixed: Tensor, weight: Weight, previous: Tensor, *, groups: int
+) -> tuple[Tensor, Tensor]:
+    b = Slice(mixed, axis=1, stop=groups, rank=2)
+    c = Slice(mixed, axis=1, start=groups, stop=2 * groups, rank=2)
+    x = Slice(mixed, axis=1, start=2 * groups, rank=2)
+    sequence = Concat((previous, Permute(Mul(b, x), (1, 0))), axis=1, rank=2)
+    result = Conv(sequence, weight, kernel=(3,), groups=groups)
+    tail = Slice(sequence, axis=1, start=-2, rank=2)
+    return Mul(c, Cast(Permute(result, (1, 0)), "bf16")), tail
+
+
 def short_conv(x: Tensor, name: str, state: Cache) -> Tensor:
     mixed = project(x, f"{name}.in_proj")
-    b = Slice(mixed, axis=1, stop=WIDTH, rank=2)
-    c = Slice(mixed, axis=1, start=WIDTH, stop=2 * WIDTH, rank=2)
-    x = Slice(mixed, axis=1, start=2 * WIDTH, rank=2)
-    y = CausalConv(
-        Mul(b, x), W[f"{name}.conv.weight"], kernel=3, state=state, groups=WIDTH
-    )
-    return project(Mul(c, Cast(y, "bf16")), f"{name}.out_proj")
+    y, tail = gated_conv(mixed, W[f"{name}.conv.weight"], state.read(), groups=WIDTH)
+    state.assign(tail)
+    return project(y, f"{name}.out_proj")
 
 
 def forward(ids: Tensor, positions: Tensor) -> Tensor:

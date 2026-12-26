@@ -4,7 +4,7 @@
 
 #define SIMD __attribute__((target("avx2,fma,avx512f")))
 
-enum { MAX_TASKS = 32, PREFILL_ROWS = 96, PREFILL_KEYS = 128 };
+enum { MAX_TASKS = 32, PREFILL_ROWS = 96, PREFILL_KEYS = 128, MAX_WIDTH = 256 };
 
 typedef struct {
     size_t heads;
@@ -72,7 +72,7 @@ static RedwoodStatus redwood_attention_requirements(const void *parameters, size
         return REDWOOD_OK;
     }
     if (p->rank != 3 || !p->kv_heads || p->heads % p->kv_heads ||
-        (!p->key_dim || p->key_dim % 32 || p->key_dim > 256) || p->value_dim != p->key_dim ||
+        (!p->key_dim || p->key_dim % 32 || p->key_dim > MAX_WIDTH) || p->value_dim != p->key_dim ||
         !redwood_float(p->q_dtype) || p->k_dtype != p->q_dtype || p->v_dtype != p->q_dtype ||
         (p->output_dtype != REDWOOD_BF16 && p->output_dtype != REDWOOD_FP32) || p->q_strides[2] != 1 ||
         p->k_strides[2] != 1 || p->v_strides[2] != 1 || p->causal > 1 || p->windowed ||
@@ -239,6 +239,73 @@ SIMD static void update_weights(float *scores, size_t count, float scale, float 
     *sum += _mm512_reduce_add_ps(total);
 }
 
+SIMD static inline void prefetch_row(const void *base, size_t position, size_t stride, uint32_t dtype) {
+    size_t offset = (position + 16 * stride) * redwood_itemsize(dtype);
+    _mm_prefetch((const char *)base + offset, _MM_HINT_T0);
+    _mm_prefetch((const char *)base + offset + 64, _MM_HINT_T0);
+}
+
+// During decode, adjacent query heads can share each key and value load.
+SIMD static RedwoodStatus decode_pair(void *opaque, size_t tile, size_t worker) {
+    (void)worker;
+    const RedwoodAttentionTask *task = opaque;
+    const RedwoodAttentionParameters *p = task->parameters;
+    size_t width = p->key_dim, head = tile * 2;
+    size_t kv = head / (p->heads / p->kv_heads);
+    float scale = p->default_scale ? 1.0f / sqrtf((float)width) : p->scale;
+    float q[2][MAX_WIDTH], out[2][MAX_WIDTH] = {0}, scores[2][PREFILL_KEYS] = {0};
+    float peak[2] = {-INFINITY, -INFINITY}, sum[2] = {0};
+    for (size_t h = 0; h < 2; ++h) {
+        size_t offset = (head + h) * p->q_strides[0];
+        for (size_t c = 0; c < width; c += 16) {
+            _mm512_storeu_ps(q[h] + c, load16(task->query, offset + c, p->q_dtype));
+        }
+    }
+    for (size_t block = 0; block < p->length; block += PREFILL_KEYS) {
+        if (task->context->is_cancelled(task->context->cancellation_context)) {
+            return REDWOOD_CANCELLED;
+        }
+        size_t count = p->length - block < PREFILL_KEYS ? p->length - block : PREFILL_KEYS;
+        for (size_t j = 0; j < count; ++j) {
+            size_t pos = kv * p->k_strides[0] + (block + j) * p->k_strides[1];
+            if (width >= 64 && p->length - block - j > 16) {
+                prefetch_row(task->keys, pos, p->k_strides[1], p->k_dtype);
+            }
+            __m512 a = _mm512_setzero_ps(), b = _mm512_setzero_ps();
+            for (size_t c = 0; c < width; c += 16) {
+                __m512 key = load16(task->keys, pos + c, p->k_dtype);
+                a = _mm512_fmadd_ps(_mm512_loadu_ps(q[0] + c), key, a);
+                b = _mm512_fmadd_ps(_mm512_loadu_ps(q[1] + c), key, b);
+            }
+            scores[0][j] = _mm512_reduce_add_ps(a);
+            scores[1][j] = _mm512_reduce_add_ps(b);
+        }
+        for (size_t h = 0; h < 2; ++h) {
+            update_weights(scores[h], count, scale, peak + h, sum + h, out[h], width);
+        }
+        for (size_t j = 0; j < count; ++j) {
+            size_t pos = kv * p->v_strides[0] + (block + j) * p->v_strides[1];
+            if (width >= 64 && p->length - block - j > 16) {
+                prefetch_row(task->values, pos, p->v_strides[1], p->v_dtype);
+            }
+            __m512 a = _mm512_set1_ps(scores[0][j]), b = _mm512_set1_ps(scores[1][j]);
+            for (size_t c = 0; c < width; c += 16) {
+                __m512 v = load16(task->values, pos + c, p->v_dtype);
+                _mm512_storeu_ps(out[0] + c, _mm512_fmadd_ps(a, v, _mm512_loadu_ps(out[0] + c)));
+                _mm512_storeu_ps(out[1] + c, _mm512_fmadd_ps(b, v, _mm512_loadu_ps(out[1] + c)));
+            }
+        }
+    }
+    for (size_t h = 0; h < 2; ++h) {
+        __m512 inv = _mm512_set1_ps(sum[h] > 0 ? 1.0f / sum[h] : 1.0f);
+        for (size_t c = 0; c < width; c += 16) {
+            store16(task->output, (head + h) * width + c, p->output_dtype,
+                    _mm512_mul_ps(_mm512_loadu_ps(out[h] + c), inv));
+        }
+    }
+    return REDWOOD_OK;
+}
+
 SIMD static RedwoodStatus prefill_tile(const RedwoodAttentionTask *task, size_t head, size_t first, float *query) {
     const RedwoodAttentionParameters *p = task->parameters;
     size_t width = p->key_dim, rows = p->queries - first;
@@ -349,6 +416,9 @@ REDWOOD_KERNEL RedwoodStatus redwood_x86_attention_prefill_avx512(void *const *o
     }
     RedwoodAttentionTask task = {outputs[0], inputs[0], inputs[1], inputs[2], scratch, p, context};
     const RedwoodThreadPool *pool = context->thread_pool;
+    if (p->queries == 1 && (p->heads / p->kv_heads) % 2 == 0) {
+        return pool->run(pool->context, p->heads / 2, decode_pair, &task);
+    }
     size_t tiles = (p->queries + PREFILL_ROWS - 1) / PREFILL_ROWS;
     size_t lanes = pool->worker_count > MAX_TASKS ? MAX_TASKS : p->heads * tiles;
     return pool->run(pool->context, lanes, prefill, &task);

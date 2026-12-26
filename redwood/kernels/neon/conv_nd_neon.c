@@ -771,44 +771,6 @@ static RedwoodStatus depthwise_short(void *opaque, size_t tile, size_t worker) {
 
 enum { DEPTHWISE_CHANNELS = 64, DEPTHWISE_POSITIONS = 32 };
 
-static RedwoodStatus depthwise_three_bf16(void *opaque, size_t tile, size_t worker) {
-    (void)worker;
-    const Task *task = opaque;
-    size_t channels = task->p->channels, rows = task->output_volume;
-    size_t temporal = rows / DEPTHWISE_POSITIONS + (rows % DEPTHWISE_POSITIONS != 0);
-    size_t first = tile % temporal * DEPTHWISE_POSITIONS;
-    size_t last = rows - first < DEPTHWISE_POSITIONS ? rows : first + DEPTHWISE_POSITIONS;
-    size_t channel = tile / temporal * DEPTHWISE_CHANNELS;
-    size_t end = channels - channel < DEPTHWISE_CHANNELS ? channels : channel + DEPTHWISE_CHANNELS;
-    const uint16_t *weights = task->weight;
-    uint16_t *output = task->output;
-    for (; channel < end; channel += 4) {
-        if (task->context->is_cancelled(task->context->cancellation_context)) {
-            return REDWOOD_CANCELLED;
-        }
-        uint16x4x3_t taps = vld3_u16(weights + channel * 3);
-        float32x4_t w[3];
-        for (size_t i = 0; i < 3; ++i) {
-            w[i] = vreinterpretq_f32_u32(vshll_n_u16(taps.val[i], 16));
-        }
-        size_t index = first * channels + channel;
-        float32x4_t a = load4(task->input, index, REDWOOD_BF16, 1);
-        float32x4_t b = load4(task->input, index + channels, REDWOOD_BF16, 1);
-        for (size_t row = first; row < last; ++row) {
-            float32x4_t c = load4(task->input, (row + 2) * channels + channel, REDWOOD_BF16, 1);
-            float32x4_t sum = vfmaq_f32(vdupq_n_f32(0), a, w[0]);
-            sum = vfmaq_f32(sum, b, w[1]);
-            sum = vfmaq_f32(sum, c, w[2]);
-            for (size_t i = 0; i < 4; ++i) {
-                output[(channel + i) * rows + row] = redwood_to_bf16(sum[i]);
-            }
-            a = b;
-            b = c;
-        }
-    }
-    return REDWOOD_OK;
-}
-
 static float32x4_t depthwise_combine_pairs(float32x4_t lower, float32x4_t upper, bool high) {
     uint64x2_t a = vreinterpretq_u64_f32(lower), b = vreinterpretq_u64_f32(upper);
     return vreinterpretq_f32_u64(high ? vzip2q_u64(a, b) : vzip1q_u64(a, b));
@@ -929,17 +891,6 @@ REDWOOD_KERNEL RedwoodStatus redwood_neon_conv_nd(void *const *outputs, const vo
             task.spatial_contiguous = false;
         }
         spacing *= p->input_shape[axis];
-    }
-    if (p->dimensions == 1 && p->groups == p->channels && p->outputs == p->channels &&
-        p->channels % 4 == 0 && task.output_contiguous && p->input_dtype == REDWOOD_BF16 &&
-        p->weight_dtype == REDWOOD_BF16 && p->output_dtype == REDWOOD_BF16 &&
-        p->kernel[0] == 3 && p->stride[0] == 1 && p->padding[0] == 0 && p->dilation[0] == 1 &&
-        p->channel_stride == 1 && p->input_strides[0] == p->channels &&
-        ((uintptr_t)task.input | (uintptr_t)task.weight | (uintptr_t)task.output) % sizeof(uint16_t) == 0) {
-        const RedwoodThreadPool *pool = context->thread_pool;
-        size_t temporal = task.output_volume / DEPTHWISE_POSITIONS + (task.output_volume % DEPTHWISE_POSITIONS != 0);
-        size_t channels = p->channels / DEPTHWISE_CHANNELS + (p->channels % DEPTHWISE_CHANNELS != 0);
-        return pool->run(pool->context, temporal * channels, depthwise_three_bf16, &task);
     }
     if (p->dimensions == 1 && p->groups == p->channels && p->outputs == p->channels &&
         task.output_contiguous && p->input_dtype == REDWOOD_FP32 && p->output_dtype == REDWOOD_FP32 &&
