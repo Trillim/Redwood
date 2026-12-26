@@ -1,0 +1,153 @@
+from redwood.rdl import *
+
+W = Model("checkpoint")
+processing = {"post": "text", "assets": {"tokenizer": W.root}}
+
+LAYERS = 32
+HEADS, KV_HEADS, HEAD_DIM = 16, 4, 256
+KEY_HEADS, VALUE_HEADS, STATE_DIM = 16, 32, 128
+CAPACITY, MAX_NEW, CHUNK = 262144, 4096, 2048
+VOCAB = 248320
+ROOT = "model.language_model"
+
+
+def norm(x: Tensor, name: str) -> Tensor:
+    return RMSNorm(x, weight=W[f"{name}.weight"], eps=1e-6, weight_offset=1.0, dtype="bf16")
+
+
+def attention(x: Tensor, positions: Tensor, name: str, key: Cache, value: Cache) -> Tensor:
+    projected = Reshape(Cast(Linear(x, W[f"{name}.q_proj.weight"]), "bf16"), (Dim(x, 0), HEADS, 2 * HEAD_DIM))
+    q = Slice(projected, axis=2, stop=HEAD_DIM, rank=3)
+    gate = Reshape(Slice(projected, axis=2, start=HEAD_DIM, rank=3), (Dim(x, 0), -1))
+    k = SplitHeads(Cast(Linear(x, W[f"{name}.k_proj.weight"]), "bf16"), heads=KV_HEADS)
+    v = SplitHeads(Cast(Linear(x, W[f"{name}.v_proj.weight"]), "bf16"), heads=KV_HEADS)
+    q = Rotary(norm(q, f"{name}.q_norm"), positions, dim=64, theta=10_000_000, dtype="bf16")
+    k = Rotary(norm(k, f"{name}.k_norm"), positions, dim=64, theta=10_000_000, dtype="bf16")
+    key.append(k)
+    value.append(v)
+    context = MergeHeads(Attention(q, key.read(), value.read(), dtype="bf16"))
+    return Cast(Linear(Mul(context, Sigmoid(gate)), W[f"{name}.o_proj.weight"]), "bf16")
+
+
+def mlp(x: Tensor, name: str) -> Tensor:
+    return Cast(
+        FFN(
+            x, gate=W[f"{name}.gate_proj.weight"], up=W[f"{name}.up_proj.weight"], down=W[f"{name}.down_proj.weight"]
+        ),
+        "bf16",
+    )
+
+
+def delta_attention(x: Tensor, name: str, convolution: Cache, recurrent: Cache) -> Tensor:
+    length = Dim(x, 0)
+    key_width = KEY_HEADS * STATE_DIM
+    channels = 2 * key_width + VALUE_HEADS * STATE_DIM
+    mixed = Cast(Linear(x, W[f"{name}.in_proj_qkv.weight"]), "bf16")
+    mixed = Silu(
+        Cast(
+            CausalConv(
+                mixed,
+                W[f"{name}.conv1d.weight"],
+                kernel=4,
+                state=convolution,
+                groups=channels,
+            ),
+            "bf16",
+        )
+    )
+    q = Reshape(
+        Slice(mixed, axis=1, stop=key_width, rank=2),
+        (length, KEY_HEADS, STATE_DIM),
+    )
+    k = Reshape(
+        Slice(mixed, axis=1, start=key_width, stop=2 * key_width, rank=2),
+        (length, KEY_HEADS, STATE_DIM),
+    )
+    v = Reshape(
+        Slice(mixed, axis=1, start=2 * key_width, rank=2),
+        (length, VALUE_HEADS, STATE_DIM),
+    )
+    heads = FloorDiv(Iota(VALUE_HEADS), VALUE_HEADS // KEY_HEADS)
+    q, k = Take(q, heads, axis=1, rank=3), Take(k, heads, axis=1, rank=3)
+    beta = Sigmoid(Cast(Linear(x, W[f"{name}.in_proj_b.weight"]), "bf16"))
+    decay = Cast(Linear(x, W[f"{name}.in_proj_a.weight"]), "bf16")
+    decay = Mul(
+        Mul(Exp(Constant(W[f"{name}.A_log"])), -1),
+        Softplus(Add(decay, Constant(W[f"{name}.dt_bias"]))),
+    )
+    result = Cast(GatedDelta(q, k, v, beta=beta, log_decay=decay, state=recurrent), "bf16")
+    gate = Reshape(
+        Cast(Linear(x, W[f"{name}.in_proj_z.weight"]), "bf16"),
+        (length, VALUE_HEADS, STATE_DIM),
+    )
+    result = Mul(
+        RMSNorm(result, weight=W[f"{name}.norm.weight"], eps=1e-6, dtype="bf16"), Silu(gate)
+    )
+    return Cast(Linear(Reshape(result, (length, -1)), W[f"{name}.out_proj.weight"]), "bf16")
+
+
+with Graph() as graph:
+    tokens = Input(name="tokens", shape=(None,), dtype="int32", maximum_shape=(CAPACITY - 1,))
+    reset = Input(name="reset", shape=(), dtype="bool")
+    history = Cache(name="history", shape=(CAPACITY,), dtype="int32", mode="append", axis=0)
+    key_shape = (CAPACITY, KV_HEADS, HEAD_DIM)
+    keys = [Cache(name=f"{i}.key", shape=key_shape, dtype="bf16", mode="append", axis=0) for i in range(LAYERS // 4)]
+    values = [
+        Cache(name=f"{i}.value", shape=key_shape, dtype="bf16", mode="append", axis=0) for i in range(LAYERS // 4)
+    ]
+    conv_shape = ((2 * KEY_HEADS + VALUE_HEADS) * STATE_DIM, 3)
+    state_shape = (VALUE_HEADS, STATE_DIM, STATE_DIM)
+    convolution = {i: Cache(name=f"{i}.conv", shape=conv_shape, dtype="fp32") for i in range(LAYERS) if (i + 1) % 4}
+    memory = {i: Cache(name=f"{i}.state", shape=state_shape, dtype="fp32") for i in range(LAYERS) if (i + 1) % 4}
+    max_gen_tokens = Input(name="max_gen_tokens", shape=(), dtype="int32", minimum=1, maximum=MAX_NEW)
+    prompt_length = Dim(tokens, 0)
+    limit = Minimum(Cast(max_gen_tokens, "int64"), Sub(Constant(CAPACITY), prompt_length))
+    start = ReusePrefix(tokens, history, caches=(*keys, *values, *convolution.values(), *memory.values()), reset=reset)
+
+    def decode(state: tuple[Tensor, ...]) -> tuple[Tensor, ...]:
+        step, position, count, previous, output, _ = state
+        remaining = Sub(prompt_length, position)
+        token_ids = If(
+            Compare(remaining, 0, predicate="gt"),
+            then_branch=lambda: (Take(tokens, Add(position, Iota(Minimum(remaining, CHUNK)))),),
+            else_branch=lambda: (Reshape(previous, (1,)),),
+        )[0]
+        positions = Add(Iota(Dim(token_ids, 0)), position)
+        history.append(token_ids)
+        x = Cast(Embedding(token_ids, W[f"{ROOT}.embed_tokens.weight"]), "bf16")
+        for i in range(LAYERS):
+            name = f"{ROOT}.layers.{i}"
+            hidden = norm(x, f"{name}.input_layernorm")
+            if (i + 1) % 4:
+                update = delta_attention(hidden, f"{name}.linear_attn", convolution[i], memory[i])
+            else:
+                update = attention(hidden, positions, f"{name}.self_attn", keys[i // 4], values[i // 4])
+            x = Add(x, update)
+            x = Add(x, mlp(norm(x, f"{name}.post_attention_layernorm"), f"{name}.mlp"))
+        x = Slice(x, axis=0, start=-1, rank=2)
+        logits = Reshape(Linear(norm(x, f"{ROOT}.norm"), W["lm_head.weight"]), (VOCAB,))
+        token = Greedy(logits)
+        eos = Select(Compare(token, 248046, predicate="eq"), True, Compare(token, 248044, predicate="eq"))
+        position = Add(position, Dim(token_ids, 0))
+        # Intermediate chunks overwrite the same slot without advancing the stream.
+        emit = Compare(position, prompt_length, predicate="ge")
+        output = Scatter(output, indices=Reshape(count, (1,)), values=token)
+        count = Add(count, Select(emit, 1, 0))
+        done = Select(emit, eos, False)
+        return Add(step, 1), position, count, token, output, done
+
+    output = Broadcast(Constant(0, dtype="int32"), (MAX_NEW,))
+    result = While(
+        (Constant(0), start, Constant(0), Constant(0, dtype="int32"), output, Constant(False)),
+        condition=lambda s: Select(
+            Compare(s[0], CAPACITY // CHUNK + MAX_NEW, predicate="lt"),
+            Select(
+                Compare(s[1], CAPACITY, predicate="lt"),
+                Select(Compare(s[2], limit, predicate="lt"), Compare(s[5], False, predicate="eq"), False),
+                False,
+            ),
+            False,
+        ),
+        body=decode,
+    )
+    Output(Slice(result[4], axis=0, stop=result[2], rank=1), name="tokens")

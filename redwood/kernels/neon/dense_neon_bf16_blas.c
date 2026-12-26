@@ -168,12 +168,22 @@ static bool matrix_span(size_t base, size_t rows, size_t columns,
 #if defined(__APPLE__)
 enum { WIDE_BF16_ROWS = 512, WIDE_BF16_PACK_ROWS = 16 };
 
+static bool wide_bf16_shape(const Parameters *p) {
+    if (p->rank != 0 || p->batches != 1 || p->n < 1024 || p->k < 512 ||
+        p->b_dtype != REDWOOD_BF16) {
+        return false;
+    }
+    if (p->m < 64) {
+        return p->m >= 12 && p->n >= 2048 && p->k >= 2048 &&
+            p->a_dtype == REDWOOD_BF16 && p->out_dtype == REDWOOD_BF16;
+    }
+    return (p->a_dtype == REDWOOD_BF16 || p->a_dtype == REDWOOD_FP32) &&
+        (p->out_dtype == REDWOOD_FP32 ||
+         (p->out_dtype == REDWOOD_BF16 && p->a_dtype == REDWOOD_BF16));
+}
+
 static size_t wide_bf16_rows(const Parameters *p) {
-    if (p->rank != 0 || p->batches != 1 || p->m < 64 || p->k < 512 || p->n < 1024 ||
-        (p->a_dtype != REDWOOD_BF16 && p->a_dtype != REDWOOD_FP32) ||
-        (p->out_dtype != REDWOOD_BF16 && p->out_dtype != REDWOOD_FP32) ||
-        (p->out_dtype == REDWOOD_BF16 && p->a_dtype != REDWOOD_BF16) ||
-        p->b_dtype != REDWOOD_BF16 || p->a_col_stride != 1 || p->a_row_stride != p->k ||
+    if (!wide_bf16_shape(p) || p->a_col_stride != 1 || p->a_row_stride != p->k ||
         p->b_row_stride != 1 || p->b_col_stride != p->k ||
         p->n > (1 << 27) / p->k ||
         (1 << 23) / p->k < 64) {
@@ -187,10 +197,7 @@ static size_t wide_bf16_rows(const Parameters *p) {
 }
 
 static size_t wide_bf16_workspace(const Parameters *p) {
-    if (p->rank != 0 || p->batches != 1 || p->m < 64 || p->k < 512 || p->n < 1024 ||
-        (p->a_dtype != REDWOOD_BF16 && p->a_dtype != REDWOOD_FP32) ||
-        (p->out_dtype != REDWOOD_BF16 && p->out_dtype != REDWOOD_FP32) ||
-        (p->out_dtype == REDWOOD_BF16 && p->a_dtype != REDWOOD_BF16) || p->b_dtype != REDWOOD_BF16) {
+    if (!wide_bf16_shape(p)) {
         return 0;
     }
     /* Maximum dimensions must also cover smaller eligible widths and layouts. */
@@ -1884,8 +1891,10 @@ static RedwoodStatus direct_bf16(void *opaque, size_t lane, size_t worker) {
     WideBf16Task *job = opaque;
     const Task *task = job->task;
     const Parameters *p = task->p;
-    size_t begin = lane * p->n / job->lanes;
-    size_t end = (lane + 1) * p->n / job->lanes;
+    /* Split whole output panels to avoid a partial panel on every worker. */
+    size_t grain = p->n % 64 == 0 ? 64 : 1;
+    size_t begin = lane * (p->n / grain) / job->lanes * grain;
+    size_t end = (lane + 1) * (p->n / grain) / job->lanes * grain;
     float *scratch = job->weight + begin * p->k;
     const RedwoodBlas *blas = redwood_blas(task->context);
     MatmulWorkspace matmul_workspace = (MatmulWorkspace)blas->matmul_workspace;
@@ -1927,7 +1936,7 @@ static RedwoodStatus try_wide_bf16(const Task *task, float *scratch, bool *handl
     const RedwoodBlas *blas = redwood_blas(task->context);
     if (compact_bf16(p) && blas->matmul && blas->matmul_workspace) {
         /* The unused FP32 weight buffer provides workspace for a direct BF16 product. */
-        size_t lanes = p->n / 256;
+        size_t lanes = p->n / (p->n >= 2048 ? 128 : 256);
         if (lanes > pool->worker_count) {
             lanes = pool->worker_count;
         }
