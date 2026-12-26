@@ -4,6 +4,7 @@
 enum { BLOCK_M = 512, BLOCK_N = 128, DIRECT_N = 64, BLOCK_K = 256, MAX_LANES = 16 };
 enum { WORKSPACE = BLOCK_M * BLOCK_K + BLOCK_N * BLOCK_K + BLOCK_M * BLOCK_N };
 enum { MR = 6, NR = 16, PACK_M = 288, PACK_N = 384, PACK_K = 128, MAX_NARROW_K = WORKSPACE / NR };
+enum { BLAS_ROWS = 32, SHORT_ROWS = (BLAS_ROWS + MR - 1) / MR * MR };
 _Static_assert(PACK_M % MR == 0 && PACK_N % NR == 0 &&
                (PACK_M + PACK_N) * PACK_K + PACK_M * PACK_N <= WORKSPACE, "packed tile capacity");
 #define VECTOR __attribute__((target("avx2,fma")))
@@ -26,7 +27,7 @@ static size_t ceil_div(size_t n, size_t d) {
 }
 
 static bool prefill_shape(const Parameters *p) {
-    return p->rows >= 32 && p->columns >= 128 && p->width >= 256;
+    return p->rows >= BLAS_ROWS && p->columns >= BLOCK_N && p->width >= 256;
 }
 
 static size_t scratch_lanes(const Parameters *p) {
@@ -51,7 +52,7 @@ static RedwoodStatus requirements(const void *parameters, size_t *inputs,
     outputs[0] = p->rows * p->columns * sizeof(uint16_t);
     if (prefill_shape(p)) {
         *scratch = scratch_lanes(p) * WORKSPACE * sizeof(float);
-    } else if (p->rows >= 32 && p->columns >= 2 * NR && p->width >= 256) {
+    } else if (p->rows >= BLAS_ROWS && p->columns >= 2 * NR && p->width >= 256) {
         // Dynamic upper bounds must cover smaller aligned shapes too.
         size_t width = p->width < MAX_NARROW_K ? p->width : MAX_NARROW_K;
         *scratch = width * (p->columns / NR * NR) * sizeof(float);
@@ -271,7 +272,7 @@ VECTOR static RedwoodStatus pack_narrow(void *opaque, size_t tile, size_t worker
 }
 
 VECTOR static inline __attribute__((always_inline)) RedwoodStatus multiply_block(
-    const Task *task, size_t row, size_t column, size_t m, size_t n, float *a, float *c
+    const Task *task, size_t row, size_t column, size_t m, size_t n, float *a, float *b, float *c
 ) {
     const Parameters *p = task->p;
     for (size_t start = 0; start < p->width; start += PACK_K) {
@@ -283,7 +284,13 @@ VECTOR static inline __attribute__((always_inline)) RedwoodStatus multiply_block
         if (m % MR) {
             memset(a + m * k, 0, (MR - m % MR) * k * sizeof(float));
         }
-        const float *panels = task->scratch + start * n;
+        const float *panels;
+        if (b) {
+            pack_panels(task, column, start, n, k, b);
+            panels = b;
+        } else {
+            panels = task->scratch + start * n;
+        }
         for (size_t j = 0; j < n; j += NR) {
             for (size_t i = 0; i < m; i += MR) {
                 multiply_tile(a + i * k, panels + j * k, c + i * n + j, n, k, start == 0);
@@ -301,7 +308,15 @@ VECTOR static RedwoodStatus narrow_prefill(void *opaque, size_t tile, size_t wor
     size_t row = tile * MR;
     size_t m = p->rows - row < MR ? p->rows - row : MR;
     float a[MR * PACK_K], c[MR * BLOCK_N];
-    return multiply_block(task, row, 0, m, p->columns, a, c);
+    return multiply_block(task, row, 0, m, p->columns, a, NULL, c);
+}
+
+VECTOR static RedwoodStatus short_prefill(void *opaque, size_t tile, size_t worker) {
+    (void)worker;
+    const Task *task = opaque;
+    const Parameters *p = task->p;
+    float a[SHORT_ROWS * PACK_K], b[NR * PACK_K], c[SHORT_ROWS * NR];
+    return multiply_block(task, 0, tile * NR, p->rows, NR, a, b, c);
 }
 
 static RedwoodStatus prefill(void *opaque, size_t lane, size_t worker) {
@@ -371,6 +386,10 @@ REDWOOD_KERNEL RedwoodStatus redwood_x86_linear_bf16_blas_avx2_amd(
         status = pool->run(pool->context, ceil_div(p->width, PACK_K), pack_narrow, &task);
         if (status != REDWOOD_OK) return status;
         return pool->run(pool->context, ceil_div(p->rows, MR), narrow_prefill, &task);
+    }
+    if (aligned && p->rows >= MR && p->rows < BLAS_ROWS && p->columns >= BLOCK_N && p->width >= 256) {
+        // Reuse each weight panel across the prompt without staging the full projection.
+        return pool->run(pool->context, p->columns / NR, short_prefill, &task);
     }
     if (prefill_shape(p)) {
         size_t reserved = scratch_lanes(p);
