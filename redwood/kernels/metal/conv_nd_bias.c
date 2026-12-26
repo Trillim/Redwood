@@ -316,7 +316,7 @@ REDWOOD_KERNEL RedwoodStatus redwood_metal_conv_nd_bias(
         return REDWOOD_METAL_DISPATCH(context, redwood_metal_conv_nd_bias, "depthwise", bindings, grid);
     }
     if (layout.rank == 1 && layout.stride[0] == 1 && layout.spacing[0] == 1 &&
-        !layout.channels_last && layout.positions >= 96 && layout.out_group % 32 == 0 &&
+        !layout.channels_last && layout.positions >= 8 && layout.out_group % 32 == 0 &&
         layout.in_group >= 8 && layout.in_group * layout.taps % 16 == 0 &&
         p->input_dtype == REDWOOD_FP32 &&
         p->weight_dtype == REDWOOD_FP32 && p->bias_dtype == REDWOOD_FP32 &&

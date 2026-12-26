@@ -137,7 +137,13 @@ def sample_prior(hidden: Tensor, log_duration: Tensor, noise: Tensor) -> tuple[T
     durations = Add(whole, Cast(Compare(lengths, Cast(whole, "fp32"), predicate="gt"), "int64"))
     durations = Cast(durations, "fp32")
     count = Cast(Sum(durations, axes=(0,)), "int64")
-    frames = Iota(Clip(count, 1, MAX_FRAMES))
+    truncated = Compare(count, MAX_FRAMES, predicate="gt")
+    # Keep the frame count in the output shape so the decoder can reuse it without GPU reads.
+    frames, = If(
+        truncated,
+        then_branch=lambda: (Iota(MAX_FRAMES),),
+        else_branch=lambda: (Iota(Clip(count, 1, MAX_FRAMES)),),
+    )
 
     # A frame belongs to the first token whose cumulative end is past it.
     ends = CumSum(durations, rank=1)
@@ -146,7 +152,7 @@ def sample_prior(hidden: Tensor, log_duration: Tensor, noise: Tensor) -> tuple[T
     stats = conv(hidden, "text_encoder.project")
     means, logs = split(Take(stats, index, axis=1, rank=2), 192)
     eps = Permute(Take(noise, frames, rank=2), (1, 0))
-    return Add(means, Mul(Mul(eps, Exp(logs)), 0.667)), Compare(count, MAX_FRAMES, predicate="gt")
+    return Add(means, Mul(Mul(eps, Exp(logs)), 0.667)), truncated
 
 
 def wavenet(x: Tensor, name: str) -> Tensor:
