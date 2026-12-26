@@ -261,7 +261,7 @@ REDWOOD_KERNEL RedwoodStatus redwood_metal_linear_bf16(
     bool contiguous_k = p->a_col_stride == 1 && p->b_row_stride == 1;
     if (contiguous_k && p->m <= 4 && p->n <= UINT32_MAX / 256) {
         if ((p->m == 1 || (p->a_dtype == REDWOOD_BF16 && p->a_row_stride == p->k)) &&
-            p->n >= 16384 && p->b_col_stride == p->k && p->k % 4 == 0 &&
+            (p->n >= 16384 || (p->m == 1 && p->k < 2048)) && p->b_col_stride == p->k && p->k % 4 == 0 &&
             p->n * p->k <= UINT32_MAX && p->b_dtype == REDWOOD_BF16 && p->a_dtype != REDWOOD_FP16 &&
             (((uintptr_t)inputs[0] | (uintptr_t)inputs[1]) & 15) == 0) {
             const RedwoodMetalGrid grid = {{p->n * 32, 1, 1}, {128, 1, 1}};
