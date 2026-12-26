@@ -25,4 +25,6 @@ uv run redwood compile "$example/model.rdl" checkpoint="$work/checkpoint" \
 uv run python "$example/run.py" "$work/metal" "What is the capital of Italy?" --max-gen-tokens 256
 ```
 
-The example accepts up to 32,768 prompt tokens, including the chat template, and 1–512 generated tokens. Prefill runs in chunks of 256. Every visit to a layer has its own KV and convolution state, including all three passes through layers 6–17. Local layers retain the preceding 1,023 entries. Global layers keep the full history and apply logarithmic query scaling after position 8,192.
+The example accepts up to 32,768 prompt tokens, including the chat template, and 1–512 generated tokens. Every visit to a layer has its own KV and convolution state, including all three passes through layers 6–17. Local layers retain the preceding 1,023 entries. Global layers keep the full history and apply logarithmic query scaling after position 8,192.
+
+Prefill uses 256-token chunks by default. On Metal, try setting `CHUNK` to 2,048 in a copy of `model.rdl` and compiling that copy. The larger chunks let the GPU reuse expert weights across more tokens. They increase temporary storage from 266 MiB to 2.03 GiB. With eight experts per token, 2,048 tokens fill the grouped kernel’s limit of 16,384 expert selections. Larger chunks fall back to processing selections individually.

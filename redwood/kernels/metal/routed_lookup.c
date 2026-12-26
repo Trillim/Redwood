@@ -1,10 +1,12 @@
 #if defined(__METAL_VERSION__)
 #include <metal_stdlib>
+#include <metal_simdgroup_matrix>
 using namespace metal;
 #else
 #include "common.h"
 #endif
 
+enum { MATRIX_ROWS = 32, MATRIX_COLS = 64 };
 enum { VECTOR_ROWS = 8, TILE = 4, MAX_ITEMS = 16384 };
 
 typedef struct {
@@ -112,6 +114,102 @@ kernel void bucket(
         count += simd_sum(match);
     }
     if (lane == 0) order[0] = count;
+}
+
+// Each threadgroup shares a decoded weight tile across 32 routes from one expert.
+// The four SIMD groups accumulate separate 16 x 32 regions in FP32.
+kernel void grouped_matrix(
+    device const packed_ushort4 *x [[buffer(0)]],
+    device const uint *order [[buffer(1)]],
+    device const uchar *codes [[buffer(2)]],
+    device const uchar *scales [[buffer(3)]],
+    constant float *values [[buffer(4)]],
+    constant float *factors [[buffer(5)]],
+    device float *out [[buffer(6)]],
+    constant Parameters &p [[buffer(7)]],
+    uint3 pos [[threadgroup_position_in_grid]],
+    uint3 grid [[threadgroups_per_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]
+) {
+    constexpr uint K = 32;
+    threadgroup float input[MATRIX_ROWS * K], weights[MATRIX_COLS * K];
+    uint expert = pos.y;
+    order += expert * (p.tokens * p.routes + 1);
+    uint count = order[0];
+    order += 1;
+    uint k = p.k;
+    uint col = pos.x * MATRIX_COLS;
+    uint row = tid / 4;
+    uint segment = tid % 4;
+    auto table = reinterpret_cast<constant packed_float2 *>(values);
+    size_t bank = size_t(expert) * p.rows + col + row;
+    codes += bank * (k / p.pack);
+    scales += bank * (k / (32 / p.pack));
+    uint m = sg / 2 * 16;
+    uint n = sg % 2 * 32;
+    // Each lane writes one adjacent pair from each 8 x 8 fragment.
+    uint item = m + ((lane & 16) >> 2) + ((lane >> 1) & 3);
+    uint dest = col + n + ((lane & 8) >> 1) + ((lane & 1) << 1);
+
+    for (uint start = pos.z * MATRIX_ROWS; start < count; start += grid.z * MATRIX_ROWS) {
+        uint slot = order[min(start + row, count - 1)];
+        uint source = (p.shared ? slot / uint(p.routes) : slot) * (k / 4) + segment * 2;
+        simdgroup_float8x8 sums[2][4];
+        for (uint a = 0; a < 2; ++a) {
+            for (uint b = 0; b < 4; ++b) sums[a][b] = simdgroup_float8x8(0.0f);
+        }
+        for (uint i = 0; i < k; i += K) {
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            auto activations = reinterpret_cast<threadgroup float4 *>(input) + tid * 2;
+            activations[0] = as_type<float4>(uint4(x[source + i / 4]) << 16);
+            activations[1] = as_type<float4>(uint4(x[source + i / 4 + 1]) << 16);
+            #pragma clang loop unroll(full)
+            for (uint r = 0; r < MATRIX_COLS; r += 32) {
+                uint j = r * k + i + segment * 8;
+                auto dst = reinterpret_cast<threadgroup float4 *>(weights + r * K) + tid * 2;
+                if (p.pack == 2) {
+                    uchar4 c = reinterpret_cast<device const packed_uchar4 *>(codes)[j / 8];
+                    float scale = factors[scales[j / 16]];
+                    dst[0] = float4(float2(table[c.x]), float2(table[c.y])) * scale;
+                    dst[1] = float4(float2(table[c.z]), float2(table[c.w])) * scale;
+                } else {
+                    float scale = factors[scales[j / 32]];
+                    for (uint d = 0; d < 2; ++d) {
+                        uchar4 c = reinterpret_cast<device const packed_uchar4 *>(codes)[j / 4 + d];
+                        dst[d] = float4(values[c.x], values[c.y], values[c.z], values[c.w]) * scale;
+                    }
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            #pragma clang loop unroll(full)
+            for (uint j = 0; j < K; j += 8) {
+                simdgroup_float8x8 left[2], right[4];
+                for (uint t = 0; t < 2; ++t) {
+                    simdgroup_load(left[t], input + (m + 8 * t) * K + j, K);
+                }
+                for (uint t = 0; t < 4; ++t) {
+                    simdgroup_load(right[t], weights + (n + 8 * t) * K + j, K, ulong2(0), true);
+                }
+                for (uint a = 0; a < 2; ++a) {
+                    for (uint b = 0; b < 4; ++b) {
+                        simdgroup_multiply_accumulate(sums[a][b], left[a], right[b], sums[a][b]);
+                    }
+                }
+            }
+        }
+        for (uint a = 0; a < 2; ++a) {
+            uint index = start + item + 8 * a;
+            if (index >= count) continue;
+            auto target = out + order[index] * p.rows + dest;
+            for (uint b = 0; b < 4; ++b) {
+                auto v = sums[a][b].thread_elements();
+                target[b * 8] = v[0];
+                target[b * 8 + 1] = v[1];
+            }
+        }
+    }
 }
 
 // Each SIMD group decodes four output rows once for up to four routes.
@@ -244,6 +342,13 @@ REDWOOD_KERNEL RedwoodStatus redwood_metal_routed_lookup(
             {inputs[0], 0}, {scratch, 0}, {inputs[2], 0}, {inputs[3], 0}, {inputs[4], 0},
             {inputs[5], 0}, {outputs[0], 0}, {p, sizeof(*p)}
         };
+        if (p->rows % MATRIX_COLS == 0 && p->k % 32 == 0 && items >= p->experts * MATRIX_ROWS / 2) {
+            size_t batch = p->experts * MATRIX_ROWS;
+            // Extra batches expose parallel work when many routes choose the same expert.
+            size_t batches = (4 * items + batch - 1) / batch;
+            const RedwoodMetalGrid grid = {{p->rows / MATRIX_COLS * 128, p->experts, batches}, {128, 1, 1}};
+            return REDWOOD_METAL_DISPATCH(context, redwood_metal_routed_lookup, "grouped_matrix", project, grid);
+        }
         size_t tiles = (items + p->experts * TILE - 1) / (p->experts * TILE);
         const RedwoodMetalGrid grid = {{p->rows / TILE * 32, p->experts, tiles}, {128, 1, 1}};
         return REDWOOD_METAL_DISPATCH(context, redwood_metal_routed_lookup, "grouped", project, grid);
