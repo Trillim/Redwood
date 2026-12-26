@@ -196,30 +196,12 @@ def _write(data: dict[str, object], output: str | None) -> None:
             stream.write(text)
 
 
-def _call_sites(program: object) -> Counter[str]:
-    counts: Counter[str] = Counter()
-    if isinstance(program, list):
-        for item in program:
-            counts.update(_call_sites(item))
-    elif isinstance(program, dict):
-        name = program.get("kernel")
-        if program.get("op") == "call" and isinstance(name, str):
-            counts[name] += 1
-        elif program.get("op") == "while":
-            counts.update(_call_sites(program["condition"]))
-            counts.update(_call_sites(program["body"]))
-        elif "branches" in program:
-            counts.update(_call_sites(program["branches"]))
-        elif "program" in program:
-            counts.update(_call_sites(program["program"]))
-    return counts
-
-
 def _plan(arguments: list[str]) -> None:
     from ...cli import _checkpoint
     from ...compile import _compile_model
     from ...compiler_dataclasses import _DryRun
     from ...compiler_pydantic_models import _CompileRequest
+    from .analysis import _calls, _scalar_argument_sites
 
     parser = ArgumentParser(
         prog="redwood bench plan",
@@ -248,6 +230,7 @@ def _plan(arguments: list[str]) -> None:
     with redirect_stdout(sys.stderr):
         manifest = _compile_model(request, dry_run=size, progress=started)
     started("")
+    counts = Counter(name for name, _ in _calls(manifest.program))
     _write(
         {
             "backend": manifest.backend,
@@ -267,7 +250,8 @@ def _plan(arguments: list[str]) -> None:
                 name: (end - start) / 1e6
                 for (name, start), (_, end) in pairwise(phases)
             },
-            "selected_kernels": dict(_call_sites(manifest.program).most_common()),
+            "selected_kernels": dict(counts.most_common()),
+            "scalar_argument_sites": _scalar_argument_sites(manifest.program),
         },
         output,
     )

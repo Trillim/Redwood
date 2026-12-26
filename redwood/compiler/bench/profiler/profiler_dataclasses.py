@@ -176,4 +176,5 @@ class _ModelReport:
     caches: dict[str, dict[str, JsonValue]]
     metal_weights_probe: _MetalWeights | None
     steps: list[_Step]
+    scalar_argument_sites: dict[str, int]
     replacements: dict[str, str] = field(default_factory=dict)
