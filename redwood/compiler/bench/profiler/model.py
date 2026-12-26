@@ -16,6 +16,8 @@ from .... import _VERSION, _VERSION_ROOT
 from ....runtime import Runtime, TokenEvent
 from ...artifacts.artifact_pydantic_models import _ExecutableManifest
 from ...kernels.kernel_pydantic_models import _KernelIndex
+from ...kernels.native import _CAPABILITY_FLAGS, _load_library, _read_capabilities
+from .analysis import _scalar_argument_sites
 from .hardware import _device
 from .profiler_dataclasses import (
     _CacheCopy,
@@ -161,8 +163,18 @@ def _replay(req: _ModelRequest) -> _ModelReport:
                 raise ValueError(f"duplicate replacement for {name}")
             replacements[name] = str(source)
             library = f"candidate-{i}.so"
-            (bundle / library).symlink_to((compiled / "custom_kernels.so").resolve())
-            manifest.kernels[name]["library"] = library
+            candidate = (compiled / "custom_kernels.so").resolve()
+            (bundle / library).symlink_to(candidate)
+            # The worker checks the candidate's requirements against the device.
+            required = _read_capabilities(_load_library(candidate), name)
+            metadata = manifest.kernels[name]
+            metadata["library"] = library
+            metadata["capabilities"] = required
+            metadata["features"] = [
+                feature
+                for feature, flag in _CAPABILITY_FLAGS[manifest.backend].items()
+                if required & flag
+            ]
         # Share the original weights and libraries. Only the temporary manifest changes.
         for item in req.directory.iterdir():
             if item.name != "executable.json":
@@ -313,4 +325,5 @@ def _measure_model(req: _ModelRequest) -> _ModelReport:
         if req.probe_metal_weights
         else None,
         steps,
+        _scalar_argument_sites(manifest.program),
     )

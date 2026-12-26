@@ -70,7 +70,7 @@ redwood bench model ./bundle steps/*.npz --timing-only --replace ./edited.c \
   --save-outputs candidate -o edited.json
 ```
 
-Use a trusted source file with the same symbol, capabilities, parameter schema, layouts, aliasing rules and memory requirements. Bench builds it for the bundle backend and uses a temporary manifest with links to the existing files. For Arm and x86 bundles, pass scalar fallback sources as written. Bench applies the same backend prefix to `redwood_scalar_` symbols as the stock build. Creating symbolic links must be allowed. Repeat `--replace` for different kernels. The `replacements` field maps kernel names to source paths. Check the profiled steps to see whether the changed calls executed.
+Use a trusted source file with the same symbol, parameter schema, layouts, aliasing rules and memory requirements. You can change the required hardware features to test a specialized implementation. The worker checks the new requirements against the actual device. Bench builds it for the bundle backend and uses a temporary manifest with links to the existing files. For Arm and x86 bundles, pass scalar fallback sources as written. Bench applies the same backend prefix to `redwood_scalar_` symbols as the stock build. Creating symbolic links must be allowed. Repeat `--replace` for different kernels. The `replacements` field maps kernel names to source paths. Check the profiled steps to see whether the changed calls executed.
 
 The worker checks the native schema and buffer requirements. It cannot tell whether the math, pattern or binding changed. Check the candidate against scalar first and compare the saved outputs on identical inputs. Recompile when matching, binding or allocation changes, and confirm final results with a fresh build.
 
@@ -82,6 +82,7 @@ Use `--timing-only` first. If latency changes at a context boundary, profile ste
 
 * `caches` lists the compiled dtype, capacity shape, size in bytes and update mode by RDL name. A kernel name alone can be misleading about storage precision.
 * `cache_copies` gives the profiled host copy count, bytes and total copy time in microseconds by `read:NAME` or `write:NAME`. These count nonempty copies. The worker's broader `profiled_host_copy_us` includes cache instruction overhead. Use the ordinary pass's `host_copy_bytes` to check whether the same volume moved without profiling.
+* Both plan and model reports include `scalar_argument_sites`. This maps each tensor ID to the number of direct scalar reads in kernel argument keys in the compiled program. For example, 520 references to one length tensor can force repeated host reads on Metal even when the kernel bindings are reused. Look up the ID in `executable.json` to find its producer. The count includes both sides of a branch and counts each loop body once. It does not measure waits.
 * On Metal, `metal_sync_sites` counts executed `if_predicates` and nonempty `cache_snapshots`. Both paths request synchronization before host access. These counts cover two potential sources of waits. A request may find an empty queue, and several requests can share a single wait. The counts exclude the profiler's per-call fences, loop conditions and other synchronization. Copy time alone cannot tell you how long the GPU stalled.
 
 ### Isolate first use
@@ -148,7 +149,7 @@ The CLI traces the chosen pattern to infer output shapes and binds the native ke
 
 Use `--permute x=2,0,1` with `x=56x56x96` to benchmark a convolution that reads channels-last storage as a logical `96x56x56` tensor. The shape and any fixture describe the physical input. Bench applies the RDL view before binding the kernel and its reference. The kernel receives the original bytes, with no timed transpose. Repeat the option for other inputs.
 
-For packed unsigned inputs, use `--random-bits weight` to exercise all bits in each word. For indices, use e.g. `--range ids=0:256` to sample integers from 0 through 255. Repeat either option for other inputs. Keep the seed fixed between revisions.
+For packed unsigned inputs, use `--random-bits weight` to exercise all bits in each word. The preparation budget uses the packed byte count for these inputs, including space for copies. For indices, use e.g. `--range ids=0:256` to sample integers from 0 through 255. Repeat either option for other inputs. Keep the seed fixed between revisions.
 
 To preserve uneven expert routing, save the actual indices with `np.save("routes.npy", indices)` and use `--fixture ids=routes.npy` alongside the usual input specification. Repeat for other inputs. Every implementation receives the same array. The shape and dtype must match exactly. This accepts native NumPy integers, booleans, float16 and float32. For a declared `bf16` input, save the raw BF16 words as a native `uint16` array. For example, `scales=32x4:bf16 --fixture scales=scales.npy` preserves the checkpoint bits. Keep the words unchanged when exporting. A numeric conversion to uint16 would change the data. Avoid combining multiple fixture options for the same input. Compare real routing with uniform and skewed cases at other sizes.
 

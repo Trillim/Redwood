@@ -76,8 +76,6 @@ def _inputs(arguments: list[str], sizes: dict[str, int]) -> dict[str, _Input]:
         inputs[name] = _Input.model_validate({"shape": shape, "dtype": dtype or "fp32"})
     if unused:
         raise ValueError(f"unused dimensions: {', '.join(sorted(unused))}")
-    if sum(prod(item.shape) for item in inputs.values()) * 12 > _MAX_BYTES:
-        raise ValueError("input preparation exceeds benchmark memory budget")
     return inputs
 
 
@@ -102,6 +100,15 @@ def _workload(
         raise ValueError(f"{kernel.name} needs unavailable hardware or libraries")
     if inputs.keys() & attrs.keys():
         raise ValueError("attributes cannot replace tensor inputs")
+    # Packed fixtures come straight from random bytes, bypassing float samples.
+    preparation_bytes = sum(
+        3 * _byte_size(spec.dtype, spec.shape)
+        if name in random_bits and spec.dtype.startswith("uint")
+        else 12 * prod(spec.shape)
+        for name, spec in inputs.items()
+    )
+    if preparation_bytes > _MAX_BYTES:
+        raise ValueError("input preparation exceeds benchmark memory budget")
     with Graph() as graph:
         storage = {
             name: Input(name=name, shape=item.shape, dtype=item.dtype)

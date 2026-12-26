@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from collections import Counter
+from collections.abc import Iterator
 from math import ceil, prod
 from statistics import median
 
@@ -9,6 +10,33 @@ from ....rdl.core.core_pydantic_models import _ConstructArgs, _MatmulArgs, _Redu
 from ....rdl.core.tensor import Tensor
 from ...compiler_dataclasses import _Inference
 from .profiler_dataclasses import _Roof
+
+
+def _calls(program: object) -> Iterator[tuple[str, object]]:
+    if isinstance(program, list):
+        for item in program:
+            yield from _calls(item)
+    elif isinstance(program, dict):
+        name = program.get("kernel")
+        if program.get("op") == "call" and isinstance(name, str):
+            yield name, program.get("argument_key")
+        elif program.get("op") == "while":
+            yield from _calls(program["condition"])
+            yield from _calls(program["body"])
+        elif "branches" in program:
+            yield from _calls(program["branches"])
+        elif "program" in program:
+            yield from _calls(program["program"])
+
+
+def _scalar_argument_sites(program: object) -> dict[str, int]:
+    counts: Counter[str] = Counter()
+    for _, key in _calls(program):
+        if isinstance(key, list):
+            for item in key:
+                if isinstance(item, dict) and item.get("op") == "scalar":
+                    counts[str(item["tensor"])] += 1
+    return dict(counts.most_common())
 
 
 def _operations(region: _Region, inference: _Inference) -> dict[str, int]:
