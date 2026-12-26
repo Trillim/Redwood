@@ -16,7 +16,7 @@ def _main() -> None:
     from argparse import ArgumentParser
 
     arguments = _sys.argv[1:]
-    commands = ("compile", "run", "kernels", "version")
+    commands = ("compile", "run", "kernels", "bench", "version")
     if not arguments or arguments[0] not in commands:
         parser = ArgumentParser(prog="redwood")
         parser.add_argument("command", choices=commands)
@@ -35,7 +35,17 @@ def _main() -> None:
             parser.parse_args(arguments[1:])
             print(_VERSION)
             return
-        if arguments[0] == "compile":
+        if arguments[0] == "bench":
+            from .compiler.bench.profiler.cli import _bench
+
+            try:
+                _bench(arguments[1:])
+            except (OSError, ValueError, RuntimeError) as error:
+                print(f"Benchmark failed: {error}", file=_sys.stderr)
+                for note in getattr(error, "__notes__", ()):
+                    print(note, file=_sys.stderr)
+                raise SystemExit(1) from None
+        elif arguments[0] == "compile":
             from .compiler.cli import _compile
 
             try:
@@ -68,6 +78,8 @@ def _main() -> None:
         print(
             "Execution cancelled."
             if arguments[0] == "run"
+            else "Benchmark cancelled."
+            if arguments[0] == "bench"
             else "Compilation cancelled.",
             file=_sys.stderr,
         )

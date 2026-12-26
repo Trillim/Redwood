@@ -51,6 +51,26 @@ Use existing bits. A new capability needs matching definitions in `redwood/kerne
 - Order bindings by `[[buffer(i)]]`. Use zero constant bytes for buffers and up to 4096 bytes per inline constant. Guard invalid accesses and signal shader errors through the shared `{NULL, 0}` atomic flag.
 - Pass total thread counts and group dimensions to `REDWOOD_METAL_DISPATCH`. The worker handles synchronization and checks cancellation at dispatch. Poll during lengthy host preparation.
 
+## Measure during development
+
+Check `redwood bench plan model.rdl NAME=PATH --backend BACKEND` for the number of call sites per kernel at depth none. Counts include all branches. For implementation-only changes, use `redwood bench model DIR STEP.npz ... --replace edited.c` to measure the same execution plan without rebuilding the weights. Preserve the symbol, layout, binding and memory contract. Repeat the flag for distinct kernels. Recompile the final version to confirm selection.
+
+For compiled models, save each input dictionary with `numpy.savez("step.npz", **inputs)`. Run `redwood bench model DIR STEP.npz ...` to measure each kernel’s share of profiled native time. Reports are JSON on stdout or in a new file with `-o PATH`. Use `--profile-steps 2,11` for selected zero-based steps, `--timing-only` for uninstrumented replay and `--save-outputs DIR` for numerical comparison on identical inputs. For an RDL generation loop, use `--stream --token-input tokens --timing-only` on complete requests to separate time to first token from subsequent decode. The 2× savings estimate applies only to profiled native time. Compare unprofiled step times and output fingerprints after recompiling.
+
+When a step slows down, compare equal-shaped steps across the transition. Check `kernel_call_deltas`, `metal_sync_sites`, named `cache_copies` and cache dtypes before ranking individual kernels. Trace the whole operation. A sparse mask can still feed a dense kernel that loads every key. Check the actual loop bounds and data loads.
+
+Separate packed storage, tile or register precision, accumulation and outputs. Keep weights packed until consumed. Try narrower computation when it can improve throughput. Check scalar correctness and compare end-to-end distributions on identical inputs. A few underflows or different greedy tokens alone do not disqualify a faster path that meets the model’s quality target. Keep the RDL contract for every supported input.
+
+For long contexts, add `--token-input tokens` to model replay and profile early and late requests with equal shapes. Check `wall_delta_ms` and `kernel_time_deltas_us` even when no calls change. In a kernel run, pair related dimensions with `--case L=4096,B=1024 --case L=31415,B=7854` and combine with `--sweep M=1,512` for single and batched queries.
+
+Use `redwood bench list FILTER` to find symbols and arguments. Benchmark the edited file directly, for example `redwood bench redwood/kernels/neon/dense_neon.c x=Mx256 weight=512x256 --sweep M=1,8,64 --threads 4 --against redwood_neon_dense`. In a checkout use `uv run` and build stock kernels once. Inspect per-shape correctness, speedup, dispersion and distance to the estimated roof. The ratio omits fixed costs such as Metal synchronization. Use `--against old/kernel.c --reference scalar/kernel.c` for private builds. Exercise packed words with `--random-bits weight` and bound indices with e.g. `--range ids=0:256`. Use `--fixture ids=routes.npy` to reproduce uneven routing. Keep other input sizes and distributions as holdouts. For a custom fusion without a scalar kernel, use `--parity prior/file.c` to check bitwise agreement with a trusted version. Compare Metal `--batch 1` latency with `--batch 16` throughput. Treat unchecked runs as exploratory. Add `REDWOOD_BENCH_BEGIN(name)` and `REDWOOD_BENCH_END(name)` around host phases and run with `--profile` for a separate instrumented build. See `docs/kernel-bench.md`.
+
+## Experiments with request size
+
+Sweep prefill chunk size separately from context length. Hold the token sequence and KV capacity fixed. Compare one large request with several smaller requests on the same compiled graph. Include a partial final chunk and a decode step near the cache limit. Measure total prompt time and recheck the selected kernels and arena bytes when changing `--max-input-size`.
+
+For sparse attention, vary both the number of queries and the number of visible blocks. Exercise the last block each selector can handle, the first complete block beyond it, ties across the boundary and the partial causal tail. Check scratch sizing and index arithmetic at maximum shape.
+
 ## Build and verify
 
 1. Build stock kernels with `uv run task kernels --backend BACKEND` or custom kernels with `redwood kernels --backend BACKEND FILE.c`. Use unique symbols. Never edit kernel indexes.

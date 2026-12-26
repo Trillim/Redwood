@@ -9,6 +9,8 @@ A kernel implements a model computation in C. It describes that computation in R
 
 A basic kernel can support only contiguous tensors, use no scratch, refuse input/output overlap and execute on one thread. Add more layout or threading support when it benefits the workload.
 
+Use [redwood bench](kernel-bench.md) to check and measure an edited C file before installing it.
+
 ## One file, four exports
 
 Keep each kernel in one `.c` file. Include `common.h` from Redwood and any needed system/SIMD headers. Keep helpers `static` in the same file.
