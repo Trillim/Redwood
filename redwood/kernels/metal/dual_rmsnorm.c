@@ -22,7 +22,8 @@ static inline float norm(float sum, float eps, uint width, uint tid, threadgroup
     uint lane = tid % 32;
     if (!lane) totals[tid / 32] = part;
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    float squares = simd_sum(lane < 8 ? totals[lane] : 0.0f);
+    // A 1,024-thread row contributes exactly one partial sum per lane.
+    float squares = simd_sum(totals[lane]);
     return sqrt(squares / float(width) + eps);
 }
 
@@ -37,15 +38,15 @@ kernel void dual_rmsnorm(
     uint2 gid [[thread_position_in_grid]]
 ) {
     uint offset = gid.y * p.width;
-    threadgroup float first[8], second[8];
+    threadgroup float first[32], second[32];
     float sum = 0.0f;
-    for (uint i = gid.x; i < p.width; i += 256) {
+    for (uint i = gid.x; i < p.width; i += 1024) {
         float value = unpack(x[offset + i]);
         sum += value * value;
     }
     float denominator = norm(sum, p.eps, p.width, gid.x, first);
     sum = 0.0f;
-    for (uint i = gid.x; i < p.width; i += 256) {
+    for (uint i = gid.x; i < p.width; i += 1024) {
         float value = unpack(x[offset + i]) / denominator * (unpack(weight[i]) + p.weight_offset);
         // Both RMSNorm and the residual addition produce BF16.
         ushort y = pack(unpack(residual[offset + i]) + unpack(pack(value)));
@@ -53,7 +54,7 @@ kernel void dual_rmsnorm(
         sum += unpack(y) * unpack(y);
     }
     denominator = norm(sum, p.next_eps, p.width, gid.x, second);
-    for (uint i = gid.x; i < p.width; i += 256) {
+    for (uint i = gid.x; i < p.width; i += 1024) {
         float value = unpack(updated[offset + i]) / denominator;
         output[offset + i] = pack(value * (unpack(next_weight[i]) + p.weight_offset));
     }
@@ -68,7 +69,7 @@ static RedwoodStatus requirements(
     const void *parameters, size_t *inputs, size_t *outputs, size_t *scratch
 ) {
     const Parameters *p = parameters;
-    if (p->width <= 1024 || p->width > UINT32_MAX - 256 || p->rows > UINT32_MAX / p->width ||
+    if (p->width <= 1024 || p->width > UINT32_MAX - 1024 || p->rows > UINT32_MAX / p->width ||
         !isfinite(p->eps) || p->eps < 0 || !isfinite(p->next_eps) || p->next_eps < 0 ||
         !isfinite(p->weight_offset)) return REDWOOD_ERROR;
     inputs[0] = inputs[2] = outputs[0] = outputs[1] = (size_t)p->rows * p->width * sizeof(uint16_t);
@@ -92,7 +93,7 @@ REDWOOD_KERNEL RedwoodStatus redwood_metal_dual_rmsnorm(
         {inputs[0], 0}, {inputs[1], 0}, {inputs[2], 0}, {inputs[3], 0},
         {outputs[0], 0}, {outputs[1], 0}, {p, sizeof(*p)}
     };
-    const RedwoodMetalGrid grid = {{256, p->rows, 1}, {256, 1, 1}};
+    const RedwoodMetalGrid grid = {{1024, p->rows, 1}, {1024, 1, 1}};
     return REDWOOD_METAL_DISPATCH(context, redwood_metal_dual_rmsnorm, "dual_rmsnorm", bindings, grid);
 }
 

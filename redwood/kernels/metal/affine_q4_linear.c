@@ -31,8 +31,20 @@ kernel void vector_q4(
     packed += base * 64 + lane;
     x += id.y * (p.width / 4) + lane;
     float sum = 0;
-    #pragma unroll 4
-    for (uint g = 0; g < groups; ++g) {
+    uint g = 0;
+    #pragma unroll 2
+    for (; g + 2 <= groups; g += 2) {
+        half2 scales = *reinterpret_cast<device const packed_half2 *>(scale + base + g);
+        half2 offsets = *reinterpret_cast<device const packed_half2 *>(offset + base + g);
+        #pragma unroll
+        for (uint j = 0; j < 2; ++j) {
+            uint i = (g + j) * 64;
+            float s = scales[j], z = offsets[j];
+            sum += dot(float4(x[i]), float4(unpack4(packed[i], z, s)));
+            sum += dot(float4(x[i + 32]), float4(unpack4(packed[i + 32], z, s)));
+        }
+    }
+    if (g < groups) {
         float s = scale[base + g], z = offset[base + g];
         float4 w0 = float4(unpack4(packed[g * 64], z, s));
         float4 w1 = float4(unpack4(packed[g * 64 + 32], z, s));
@@ -43,6 +55,29 @@ kernel void vector_q4(
     if (!lane) out[id.y * p.outputs + col] = bfloat(sum);
 }
 
+template <uint Fragments>
+static inline void update_q4(
+    thread simdgroup_float8x8 (&sum)[4][4], threadgroup bfloat *a, threadgroup bfloat *b
+) {
+    #pragma unroll
+    for (uint d = 0; d < 32; d += 8) {
+        simdgroup_matrix<bfloat, 8, 8> l[4], h[4];
+        #pragma unroll
+        for (uint i = 0; i < 4; ++i) {
+            if (i < Fragments) simdgroup_load(l[i], a + i * 256 + d, 32);
+            simdgroup_load(h[i], b + i * 256 + d, 32, ulong2(0), true);
+        }
+        #pragma unroll
+        for (uint i = 0; i < Fragments; ++i) {
+            #pragma unroll
+            for (uint j = 0; j < 4; ++j) {
+                simdgroup_multiply_accumulate(sum[i][j], l[i], h[j], sum[i][j]);
+            }
+        }
+    }
+}
+
+template <bool Aligned>
 kernel void matrix_q4(
     device const bfloat4 *x [[buffer(0)]], device const ushort *packed [[buffer(1)]],
     device const half *scale [[buffer(2)]], device const half *offset [[buffer(3)]],
@@ -76,22 +111,12 @@ kernel void matrix_q4(
         threadgroup_barrier(mem_flags::mem_threadgroup);
         auto a = (threadgroup bfloat *)left[bank] + sg / 2 * 1024;
         auto b = (threadgroup bfloat *)right[bank] + sg % 2 * 1024;
-        #pragma unroll
-        for (uint d = 0; d < 32; d += 8) {
-            simdgroup_matrix<bfloat, 8, 8> l[4], h[4];
-            #pragma unroll
-            for (uint i = 0; i < 4; ++i) {
-                simdgroup_load(l[i], a + i * 256 + d, 32);
-                simdgroup_load(h[i], b + i * 256 + d, 32, ulong2(0), true);
-            }
-            #pragma unroll
-            for (uint i = 0; i < 4; ++i) {
-                #pragma unroll
-                for (uint j = 0; j < 4; ++j) {
-                    simdgroup_multiply_accumulate(sum[i][j], l[i], h[j], sum[i][j]);
-                }
-            }
-        }
+        // Even inactive SIMD groups must stage the next tile and reach its barrier.
+        uint start = row + sg / 2 * 32;
+        if (!Aligned && start >= p.tokens) continue;
+        if (Aligned || p.tokens - start > 16) update_q4<4>(sum, a, b);
+        else if (p.tokens - start > 8) update_q4<2>(sum, a, b);
+        else update_q4<1>(sum, a, b);
     }
     row += sg / 2 * 32 + ((lane & 16) >> 2) + ((lane >> 1) & 3);
     col += sg % 2 * 32 + ((lane & 8) >> 1) + ((lane & 1) << 1);
@@ -108,6 +133,9 @@ kernel void matrix_q4(
         }
     }
 }
+
+template [[host_name("matrix_q4")]] kernel decltype(matrix_q4<true>) matrix_q4<true>;
+template [[host_name("matrix_q4_tail")]] kernel decltype(matrix_q4<false>) matrix_q4<false>;
 
 #else
 
@@ -146,8 +174,9 @@ REDWOOD_KERNEL RedwoodStatus redwood_metal_affine_q4_linear(
     RedwoodMetalGrid grid = vector
         ? (RedwoodMetalGrid){{p->outputs * 32, p->tokens, 1}, {128, 1, 1}}
         : (RedwoodMetalGrid){{(p->outputs + 63) / 64 * 128, (p->tokens + 63) / 64, 1}, {128, 1, 1}};
+    const char *matrix = p->tokens % 64 ? "matrix_q4_tail" : "matrix_q4";
     return REDWOOD_METAL_DISPATCH(
-        context, redwood_metal_affine_q4_linear, vector ? "vector_q4" : "matrix_q4", bindings, grid
+        context, redwood_metal_affine_q4_linear, vector ? "vector_q4" : matrix, bindings, grid
     );
 }
 

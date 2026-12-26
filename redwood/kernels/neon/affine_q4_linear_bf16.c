@@ -44,6 +44,7 @@ typedef struct {
     const RedwoodKernelContext *ctx;
     float *scratch;
     _Atomic size_t next;
+    size_t block;
 } Task;
 
 #if defined(__apple_build_version__) && __clang_major__ <= 17
@@ -100,6 +101,9 @@ BF16 static inline float group(const Task *t, size_t g, const uint16_t *x, uint1
     Bytes b = vreinterpretq_u8_u16(vcombine_u16(values[2], values[3]));
     Bytes lo = vuzp1q_u8(a, b), hi = vuzp2q_u8(a, b);
     float32x4_t sa = vdupq_n_f32(0), sb = sa, sc = sa, sd = sa;
+#if defined(__clang__)
+#pragma clang loop unroll_count(4)
+#endif
     for (int i = 0; i < 256; i += 32) {
         Bytes bytes = vld1q_u8(t->packed + g * 128 + i / 2);
         Bytes even = vandq_u8(bytes, vdupq_n_u8(15)), odd = vshrq_n_u8(bytes, 4);
@@ -127,16 +131,15 @@ BF16 static inline float group(const Task *t, size_t g, const uint16_t *x, uint1
     return vaddvq_f32(vaddq_f32(lhs, rhs));
 }
 
-enum { BLOCK = 16 };
-
 BF16 static RedwoodStatus project(void *data, size_t index, size_t worker) {
     (void)worker;
     const Task *t = data;
     const Parameters *p = t->p;
-    size_t blocks = (p->outputs + BLOCK - 1) / BLOCK;
-    size_t row = index / blocks, first = index % blocks * BLOCK;
+    size_t block = t->block;
+    size_t blocks = (p->outputs + block - 1) / block;
+    size_t row = index / blocks, first = index % blocks * block;
     size_t groups = p->width / 256;
-    for (size_t col = first; col < first + BLOCK && col < p->outputs; ++col) {
+    for (size_t col = first; col < first + block && col < p->outputs; ++col) {
         float sum = 0;
         for (size_t g = 0; g < groups; ++g) {
             if (!(g % 16) && t->ctx->is_cancelled(t->ctx->cancellation_context)) {
@@ -223,10 +226,16 @@ REDWOOD_KERNEL RedwoodStatus redwood_neon_affine_q4_linear_bf16(
     if (context->is_cancelled(context->cancellation_context)) return REDWOOD_CANCELLED;
     const Parameters *p = parameters;
     if (!p->tokens || !p->outputs) return REDWOOD_OK;
-    Task task = {p, inputs[0], inputs[1], inputs[2], inputs[3], outputs[0], context, scratch, 0};
+    Task task = {p, inputs[0], inputs[1], inputs[2], inputs[3], outputs[0], context, scratch, 0, 0};
     if (p->tokens >= 8) return redwood_run_blas(context, LANES, tile, &task);
     const RedwoodThreadPool *pool = context->thread_pool;
-    size_t blocks = (p->outputs + BLOCK - 1) / BLOCK;
+    size_t block = 16;
+    // Split underfilled batches more finely and amortize task overhead on wide projections.
+    if (p->tokens * p->outputs < 16 * pool->worker_count) block = 8;
+    if (p->outputs >= 256 * pool->worker_count) block = 24;
+    if (p->outputs >= 512 * pool->worker_count) block = 32;
+    task.block = block;
+    size_t blocks = (p->outputs + block - 1) / block;
     return pool->run(pool->context, p->tokens * blocks, project, &task);
 }
 
