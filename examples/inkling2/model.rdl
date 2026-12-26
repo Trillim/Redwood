@@ -6,7 +6,8 @@ ROOT = "model.llm"
 WIDTH, INNER, ROUTES = 2304, 1152, 8
 HEADS, KV, DIM, WINDOW = 24, 8, 128, 1024
 VOCAB, EOS = 200058, 200006
-MAX_PROMPT, MAX_NEW, CHUNK = 32768, 512, 256
+MAX_PROMPT, MAX_NEW = 32768, 512
+CHUNK = 256
 CAPACITY = MAX_PROMPT + MAX_NEW
 VISITS = (*range(6), *range(6, 18), *range(6, 18), *range(6, 18), *range(18, 24))
 
@@ -30,22 +31,6 @@ def RoutedLookup(
     scaled = Mul(blocks, Reshape(scale, (tokens, routes, rows, groups, 1)))
     weights = Reshape(scaled, (tokens, routes, rows, Dim(x, 3)))
     return Matmul(x, Permute(weights, (0, 1, 3, 2)))
-
-
-def project(x: Tensor, indices: Tensor, name: str, nvfp4: bool) -> Tensor:
-    result = RoutedLookup(
-        x,
-        indices,
-        Constant(W[name]),
-        Constant(W[name + "_scale"]),
-        Constant(W["e2m1" if nvfp4 else "e4m3"]),
-        Constant(W["e4m3" if nvfp4 else "e8m0"]),
-    )
-    result = Reshape(result, (Dim(x, 0), ROUTES, WIDTH))
-    if nvfp4:
-        outer = Div(Constant(W[name + "_amax"]), Constant(W[name + "_outer_scale_denominator"]))
-        result = Mul(result, Reshape(Gather(outer, indices=indices), (-1, ROUTES, 1)))
-    return Cast(result, "bf16")
 
 
 def softcap(x: Tensor, cap: float) -> Tensor:
@@ -73,34 +58,100 @@ def SoftcappedSwiGLU(x: Tensor, *, gate_cap: float, up_cap: float) -> Tensor:
     return Cast(hidden, "bf16")
 
 
-def moe(x: Tensor, name: str, nvfp4: bool) -> Tensor:
-    logits = Linear(Cast(x, "fp32"), W[name + ".gate.weight"])
-    indices, weights = SigmoidRouting(logits, Constant(W[name + ".gate.bias"]), routes=ROUTES, scale=8.0)
-    fused = project(Reshape(x, (Dim(x, 0), 1, 1, WIDTH)), indices, name + ".experts.w13_weight", nvfp4)
-    hidden = SoftcappedSwiGLU(fused, gate_cap=4.0, up_cap=25.0)
-    hidden = Reshape(hidden, (Dim(x, 0), ROUTES, 1, INNER))
-    out = project(hidden, indices, name + ".experts.w2_weight", nvfp4)
+@Construct
+def RoutedSwiGLU(
+    x: Tensor, indices: Tensor, weights: Tensor,
+    gate: Tensor, gate_scales: Tensor, values: Tensor, factors: Tensor,
+    gate_max: Tensor | None, gate_den: Tensor | None,
+    down: Tensor, down_scales: Tensor,
+    down_max: Tensor | None, down_den: Tensor | None,
+    *, routes: int, width: int, inner: int, gate_cap: float, up_cap: float,
+) -> Tensor:
+    def project(
+        source: Tensor, codes: Tensor, scales: Tensor,
+        amax: Tensor | None, denominator: Tensor | None,
+    ) -> Tensor:
+        result = RoutedLookup(source, indices, codes, scales, values, factors)
+        result = Reshape(result, (Dim(x, 0), routes, Dim(codes, 1)))
+        if amax is not None and denominator is not None:
+            outer = Div(amax, denominator)
+            result = Mul(result, Reshape(Gather(outer, indices=indices), (Dim(x, 0), routes, 1)))
+        return Cast(result, "bf16")
+
+    source = Reshape(x, (Dim(x, 0), 1, 1, width))
+    fused = project(source, gate, gate_scales, gate_max, gate_den)
+    hidden = SoftcappedSwiGLU(fused, gate_cap=gate_cap, up_cap=up_cap)
+    hidden = Reshape(hidden, (Dim(x, 0), routes, 1, inner))
+    out = project(hidden, down, down_scales, down_max, down_den)
+    weights = Reshape(weights, (Dim(x, 0), routes, 1))
     return Cast(Sum(Mul(weights, out), axes=(1,)), "bf16")
 
 
-def short_conv(x: Tensor, name: str, state: Cache, channels: int) -> Tensor:
-    filtered = CausalConv(x, W[name + ".weight"], kernel=4, state=state, groups=channels)
-    return Cast(Mul(Add(Cast(x, "fp32"), filtered), 5 ** -0.5), "bf16")
+def moe(x: Tensor, name: str, nvfp4: bool) -> Tensor:
+    logits = Linear(Cast(x, "fp32"), W[name + ".gate.weight"])
+    indices, weights = SigmoidRouting(logits, Constant(W[name + ".gate.bias"]), routes=ROUTES, scale=8.0)
+    gate = name + ".experts.w13_weight"
+    down = name + ".experts.w2_weight"
+    return RoutedSwiGLU(
+        x, indices, weights, Constant(W[gate]), Constant(W[gate + "_scale"]),
+        Constant(W["e2m1" if nvfp4 else "e4m3"]), Constant(W["e4m3" if nvfp4 else "e8m0"]),
+        Constant(W[gate + "_amax"]) if nvfp4 else None,
+        Constant(W[gate + "_outer_scale_denominator"]) if nvfp4 else None,
+        Constant(W[down]), Constant(W[down + "_scale"]),
+        Constant(W[down + "_amax"]) if nvfp4 else None,
+        Constant(W[down + "_outer_scale_denominator"]) if nvfp4 else None,
+        routes=ROUTES, width=WIDTH, inner=INNER, gate_cap=4.0, up_cap=25.0,
+    )
 
 
-def dynamic_conv(x: Tensor, source: Tensor, name: str, state: Cache) -> Tensor:
-    sequence = Concat((state.read(), Permute(x, (1, 0))), axis=1, rank=2)
-    state.assign(Slice(sequence, axis=1, start=-3, rank=2))
+@Construct
+def ShortConv(
+    x: Tensor, weight: Tensor, previous: Tensor, skip: Tensor | None, *, channels: int, promote: bool
+) -> tuple[Tensor, Tensor]:
+    sequence = Concat((previous, Permute(x, (1, 0))), axis=1, rank=2)
+    filtered = Conv(sequence, weight, kernel=(4,), groups=channels)
+    residual = Add(Cast(x, "fp32"), Permute(filtered, (1, 0)))
+    result = Cast(Mul(residual, 5 ** -0.5), "bf16")
+    if promote:
+        result = Cast(result, "fp32")
+        if skip is not None:
+            result = Add(result, skip)
+    elif skip is not None:
+        result = Cast(Add(skip, result), "bf16")
+    return result, Reshape(Slice(sequence, axis=1, start=-3, rank=2), (channels, 3))
+
+
+def short_conv(
+    x: Tensor, name: str, state: Cache, channels: int, *, skip: Tensor | None = None, promote: bool = False
+) -> Tensor:
+    result, tail = ShortConv(x, Constant(W[name + ".weight"]), state.read(), skip, channels=channels, promote=promote)
+    state.assign(tail)
+    return result
+
+
+@Construct
+def DynamicConv(
+    x: Tensor, weight: Tensor, previous: Tensor, dynamic: Tensor, *, heads: int, dim: int
+) -> tuple[Tensor, Tensor]:
+    sequence = Concat((previous, Permute(x, (1, 0))), axis=1, rank=2)
     # Dynamic taps start at the current token and look back up to three tokens.
     indices = Sub(Reshape(Add(Iota(Dim(x, 0)), 3), (-1, 1)), Iota(4))
     windows = Gather(Permute(sequence, (1, 0)), indices=Reshape(indices, (-1, 4, 1)))
-    windows = Reshape(Cast(windows, "fp32"), (-1, 4, KV, DIM))
-    dynamic = Linear(source, W[name + ".weight_proj"])
-    dynamic = Permute(Reshape(dynamic, (-1, KV, 4, 1)), (0, 2, 1, 3))
-    static = Reshape(Constant(W[name + ".static_w"]), (4, KV, DIM))
-    taps = Add(Cast(dynamic, "fp32"), static)
+    windows = Reshape(Cast(windows, "fp32"), (-1, 4, heads, dim))
+    dynamic = Permute(Reshape(dynamic, (-1, heads, 4, 1)), (0, 2, 1, 3))
+    taps = Add(Cast(dynamic, "fp32"), Reshape(weight, (4, heads, dim)))
     filtered = Sum(Mul(windows, taps), axes=(1,))
-    return Cast(Div(Add(x, Reshape(filtered, (-1, KV * DIM))), 3.0), "bf16")
+    residual = Add(x, Reshape(filtered, (-1, heads * dim)))
+    return Cast(Div(residual, 3.0), "bf16"), Reshape(Slice(sequence, axis=1, start=-3, rank=2), (heads * dim, 3))
+
+
+def dynamic_conv(x: Tensor, source: Tensor, name: str, state: Cache) -> Tensor:
+    dynamic = Linear(source, W[name + ".weight_proj"])
+    result, tail = DynamicConv(
+        x, Constant(W[name + ".static_w"]), state.read(), dynamic, heads=KV, dim=DIM
+    )
+    state.assign(tail)
+    return result
 
 
 @Construct
@@ -111,13 +162,6 @@ def ClipHeads(x: Tensor, limit: Tensor, scale: Tensor | None = None) -> Tensor:
     length = Sqrt(Sum(Mul(x, x), axes=(-1,), keepdims=True))
     factor = Minimum(Div(limit, Add(length, 1e-6)), 1.0)
     return Cast(Mul(x, factor), "bf16")
-
-
-def local_kv(cache: Cache, chunk: Tensor, past: Tensor) -> Tensor:
-    # Trim unused slots on the left until the window fills.
-    joined = Concat((cache.read(), chunk), axis=0, rank=3)
-    cache.assign(Take(joined, Add(Iota(WINDOW - 1), Dim(chunk, 0)), axis=0, rank=3))
-    return Slice(joined, axis=0, start=Maximum(Sub(Constant(WINDOW - 1), past), 0), rank=3)
 
 
 @Construct
@@ -159,11 +203,29 @@ def GatedRelativeAttention(
     return Cast(gated, "bf16")
 
 
-def attention(q_in: Tensor, k_in: Tensor, v_in: Tensor, name: str, full: bool, visit: int, past: Tensor) -> Tensor:
-    q = SplitHeads(Linear(q_in, W[name + ".wq_du.weight"]), heads=HEADS)
-    r = SplitHeads(Linear(q_in, W[name + ".wr_du.weight"]), heads=HEADS)
-    k = Linear(k_in, W[name + ".wk_dv.weight"])
-    v = Linear(v_in, W[name + ".wv_dv.weight"])
+@Construct
+def AttentionProjections(
+    q: Tensor, k: Tensor, v: Tensor,
+    wq: Tensor, wr: Tensor, wk: Tensor, wv: Tensor, wg: Tensor, ws: Tensor,
+) -> tuple[Tensor, ...]:
+    return Linear(q, wq), Linear(q, wr), Linear(k, wk), Linear(v, wv), Linear(q, wg), Linear(q, ws)
+
+
+def projections(q: Tensor, k: Tensor, v: Tensor, name: str) -> tuple[Tensor, ...]:
+    return AttentionProjections(
+        q, k, v,
+        Constant(W[name + ".wq_du.weight"]),
+        Constant(W[name + ".wr_du.weight"]),
+        Constant(W[name + ".wk_dv.weight"]),
+        Constant(W[name + ".wv_dv.weight"]),
+        Constant(W[name + ".gate_attn.weight"]),
+        Constant(W[name + ".attn_sink_proj.weight"]),
+    )
+
+
+def attention(q_in: Tensor, k_in: Tensor, v_in: Tensor, name: str, full: bool, visit: int, scale: Tensor) -> Tensor:
+    q, r, k, v, gate, sinks = projections(q_in, k_in, v_in, name)
+    q, r = SplitHeads(q, heads=HEADS), SplitHeads(r, heads=HEADS)
     kc, vc, _, _ = conv[visit]
     if full:
         k = dynamic_conv(k, k_in, name + ".k_sconv", kc)
@@ -175,46 +237,63 @@ def attention(q_in: Tensor, k_in: Tensor, v_in: Tensor, name: str, full: bool, v
     r = ClipHeads(r, Constant(8.0), Constant(W[name + ".rel_l2_clip.scale"]))
     k = ClipHeads(SplitHeads(k, heads=KV), Constant(2 * DIM ** 0.5))
     v = RMSNorm(Cast(SplitHeads(v, heads=KV), "fp32"), dtype="bf16")
+    keys[visit].append(k)
+    values[visit].append(v)
+    k, v = keys[visit].read(), values[visit].read()
     if full:
-        keys[visit].append(k)
-        values[visit].append(v)
-        k, v = keys[visit].read(), values[visit].read()
-    else:
-        k = local_kv(keys[visit], k, past)
-        v = local_kv(values[visit], v, past)
-    if full:
-        length, count = Dim(k, 0), Dim(q, 0)
-        position = Add(Iota(count), Sub(length, count))
-        ratio = Div(Cast(Add(position, 1), "fp32"), 8192.0)
-        scale = Reshape(Add(Mul(Log(Maximum(ratio, 1.0)), 0.1), 1.0), (-1, 1, 1))
         q = Cast(Mul(q, scale), "bf16")
         r = Cast(Mul(r, scale), "bf16")
     rel = Matmul(r, Constant(W[name + ".rel_logits_proj.proj"]))
-    sinks = Linear(q_in, W[name + ".attn_sink_proj.weight"])
-    gate = Linear(q_in, W[name + ".gate_attn.weight"])
     gated = GatedRelativeAttention(
         q, k, v, rel, sinks, gate, heads=HEADS, kv=KV, dim=DIM, window=WINDOW, full=full
     )
     return Linear(gated, W[name + ".wo_ud.weight"])
 
 
-def mix(bank: Tensor, query: Tensor) -> Tensor:
-    scores = Matmul(Reshape(query, (-1, WIDTH)), Permute(bank, (0, 2, 1)))
-    return Matmul(Softmax(Mul(scores, WIDTH ** -0.5)), bank)
+@Construct
+def ResidualMix(x: Tensor, queries: Tensor, blocks: tuple[Tensor, ...], *, scale: float) -> Tensor:
+    bank = Stack((*blocks, RMSNorm(x)), axis=1, rank=2)
+    scores = Matmul(queries, Permute(bank, (0, 2, 1)))
+    return Matmul(Softmax(Mul(scores, scale)), bank)
+
+
+@Construct
+def ResidualMessages(
+    x: Tensor, block: Tensor, left: Tensor, right: Tensor, *, start: int, scale: float
+) -> tuple[Tensor, ...]:
+    bank = Stack((block, RMSNorm(Cast(x, "fp32"))), axis=1, rank=2)
+    pairs = tuple(Slice(q, axis=0, start=start, stop=start + 2, rank=2) for q in (left, right))
+    scores = Matmul(Concat(pairs, axis=0, rank=2), Permute(bank, (0, 2, 1)))
+    mixed = Matmul(Softmax(Mul(scores, scale)), bank)
+    return tuple(Take(mixed, Constant(i), axis=1, rank=3, index_rank=0) for i in range(4))
 
 
 def residual(blocks: list[Tensor], x: Tensor, query: str) -> Tensor:
-    partial = RMSNorm(Cast(x, "fp32"))
-    bank = Stack((*blocks, partial), axis=1, rank=2)
-    return mix(bank, Constant(W[f"{ROOT}.attn_res.{query}"]))
+    queries = Reshape(Constant(W[f"{ROOT}.attn_res.{query}"]), (-1, WIDTH))
+    return ResidualMix(Cast(x, "fp32"), queries, tuple(blocks), scale=WIDTH ** -0.5)
+
+
+@Construct
+def RMSNormPair(x: Tensor, message: Tensor) -> Tensor:
+    pair = Concat((RMSNorm(x), RMSNorm(message)), axis=1, rank=2)
+    return Cast(pair, "bf16")
+
+
+@Construct
+def GatedMessage(
+    x: Tensor, message: Tensor, hidden: Tensor, forget_weight: Tensor, gain_weight: Tensor
+) -> Tensor:
+    state = Cast(hidden, "fp32")
+    forget = Tanh(Linear(state, forget_weight))
+    gain = Tanh(Linear(state, gain_weight))
+    return Add(Mul(Sub(Constant(1.0), forget), x), Mul(gain, message))
 
 
 def controller(x: Tensor, message: Tensor, name: str) -> Tensor:
-    pair = Concat((RMSNorm(x), RMSNorm(message)), axis=1, rank=2)
-    hidden = Cast(Linear(Cast(pair, "bf16"), W[name + ".down_weight"]), "fp32")
-    forget = Tanh(Linear(hidden, W[name + ".forget_weight"]))
-    gain = Tanh(Linear(hidden, W[name + ".gain_weight"]))
-    return Add(Mul(Sub(Constant(1.0), forget), x), Mul(gain, message))
+    hidden = Linear(RMSNormPair(x, message), W[name + ".down_weight"])
+    return GatedMessage(
+        x, message, hidden, Constant(W[name + ".forget_weight"]), Constant(W[name + ".gain_weight"])
+    )
 
 
 def part(x: Tensor, index: int) -> Tensor:
@@ -222,7 +301,11 @@ def part(x: Tensor, index: int) -> Tensor:
 
 
 def forward(ids: Tensor) -> Tensor:
-    past = Sub(Dim(history.read(), 0), Dim(ids, 0))
+    # All full attention visits share the same absolute positions.
+    length, count = Dim(history.read(), 0), Dim(ids, 0)
+    position = Add(Iota(count), Sub(length, count))
+    ratio = Div(Cast(Add(position, 1), "fp32"), 8192.0)
+    scale = Reshape(Add(Mul(Log(Maximum(ratio, 1.0)), 0.1), 1.0), (-1, 1, 1))
     x = Embedding(ids, W[ROOT + ".embed.weight"])
     x = RMSNorm(x, weight=W[ROOT + ".embed_norm.weight"], dtype="bf16")
     blocks = []
@@ -236,44 +319,42 @@ def forward(ids: Tensor) -> Tensor:
             else:
                 # Each pass restarts from the prelude. Only the previous core's
                 # two normalized residual blocks supply cross-pass messages.
-                bank = Stack((blocks[-1], RMSNorm(Cast(x, "fp32"))), axis=1, rank=2)
+                bank = (x, blocks[-1])
                 x, blocks = prelude, saved.copy()
         messages = None
         if bank is not None and i < 18:
-            offset = 2 * (i - 6)
-            queries = tuple(
-                Slice(Constant(W[f"{ROOT}.middle_cycle_cross_pass{suffix}_queries"]),
-                      axis=0, start=offset, stop=offset + 2, rank=2)
-                for suffix in ("", "_kv")
+            messages = ResidualMessages(
+                *bank,
+                Constant(W[f"{ROOT}.middle_cycle_cross_pass_queries"]),
+                Constant(W[f"{ROOT}.middle_cycle_cross_pass_kv_queries"]),
+                start=2 * (i - 6), scale=WIDTH ** -0.5,
             )
-            messages = mix(bank, Concat(queries, axis=0, rank=2))
-        mixed = residual(blocks, x, f"attn_queries.{i - 1}") if i else Reshape(x, (-1, 1, WIDTH))
+        mixed = residual(blocks, x, f"attn_queries.{i - 1}") if i else x
+        if not full:
+            mixed = Reshape(mixed, (-1, WIDTH))
         inputs = []
         for j, label in enumerate(("attn", "k", "v")):
             if not full and j and messages is None:
                 inputs.append(inputs[0])
                 continue
-            value = part(mixed, j if full else 0)
+            value = part(mixed, j) if full else mixed
             if messages is not None:
-                message = part(messages, (0, 2, 3)[j])
+                message = messages[(0, 2, 3)[j]]
                 value = controller(value, message, f"{name}.controllers.{label}")
             norm = ("q_input_norm", "k_input_norm", "v_input_norm")[j] if full else "attn_norm"
             inputs.append(RMSNorm(value, weight=W[f"{name}.{norm}.weight"], dtype="bf16"))
-        update = attention(*inputs, name + ".attn", full, visit, past)
-        update = short_conv(update, name + ".attn_sconv", conv[visit][2], WIDTH)
-        partial = Cast(update, "fp32")
-        if i % 6 == 0:
+        update = attention(*inputs, name + ".attn", full, visit, scale)
+        skip = None if i % 6 == 0 else x
+        partial = short_conv(update, name + ".attn_sconv", conv[visit][2], WIDTH, skip=skip, promote=True)
+        if skip is None:
             blocks.append(RMSNorm(Cast(x, "fp32")))
-        else:
-            partial = Add(partial, x)
-        hidden = part(residual(blocks, partial, f"mlp_queries.{i}"), 0)
+        hidden = Reshape(residual(blocks, partial, f"mlp_queries.{i}"), (-1, WIDTH))
         if messages is not None:
-            hidden = controller(hidden, part(messages, 1), name + ".controllers.mlp")
+            hidden = controller(hidden, messages[1], name + ".controllers.mlp")
         hidden = RMSNorm(hidden, weight=W[name + ".mlp_norm.weight"], dtype="bf16")
         hidden = moe(hidden, name + ".mlp", i < 20)
-        hidden = short_conv(hidden, name + ".mlp_sconv", conv[visit][3], WIDTH)
-        x = Cast(Add(partial, hidden), "bf16")
-    last = part(residual(blocks, x, "output_query"), 0)
+        x = short_conv(hidden, name + ".mlp_sconv", conv[visit][3], WIDTH, skip=partial)
+    last = Reshape(residual(blocks, x, "output_query"), (-1, WIDTH))
     return RMSNorm(Slice(last, axis=0, start=-1, rank=2), weight=W[ROOT + ".norm.weight"], dtype="bf16")
 
 
@@ -282,12 +363,35 @@ def logits(hidden: Tensor) -> Tensor:
     return softcap(Slice(Reshape(raw, (-1,)), axis=0, stop=VOCAB, rank=1), 30.0)
 
 
+LOCAL_CAPACITY = WINDOW + MAX_NEW + 2 * CHUNK
+
+
+def compact_local() -> tuple[Tensor, ...]:
+    # Keep the previous window for the first query in the next chunk.
+    for visit, i in enumerate(VISITS):
+        if i % 6 != 5:
+            for cache in (keys[visit], values[visit]):
+                cache.assign(Slice(cache.read(), axis=0, start=1 - WINDOW, rank=3))
+    return ()
+
+
+def prefill_ids(position: Tensor, length: Tensor) -> tuple[Tensor, ...]:
+    # Reserve room for all generated tokens to avoid a branch during decode.
+    needed = Add(Dim(keys[0].read(), 0), length)
+    If(Compare(needed, LOCAL_CAPACITY - MAX_NEW, predicate="gt"), then_branch=compact_local, else_branch=lambda: ())
+    return (Take(tokens, Add(Iota(length), position)),)
+
+
+def clear_kv() -> tuple[Tensor, ...]:
+    empty = Broadcast(Constant(0, dtype="bf16"), (0, KV, DIM))
+    for cache in (*keys, *values):
+        cache.assign(empty)
+    return ()
+
+
 def kv_cache(visit: int, name: str) -> Cache:
-    full = VISITS[visit] % 6 == 5
-    # The first query in a chunk needs WINDOW - 1 keys before the chunk.
-    if not full:
-        return Cache(name=f"{visit}.{name}", shape=(WINDOW - 1, KV, DIM), dtype="bf16")
-    return Cache(name=f"{visit}.{name}", shape=(CAPACITY, KV, DIM), dtype="bf16",
+    capacity = CAPACITY if VISITS[visit] % 6 == 5 else LOCAL_CAPACITY
+    return Cache(name=f"{visit}.{name}", shape=(capacity, KV, DIM), dtype="bf16",
                  mode="append", axis=0)
 
 
@@ -303,9 +407,10 @@ with Graph() as graph:
               for j, width in enumerate((KV * DIM, KV * DIM, WIDTH, WIDTH)))
         for i in range(len(VISITS))
     ]
-    # Overwritten convolution and local KV state require a restart on rollback.
-    caches = (*keys, *values, *(c for states in conv for c in states))
+    # Rollback of overwritten convolution state always forces a full replay.
+    caches = tuple(cache for states in conv for cache in states)
     start = ReusePrefix(tokens, history, caches=caches, reset=reset)
+    If(Compare(start, 0, predicate="eq"), then_branch=clear_kv, else_branch=lambda: ())
 
     def decode(state: tuple[Tensor, ...]) -> tuple[Tensor, ...]:
         iteration, count, previous, output, _ = state
@@ -314,7 +419,7 @@ with Graph() as graph:
         length = Clip(remaining, 1, CHUNK)
         ids = If(
             Compare(remaining, 0, predicate="gt"),
-            then_branch=lambda: (Take(tokens, Add(Iota(length), position)),),
+            then_branch=lambda: prefill_ids(position, length),
             else_branch=lambda: (Reshape(previous, (1,)),),
         )[0]
         history.append(ids)

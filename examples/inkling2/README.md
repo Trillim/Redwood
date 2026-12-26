@@ -19,12 +19,15 @@ Preparation exposes the raw expert data as bytes and appends three small decodin
 
 ## Compile and run
 
+For Metal, use a larger prefill chunk to let tokens share expert weights. The commands below create a copy of the graph with a 4,096-token chunk. Keep the original 256-token setting for CPU builds to bound the size of temporary attention matrices.
+
 ```sh
-uv run redwood compile "$example/model.rdl" checkpoint="$work/checkpoint" \
+sed 's/^CHUNK = 256$/CHUNK = 4096/' "$example/model.rdl" > "$work/metal.rdl"
+uv run redwood compile "$work/metal.rdl" checkpoint="$work/checkpoint" \
   --backend metal --depth none --output "$work/metal"
 uv run python "$example/run.py" "$work/metal" "What is the capital of Italy?" --max-gen-tokens 256
 ```
 
-The example accepts up to 32,768 prompt tokens, including the chat template, and 1–512 generated tokens. Every visit to a layer has its own KV and convolution state, including all three passes through layers 6–17. Local layers retain the preceding 1,023 entries. Global layers keep the full history and apply logarithmic query scaling after position 8,192.
+The example accepts up to 32,768 prompt tokens, including the chat template, and 1–512 generated tokens. The graph runs prefill and greedy decoding through EOS or the requested limit. Each of the 48 layer visits has its own KV and convolution state, including all three passes through layers 6–17.
 
-Prefill uses 256-token chunks by default. On Metal, try setting `CHUNK` to 2,048 in a copy of `model.rdl` and compiling that copy. The larger chunks let the GPU reuse expert weights across more tokens. They increase temporary storage from 266 MiB to 2.03 GiB. With eight experts per token, 2,048 tokens fill the grouped kernel’s limit of 16,384 expert selections. Larger chunks fall back to processing selections individually.
+Local attention sees the current token and at most 1,023 earlier positions. Before a prompt chunk would use the space reserved for generation, the graph keeps the last 1,023 positions and discards older local entries. This lets decode append without copying a window per token. Global attention retains the full history and scales queries logarithmically beyond position 8,192. Rewinding a prompt replays it from the start because the short convolution histories have already advanced.

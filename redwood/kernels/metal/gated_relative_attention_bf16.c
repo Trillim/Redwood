@@ -2,6 +2,8 @@ typedef struct {
     unsigned int queries, length, values, heads, kv, window, full;
 } Parameters;
 
+enum { PREFILL_GROUPS = 4 };
+
 #if defined(__METAL_VERSION__)
 
 #include <metal_stdlib>
@@ -23,27 +25,39 @@ static inline bfloat gated(float value, bfloat gate, constant Parameters &p) {
     return bfloat(ldexp(x, value_shift(p)));
 }
 
+static inline bfloat4 load_four(device const bfloat *data) {
+    return as_type<bfloat4>(ushort4(*reinterpret_cast<device const packed_ushort4 *>(data)));
+}
+
+template <bool shared>
 kernel void attention(
     device const bfloat *q [[buffer(0)]], device const bfloat *k [[buffer(1)]],
     device const bfloat *v [[buffer(2)]], device const bfloat *rel [[buffer(3)]],
     device const bfloat *sinks [[buffer(4)]], device const bfloat *gate [[buffer(5)]],
     device bfloat *out [[buffer(6)]], device float *partial [[buffer(7)]],
-    constant Parameters &p [[buffer(8)]], constant uint &blocks [[buffer(9)]],
-    uint3 group [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]]
+    constant Parameters &p [[buffer(8)]], constant uint &splits [[buffer(9)]],
+    uint3 group [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]],
+    uint simd [[simdgroup_index_in_threadgroup]]
 ) {
+    uint blocks = shared ? 0 : splits;
     uint row = ((lane & 16) >> 2) + ((lane >> 1) & 3);
     uint col = ((lane & 8) >> 1) + ((lane & 1) << 1);
     uint ratio = p.heads / p.kv;
-    // Eight queries share a head in prefill. Split decode shares KV across query heads.
-    uint start = blocks ? 0 : 8 * group.x;
-    uint query = blocks ? 0 : min(start + row, p.queries - 1);
+    // Four SIMD groups share a padded 32-key tile. Split decode shares KV across heads.
+    constexpr uint groups = shared ? PREFILL_GROUPS : 1;
+    constexpr uint tiles = shared ? 4 : 2;
+    constexpr uint pitch = 128 + 8;
+    threadgroup bfloat4 staged_k[shared ? tiles * 8 * pitch / 4 : 1];
+    threadgroup bfloat4 staged_v[shared ? tiles * 8 * pitch / 4 : 1];
+    uint start = blocks ? 0 : 8 * groups * group.x;
+    uint query = blocks ? 0 : min(start + simd * 8 + row, p.queries - 1);
     uint kv = blocks ? group.y : group.y / ratio;
     uint head = blocks ? kv * ratio + min(8 * group.z + row, ratio - 1) : group.y;
     uint index = query * p.heads + head;
     uint prefix = p.length - p.queries;
     uint end = prefix + query + 1;
     uint first = !p.full && prefix + start + 1 > p.window ? prefix + start + 1 - p.window : 0;
-    uint last = min(prefix + start + 8, p.length);
+    uint last = min(prefix + start + 8 * groups, p.length);
     if (blocks) {
         uint span = (last - first + blocks - 1) / blocks;
         first += group.x * span;
@@ -61,36 +75,77 @@ kernel void attention(
     // Include each learned sink once. It contributes no value to the numerator.
     float high = !blocks || !group.x ? float(sinks[index]) : -INFINITY;
     float mass = high == -INFINITY ? 0 : 1;
+    // Bound the numerator without rounding small softmax weights to zero.
     float scale = ldexp(1.f, -value_shift(p));
     uint stride = p.kv * 128;
     k += kv * 128;
     v += kv * 128;
     rel += index * p.window;
-    for (uint token = first; token < last; token += 16) {
-        F scores[2] = {F(0), F(0)};
+    for (uint token = first; token < last; token += 8 * tiles) {
+        if (shared) {
+            #pragma unroll
+            for (uint j = simd; j < 8 * tiles; j += groups) {
+                uint offset = min(token + j, last - 1) * stride + lane * 4;
+                uint slot = j * (pitch / 4) + lane;
+                staged_k[slot] = load_four(k + offset);
+                staged_v[slot] = bfloat4(float4(load_four(v + offset)) * scale);
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+        F scores[tiles];
+        #pragma unroll
+        for (uint j = 0; j < tiles; ++j) scores[j] = F(0);
         #pragma unroll
         for (uint i = 0; i < 16; ++i) {
             #pragma unroll
-            for (uint j = 0; j < 2; ++j) {
+            for (uint j = 0; j < tiles; ++j) {
                 BF keys;
-                auto offset = min(token + 8 * j + col, last - 1) * stride + i * 8 + row;
-                keys.thread_elements()[0] = k[offset];
-                keys.thread_elements()[1] = k[min(token + 8 * j + col + 1, last - 1) * stride + i * 8 + row];
+                if (shared) {
+                    auto tile = reinterpret_cast<threadgroup bfloat *>(staged_k) + j * 8 * pitch + i * 8;
+                    simdgroup_load(keys, tile, pitch, ulong2(0), true);
+                } else {
+                    auto offset = min(token + 8 * j + col, last - 1) * stride + i * 8 + row;
+                    keys.thread_elements()[0] = k[offset];
+                    keys.thread_elements()[1] = k[min(token + 8 * j + col + 1, last - 1) * stride + i * 8 + row];
+                }
                 simdgroup_multiply_accumulate(scores[j], input[i], keys, scores[j]);
             }
         }
         float next = high;
-        #pragma unroll
-        for (uint i = 0; i < 4; ++i) {
-            uint key = token + col + (i / 2) * 8 + i % 2;
-            uint distance = end - 1 - key;
-            float score = -INFINITY;
-            if (key < min(end, last) && (p.full || distance < p.window)) {
-                float bias = distance < p.window ? float(rel[distance]) : 0;
-                score = scores[i / 2].thread_elements()[i % 2] * rsqrt(128.f) + bias;
+        // Only tiles crossing the causal or relative window boundary need a per-key mask.
+        if (shared && end >= token + 8 * tiles && end - token <= p.window) {
+            #pragma unroll
+            for (uint j = 0; j < tiles; ++j) {
+                uint distance = end - 2 - token - col - j * 8;
+                auto pair = *reinterpret_cast<device const packed_ushort2 *>(rel + distance);
+                float2 bias = float2(as_type<bfloat2>(ushort2(pair))).yx;
+                #pragma unroll
+                for (uint i = 0; i < 2; ++i) {
+                    float score = scores[j].thread_elements()[i] * rsqrt(128.f) + bias[i];
+                    next = max(next, score);
+                    scores[j].thread_elements()[i] = score;
+                }
             }
-            next = max(next, score);
-            scores[i / 2].thread_elements()[i % 2] = score;
+        } else if (shared && p.full && end > p.window && end - p.window >= token + 8 * tiles) {
+            #pragma unroll
+            for (uint i = 0; i < 2 * tiles; ++i) {
+                float score = scores[i / 2].thread_elements()[i % 2] * rsqrt(128.f);
+                next = max(next, score);
+                scores[i / 2].thread_elements()[i % 2] = score;
+            }
+        } else {
+            #pragma unroll
+            for (uint i = 0; i < 2 * tiles; ++i) {
+                uint key = token + col + (i / 2) * 8 + i % 2;
+                uint distance = end - 1 - key;
+                float score = -INFINITY;
+                if (key < min(end, last) && (p.full || distance < p.window)) {
+                    float bias = distance < p.window ? float(rel[distance]) : 0;
+                    score = scores[i / 2].thread_elements()[i % 2] * rsqrt(128.f) + bias;
+                }
+                next = max(next, score);
+                scores[i / 2].thread_elements()[i % 2] = score;
+            }
         }
         next = max(next, simd_shuffle_xor(next, ushort(1)));
         next = max(next, simd_shuffle_xor(next, ushort(8)));
@@ -99,7 +154,7 @@ kernel void attention(
         high = next;
         float sum = 0;
         #pragma unroll
-        for (uint i = 0; i < 4; ++i) {
+        for (uint i = 0; i < 2 * tiles; ++i) {
             float w = fast::exp(scores[i / 2].thread_elements()[i % 2] - pivot);
             scores[i / 2].thread_elements()[i % 2] = w;
             sum += w;
@@ -112,15 +167,20 @@ kernel void attention(
             acc[i].thread_elements()[0] *= old;
             acc[i].thread_elements()[1] *= old;
             #pragma unroll
-            for (uint j = 0; j < 2; ++j) {
+            for (uint j = 0; j < tiles; ++j) {
                 BF values;
-                auto offset = min(token + 8 * j + row, last - 1) * stride + i * 8 + col;
-                // Bound the numerator without rounding small softmax weights to zero.
-                values.thread_elements()[0] = bfloat(float(v[offset]) * scale);
-                values.thread_elements()[1] = bfloat(float(v[offset + 1]) * scale);
+                if (shared) {
+                    auto tile = reinterpret_cast<threadgroup bfloat *>(staged_v) + j * 8 * pitch + i * 8;
+                    simdgroup_load(values, tile, pitch);
+                } else {
+                    auto offset = min(token + 8 * j + row, last - 1) * stride + i * 8 + col;
+                    values.thread_elements()[0] = bfloat(float(v[offset]) * scale);
+                    values.thread_elements()[1] = bfloat(float(v[offset + 1]) * scale);
+                }
                 simdgroup_multiply_accumulate(acc[i], scores[j], values, acc[i]);
             }
         }
+        if (shared) threadgroup_barrier(mem_flags::mem_threadgroup);
     }
     if (blocks) {
         if (8 * group.z + row >= ratio) return;
@@ -129,7 +189,7 @@ kernel void attention(
             partial[128] = high;
             partial[129] = mass;
         }
-    } else if (start + row >= p.queries) return;
+    } else if (start + simd * 8 + row >= p.queries) return;
     #pragma unroll
     for (uint i = 0; i < 32; ++i) {
         float x = acc[i / 2].thread_elements()[i % 2];
@@ -139,6 +199,9 @@ kernel void attention(
         else out[offset] = gated(x / (mass > 0 ? mass : 1), gate[offset], p);
     }
 }
+
+template [[host_name("attention")]] kernel decltype(attention<false>) attention<false>;
+template [[host_name("prefill")]] kernel decltype(attention<true>) attention<true>;
 
 kernel void merge(
     device const float *partial [[buffer(0)]], device const bfloat *gate [[buffer(1)]],
@@ -169,7 +232,13 @@ REDWOOD_METAL_LIBRARY(redwood_metal_gated_relative_attention_bf16);
 
 static uint32_t block_count(const Parameters *p) {
     uint32_t n = !p->full && p->window < p->length ? p->window : p->length;
-    return n < 128 ? 0 : n >= 16384 ? 512 : (n + 31) / 32;
+    if (n < 128) return 0;
+    // Widen splits to bound merge work. Keep scratch monotone across thresholds.
+    if (n <= 1024) return (n + 31) / 32;
+    if (n <= 2048) return 32;
+    if (n <= 8192) return (n + 63) / 64;
+    if (n <= 16384) return 128;
+    return n >= 65536 ? 512 : (n + 127) / 128;
 }
 
 static RedwoodStatus requirements(const void *parameters, size_t *inputs, size_t *outputs, size_t *scratch) {
@@ -200,6 +269,15 @@ REDWOOD_KERNEL RedwoodStatus redwood_metal_gated_relative_attention_bf16(
         {inputs[0], 0}, {inputs[1], 0}, {inputs[2], 0}, {inputs[3], 0}, {inputs[4], 0},
         {inputs[5], 0}, {outputs[0], 0}, {blocks ? scratch : outputs[0], 0}, {p, sizeof(*p)}, {&blocks, sizeof(blocks)}
     };
+    const uint32_t rows = 8 * PREFILL_GROUPS, threads = 32 * PREFILL_GROUPS;
+    if (p->queries >= rows) {
+        const RedwoodMetalGrid prefill = {
+            {threads * ((p->queries + rows - 1) / rows), p->heads, 1}, {threads, 1, 1}
+        };
+        return REDWOOD_METAL_DISPATCH(
+            context, redwood_metal_gated_relative_attention_bf16, "prefill", bindings, prefill
+        );
+    }
     const RedwoodMetalGrid grid = {
         {32 * (blocks ? blocks : (p->queries + 7) / 8), blocks ? p->kv : p->heads,
          blocks ? (p->heads / p->kv + 7) / 8 : 1}, {32, 1, 1}
