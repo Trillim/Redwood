@@ -277,7 +277,7 @@ static inline void tiled(
     constexpr uint columns = width / splits, threads = 4 * rows * splits;
     constexpr uint quads = sizeof(T) == 2 && width == threads ? 2 : 1;
     // Pair two score fragments to halve the number of softmax updates.
-    constexpr bool paired = width == 128 && sizeof(T) == 2;
+    constexpr bool paired = width * sizeof(T) == 256;
     constexpr uint tokens = paired ? 16 : 8;
     constexpr uint stride = paired ? width : width + 4;
     uint head = group.x, kv = head / (p.heads / p.kv_heads);
@@ -297,7 +297,7 @@ static inline void tiled(
         queries[chunk] = read_tile<Quad>(q, source, p.q_dtype);
     }
     // A single SIMD group per query tile leaves room to reuse the query fragments.
-    constexpr bool cache_query = splits == 1 && sizeof(T) == 2;
+    constexpr bool cache_query = splits == 1 && (sizeof(T) == 2 || paired);
     simdgroup_matrix<T, 8, 8> cached[columns / 8];
     if (cache_query) {
         threadgroup_barrier(mem_flags::mem_threadgroup);

@@ -88,6 +88,9 @@ static bool blas_shape(const Parameters *p, size_t workers) {
     if (precise(p) || p->n > INT32_MAX || p->n < 32 || p->k < 32) {
         return false;
     }
+    if (p->m >= 256 && p->n >= 64 && direct_activation(p) && direct_weight(p)) {
+        return true;
+    }
     bool large = p->m >= 64 && p->n > 65535 / p->k;
     bool medium = p->m >= 32 && p->n > 2097152 / p->k;
     bool vocabulary = p->m >= 16 && p->n >= 32768 && p->k >= 512;
@@ -1254,9 +1257,13 @@ static RedwoodStatus ungrouped_project_impl(void *opaque, size_t index, size_t w
     size_t depth = job->depth;
     size_t columns = p->n / width + (p->n % width != 0);
     size_t row_tiles = p->m / job->height + (p->m % job->height != 0);
-    float *a_pack = job->scratch + index * WORKSPACE;
-    float *b_pack = a_pack + BLOCK_M * BLOCK_K;
-    float *c_pack = b_pack + BLOCK_K * BLOCK_N;
+    // Tall FP32 projections can use BLAS without a packing workspace.
+    float *a_pack = NULL, *b_pack = NULL, *c_pack = NULL;
+    if (reserve_blas(p)) {
+        a_pack = job->scratch + index * WORKSPACE;
+        b_pack = a_pack + BLOCK_M * BLOCK_K;
+        c_pack = b_pack + BLOCK_K * BLOCK_N;
+    }
     for (size_t tile = index; tile < job->count; tile += job->lanes) {
         if (t->context->is_cancelled(t->context->cancellation_context)) {
             return REDWOOD_CANCELLED;
@@ -1432,6 +1439,14 @@ static RedwoodStatus dense_run(void *const *outputs, const void *const *inputs,
         bool single = context->thread_pool->worker_count == 1 && p->out_dtype == REDWOOD_FP32;
         bool direct_input = single && direct_activation(p);
         bool direct_weights = single && direct_weight(p);
+        /* With both operands directly addressable, larger tiles need no extra scratch. */
+        if (!single && direct_activation(p) && direct_weight(p) && p->m >= 128) {
+            bool large = p->m >= 512 && p->n >= 1024 && p->k >= 256 &&
+                (p->m / 256) * (p->n / 256) >= context->thread_pool->worker_count;
+            height = large ? 256 : 192;
+            width = large ? 256 : 128;
+            depth = 1024;
+        }
         if (direct_weights) {
             /* Direct weights need no packing buffer. Bound each call for cancellation. */
             width = 1024;
@@ -1597,6 +1612,7 @@ typedef struct {
     const float *bias;
     const Parameters *p;
     const RedwoodKernelContext *context;
+    size_t tile_size;
 } Task;
 
 static RedwoodStatus epilogue(void *opaque, size_t tile, size_t worker) {
@@ -1606,8 +1622,8 @@ static RedwoodStatus epilogue(void *opaque, size_t tile, size_t worker) {
         return REDWOOD_CANCELLED;
     }
     size_t total = task->p->m * task->p->n;
-    size_t begin = tile * 1024;
-    size_t end = total - begin < 1024 ? total : begin + 1024;
+    size_t begin = tile * task->tile_size;
+    size_t end = total - begin < task->tile_size ? total : begin + task->tile_size;
     while (begin < end) {
         size_t column = begin % task->p->n;
         size_t count = task->p->n - column;
@@ -1646,9 +1662,10 @@ REDWOOD_KERNEL RedwoodStatus redwood_neon_linear_gelu_blas(void *const *outputs,
     if (status != REDWOOD_OK) {
         return status;
     }
-    Task task = {outputs[0], inputs[2], p, context};
     size_t count = p->m * p->n;
-    size_t tiles = count / 1024 + (count % 1024 != 0);
+    size_t tile_size = count >= 1024 * 1024 ? 16384 : 1024;
+    Task task = {outputs[0], inputs[2], p, context, tile_size};
+    size_t tiles = count / tile_size + (count % tile_size != 0);
     if (count <= 4096) {
         for (size_t tile = 0; tile < tiles; ++tile) {
             status = epilogue(&task, tile, 0);

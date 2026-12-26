@@ -1,0 +1,59 @@
+from redwood.rdl import *
+
+W = Model("weights")
+HEADS = 12
+WIDTH = 768
+TOKENS = 8 * 14 * 14
+MATRIX_DTYPE = "fp32"
+
+
+def matrix(name: str) -> Weight:
+    return Weight(f"{W.root}.{name}.weight", dtype=MATRIX_DTYPE)
+
+
+def embed(frames: Tensor) -> Tensor:
+    # The 3D projection has disjoint 2 x 16 x 16 kernels in channel-first order.
+    blocks = Reshape(frames, (8, 2, 3, 14, 16, 14, 16))
+    patches = Reshape(Permute(blocks, (0, 3, 5, 2, 1, 4, 6)), (TOKENS, -1))
+    name = "videomae.embeddings.patch_embeddings.projection"
+    weight = Reshape(Constant(matrix(name)), (WIDTH, -1))
+    tokens = Linear(patches, weight, bias=W[f"{name}.bias"])
+    positions = Sinusoidal(Iota(TOKENS), dim=WIDTH, interleaved=True, cos_first=False)
+    return Add(tokens, positions)
+
+
+def dense(x: Tensor, name: str) -> Tensor:
+    return Linear(x, matrix(name), bias=W[f"{name}.bias"])
+
+
+def norm(x: Tensor, name: str, eps: float = 1e-12) -> Tensor:
+    return LayerNorm(x, weight=W[f"{name}.weight"], bias=W[f"{name}.bias"], eps=eps)
+
+
+def attention(x: Tensor, name: str) -> Tensor:
+    base = f"{name}.attention"
+    q = Linear(x, matrix(f"{base}.query"), bias=W[f"{base}.q_bias"])
+    k = Linear(x, matrix(f"{base}.key"))
+    v = Linear(x, matrix(f"{base}.value"), bias=W[f"{base}.v_bias"])
+    context = Attention(
+        SplitHeads(q, heads=HEADS),
+        SplitHeads(k, heads=HEADS),
+        SplitHeads(v, heads=HEADS),
+        causal=False,
+    )
+    return dense(MergeHeads(context), f"{name}.output.dense")
+
+
+with Graph() as graph:
+    frames = Input(name="pixel_values", shape=(16, 3, 224, 224), dtype="fp32")
+    x = embed(frames)
+    for i in range(12):
+        layer = f"videomae.encoder.layer.{i}"
+        h = norm(x, f"{layer}.layernorm_before")
+        x = Add(x, attention(h, f"{layer}.attention"))
+        h = norm(x, f"{layer}.layernorm_after")
+        h = Gelu(dense(h, f"{layer}.intermediate.dense"))
+        x = Add(x, dense(h, f"{layer}.output.dense"))
+
+    pooled = norm(Mean(x, axes=(0,), keepdims=True), "fc_norm", eps=1e-5)
+    Output(dense(pooled, "classifier"), name="logits")
