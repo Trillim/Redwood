@@ -145,15 +145,6 @@ def DynamicConv(
     return Cast(Div(residual, 3.0), "bf16"), Reshape(Slice(sequence, axis=1, start=-3, rank=2), (heads * dim, 3))
 
 
-def dynamic_conv(x: Tensor, source: Tensor, name: str, state: Cache) -> Tensor:
-    dynamic = Linear(source, W[name + ".weight_proj"])
-    result, tail = DynamicConv(
-        x, Constant(W[name + ".static_w"]), state.read(), dynamic, heads=KV, dim=DIM
-    )
-    state.assign(tail)
-    return result
-
-
 @Construct
 def ClipHeads(x: Tensor, limit: Tensor, scale: Tensor | None = None) -> Tensor:
     x = Cast(x, "fp32")
@@ -223,26 +214,47 @@ def projections(q: Tensor, k: Tensor, v: Tensor, name: str) -> tuple[Tensor, ...
     )
 
 
+@Construct
+def AttentionHeads(
+    q: Tensor, r: Tensor, k: Tensor, v: Tensor, qs: Tensor, rs: Tensor,
+    kw: Tensor, vw: Tensor, kh: Tensor, vh: Tensor,
+    kd: Tensor | None, vd: Tensor | None,
+    *, heads: int, kv: int, dim: int,
+) -> tuple[Tensor, ...]:
+    if kd is not None and vd is not None:
+        k, kt = DynamicConv(k, kw, kh, kd, heads=kv, dim=dim)
+        v, vt = DynamicConv(v, vw, vh, vd, heads=kv, dim=dim)
+    else:
+        k, kt = ShortConv(k, kw, kh, None, channels=kv * dim, promote=False)
+        v, vt = ShortConv(v, vw, vh, None, channels=kv * dim, promote=False)
+    q = ClipHeads(SplitHeads(q, heads=heads), Constant(2 * dim ** 0.5), qs)
+    r = ClipHeads(SplitHeads(r, heads=heads), Constant(8.0), rs)
+    k = ClipHeads(SplitHeads(k, heads=kv), Constant(2 * dim ** 0.5))
+    v = RMSNorm(Cast(SplitHeads(v, heads=kv), "fp32"), dtype="bf16")
+    return q, r, k, v, kt, vt
+
+
 def attention(q_in: Tensor, k_in: Tensor, v_in: Tensor, name: str, full: bool, visit: int, scale: Tensor) -> Tensor:
     q, r, k, v, gate, sinks = projections(q_in, k_in, v_in, name)
-    q, r = SplitHeads(q, heads=HEADS), SplitHeads(r, heads=HEADS)
     kc, vc, _, _ = conv[visit]
-    if full:
-        k = dynamic_conv(k, k_in, name + ".k_sconv", kc)
-        v = dynamic_conv(v, v_in, name + ".v_sconv", vc)
-    else:
-        k = short_conv(k, name + ".k_sconv", kc, KV * DIM)
-        v = short_conv(v, name + ".v_sconv", vc, KV * DIM)
-    q = ClipHeads(q, Constant(2 * DIM ** 0.5), Constant(W[name + ".q_l2_clip.scale"]))
-    r = ClipHeads(r, Constant(8.0), Constant(W[name + ".rel_l2_clip.scale"]))
-    k = ClipHeads(SplitHeads(k, heads=KV), Constant(2 * DIM ** 0.5))
-    v = RMSNorm(Cast(SplitHeads(v, heads=KV), "fp32"), dtype="bf16")
-    keys[visit].append(k)
-    values[visit].append(v)
-    k, v = keys[visit].read(), values[visit].read()
+    suffix = ".static_w" if full else ".weight"
+    q, r, k, v, kt, vt = AttentionHeads(
+        q, r, k, v,
+        Constant(W[name + ".q_l2_clip.scale"]), Constant(W[name + ".rel_l2_clip.scale"]),
+        Constant(W[name + ".k_sconv" + suffix]), Constant(W[name + ".v_sconv" + suffix]),
+        kc.read(), vc.read(),
+        Linear(k_in, W[name + ".k_sconv.weight_proj"]) if full else None,
+        Linear(v_in, W[name + ".v_sconv.weight_proj"]) if full else None,
+        heads=HEADS, kv=KV, dim=DIM,
+    )
+    kc.assign(kt)
+    vc.assign(vt)
     if full:
         q = Cast(Mul(q, scale), "bf16")
         r = Cast(Mul(r, scale), "bf16")
+    keys[visit].append(k)
+    values[visit].append(v)
+    k, v = keys[visit].read(), values[visit].read()
     rel = Matmul(r, Constant(W[name + ".rel_logits_proj.proj"]))
     gated = GatedRelativeAttention(
         q, k, v, rel, sinks, gate, heads=HEADS, kv=KV, dim=DIM, window=WINDOW, full=full
@@ -289,6 +301,29 @@ def GatedMessage(
     return Add(Mul(Sub(Constant(1.0), forget), x), Mul(gain, message))
 
 
+@Construct
+def ParallelControllers(
+    xs: tuple[Tensor, ...], messages: tuple[Tensor, ...],
+    down: tuple[Tensor, ...], forget: tuple[Tensor, ...], gain: tuple[Tensor, ...], norms: tuple[Tensor, ...],
+) -> tuple[Tensor, ...]:
+    results = []
+    for x, msg, projection, f, g, scale in zip(xs, messages, down, forget, gain, norms):
+        hidden = Linear(RMSNormPair(x, msg), projection)
+        updated = GatedMessage(x, msg, hidden, f, g)
+        results.append(RMSNorm(updated, weight=scale, dtype="bf16"))
+    return tuple(results)
+
+
+def controllers(xs: tuple[Tensor, ...], messages: tuple[Tensor, ...], name: str, norms: tuple[str, ...]) -> tuple[Tensor, ...]:
+    def weights(suffix: str) -> tuple[Tensor, ...]:
+        return tuple(Constant(W[f"{name}.controllers.{label}.{suffix}_weight"]) for label in ("attn", "k", "v"))
+
+    return ParallelControllers(
+        xs, messages, weights("down"), weights("forget"), weights("gain"),
+        tuple(Constant(W[f"{name}.{norm}.weight"]) for norm in norms),
+    )
+
+
 def controller(x: Tensor, message: Tensor, name: str) -> Tensor:
     hidden = Linear(RMSNormPair(x, message), W[name + ".down_weight"])
     return GatedMessage(
@@ -332,17 +367,14 @@ def forward(ids: Tensor) -> Tensor:
         mixed = residual(blocks, x, f"attn_queries.{i - 1}") if i else x
         if not full:
             mixed = Reshape(mixed, (-1, WIDTH))
-        inputs = []
-        for j, label in enumerate(("attn", "k", "v")):
-            if not full and j and messages is None:
-                inputs.append(inputs[0])
-                continue
-            value = part(mixed, j) if full else mixed
-            if messages is not None:
-                message = messages[(0, 2, 3)[j]]
-                value = controller(value, message, f"{name}.controllers.{label}")
-            norm = ("q_input_norm", "k_input_norm", "v_input_norm")[j] if full else "attn_norm"
-            inputs.append(RMSNorm(value, weight=W[f"{name}.{norm}.weight"], dtype="bf16"))
+        norms = ("q_input_norm", "k_input_norm", "v_input_norm") if full else ("attn_norm",) * 3
+        values = tuple(part(mixed, j) for j in range(3)) if full else (mixed,) * 3
+        if messages is not None:
+            inputs = controllers(values, (messages[0], messages[2], messages[3]), name, norms)
+        elif full:
+            inputs = tuple(RMSNorm(v, weight=W[f"{name}.{n}.weight"], dtype="bf16") for v, n in zip(values, norms))
+        else:
+            inputs = (RMSNorm(mixed, weight=W[name + ".attn_norm.weight"], dtype="bf16"),) * 3
         update = attention(*inputs, name + ".attn", full, visit, scale)
         skip = None if i % 6 == 0 else x
         partial = short_conv(update, name + ".attn_sconv", conv[visit][2], WIDTH, skip=skip, promote=True)

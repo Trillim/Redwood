@@ -215,6 +215,7 @@ kernel void merge(
     if (high == -INFINITY) high = 0;
     uint d = group.x * 32 + lane;
     float acc = 0, mass = 0;
+    #pragma unroll 16
     for (uint i = 0; i < blocks; ++i) {
         float weight = fast::exp(partial[i * 132 + 128] - high);
         mass += weight * partial[i * 132 + 129];
