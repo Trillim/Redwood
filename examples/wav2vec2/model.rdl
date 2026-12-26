@@ -1,0 +1,106 @@
+from redwood.rdl import *
+
+W = Model("checkpoint")
+LAYERS = 12
+HEADS = 12
+MAX_SAMPLES = 30 * 16000
+BLANK = 0
+
+
+def linear(x: Tensor, name: str) -> Tensor:
+    return Linear(x, W[f"{name}.weight"], bias=W[f"{name}.bias"])
+
+
+def norm(x: Tensor, name: str) -> Tensor:
+    return LayerNorm(x, weight=W[f"{name}.weight"], bias=W[f"{name}.bias"])
+
+
+def features(x: Tensor) -> Tensor:
+    # Project overlapping ten-sample windows directly into channel-major features.
+    prefix = "wav2vec2.feature_extractor.conv_layers"
+    starts = Iota(Sub(Dim(x, 0), 9), step=5)
+    indices = Add(Reshape(Iota(10), (10, 1)), starts)
+    windows = Gather(x, indices=Reshape(indices, (10, -1, 1)))
+    weight = Reshape(Constant(W[f"{prefix}.0.conv.weight"]), (512, 10))
+    x = Matmul(weight, windows)
+    x = GroupNorm(
+        x,
+        groups=512,
+        rank=2,
+        weight=W[f"{prefix}.0.layer_norm.weight"],
+        bias=W[f"{prefix}.0.layer_norm.bias"],
+    )
+    x = Gelu(x)
+
+    # A shared zero bias keeps the remaining convolution outputs contiguous.
+    bias = W["wav2vec2.feature_extractor.zero_bias"]
+    for i, kernel in enumerate((3, 3, 3, 3, 2, 2), start=1):
+        x = Conv(x, W[f"{prefix}.{i}.conv.weight"], kernel=(kernel,), bias=bias, stride=2)
+        x = Gelu(x)
+    x = norm(Permute(x, (1, 0)), "wav2vec2.feature_projection.layer_norm")
+    return linear(x, "wav2vec2.feature_projection.projection")
+
+
+def positions(x: Tensor) -> Tensor:
+    name = "wav2vec2.encoder.pos_conv_embed.conv"
+    # Fold eight 16-tap chunks into channels to avoid expanding a 128-tap Conv.
+    size = Dim(x, 0)
+    times = Add(Reshape(Iota(Add(size, 15)), (-1, 1)), Iota(64, start=-64, step=16))
+    valid = Select(
+        Compare(times, 0, predicate="ge"), Compare(times, size, predicate="lt"), False
+    )
+    windows = Gather(x, indices=Reshape(times, (-1, 8, 1)), mask=valid)
+    windows = Reshape(Permute(windows, (2, 1, 0)), (768 * 8, -1))
+    bank = Reshape(Constant(W[f"{name}.weight"]), (768, 48 * 8, 16))
+    y = Conv(windows, bank, bias=W[f"{name}.bias"], kernel=(16,), groups=16)
+    return Gelu(Permute(y, (1, 0)))
+
+
+def block(x: Tensor, name: str) -> Tensor:
+    attention = f"{name}.attention"
+    q = SplitHeads(linear(x, f"{attention}.q_proj"), heads=HEADS)
+    k = SplitHeads(linear(x, f"{attention}.k_proj"), heads=HEADS)
+    v = SplitHeads(linear(x, f"{attention}.v_proj"), heads=HEADS)
+    context = MergeHeads(Attention(q, k, v, causal=False))
+    x = norm(Add(x, linear(context, f"{attention}.out_proj")), f"{name}.layer_norm")
+    y = Gelu(linear(x, f"{name}.feed_forward.intermediate_dense"))
+    y = linear(y, f"{name}.feed_forward.output_dense")
+    return norm(Add(x, y), f"{name}.final_layer_norm")
+
+
+def ctc(logits: Tensor) -> Tensor:
+    tokens = Argmax(logits, rank=2)
+    frames = Iota(Dim(tokens, 0))
+    previous = Gather(
+        tokens,
+        indices=Reshape(Sub(frames, 1), (-1, 1)),
+        mask=Compare(frames, 0, predicate="gt"),
+        fill=BLANK,
+    )
+    # Compare before removing blanks so a blank can separate identical letters.
+    keep = Select(
+        Compare(tokens, previous, predicate="eq"),
+        False,
+        Compare(tokens, BLANK, predicate="gt"),
+    )
+    counts = Cast(CumSum(Cast(keep, "fp32"), rank=1), "int64")
+    packed = Scatter(
+        FullLike(tokens),
+        values=tokens,
+        indices=Reshape(Sub(counts, 1), (-1, 1)),
+        mask=keep,
+    )
+    count = Gather(counts, indices=Reshape(Sub(Dim(tokens, 0), 1), (1,)))
+    return Slice(packed, axis=0, stop=count, rank=1)
+
+
+with Graph() as graph:
+    samples = Input(
+        name="samples", shape=(None,), dtype="fp32", maximum_shape=(MAX_SAMPLES,)
+    )
+    x = features(samples)
+    x = norm(Add(x, positions(x)), "wav2vec2.encoder.layer_norm")
+    for i in range(LAYERS):
+        x = block(x, f"wav2vec2.encoder.layers.{i}")
+    logits = linear(x, "lm_head")
+    Output(ctc(logits), name="tokens")
