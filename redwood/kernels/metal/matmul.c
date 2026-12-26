@@ -30,6 +30,35 @@ static inline void store_value(device uchar *data, size_t index, float value, ui
     else reinterpret_cast<device half *>(data)[index] = half(value);
 }
 
+kernel void short_product(
+    device const ushort *a [[buffer(0)]], device const ushort *b [[buffer(1)]],
+    device ushort *out [[buffer(2)]], constant Matrix &p [[buffer(3)]],
+    uint2 pos [[thread_position_in_grid]], uint lane [[thread_index_in_simdgroup]]
+) {
+    // A SIMD group holds an 8 by 32 product entirely in registers.
+    uint r = ((lane & 16) >> 2) + ((lane >> 1) & 3);
+    uint c = ((lane & 8) >> 1) + ((lane & 1) << 1);
+    uint row = pos.y * 8 + r, col = pos.x / 32 * 32 + c;
+    simdgroup_float8x8 acc[4];
+    for (uint j = 0; j < 4; ++j) acc[j] = simdgroup_float8x8(0);
+    for (uint k = 0; k < 16; k += 8) {
+        simdgroup_float8x8 left;
+        for (uint d = 0; d < 2; ++d)
+            left.thread_elements()[d] = as_type<float>(uint(a[row * 16 + k + c + d]) << 16);
+        for (uint j = 0; j < 4; ++j) {
+            simdgroup_float8x8 right;
+            uint offset = (k + r) * p.n + col + j * 8;
+            for (uint d = 0; d < 2; ++d)
+                right.thread_elements()[d] = as_type<float>(uint(b[offset + d]) << 16);
+            simdgroup_multiply_accumulate(acc[j], left, right, acc[j]);
+        }
+    }
+    for (uint j = 0; j < 4; ++j) {
+        for (uint d = 0; d < 2; ++d)
+            out[row * p.n + col + j * 8 + d] = round_bf16(acc[j].thread_elements()[d]);
+    }
+}
+
 kernel void matmul(
     device const uchar *a [[buffer(0)]], device const uchar *b [[buffer(1)]],
     device uchar *out [[buffer(2)]], constant Matrix &p [[buffer(3)]],
@@ -162,6 +191,16 @@ REDWOOD_KERNEL RedwoodStatus redwood_metal_matmul(
         {p->k ? inputs[0] : outputs[0], 0}, {p->k ? inputs[1] : outputs[0], 0},
         {outputs[0], 0}, {&matrix, sizeof(matrix)}
     };
+    // Flatten contiguous batches when every row uses the same right matrix.
+    size_t rows = p->batches * p->m;
+    if (matrix.a_bf16 && matrix.b_bf16 && matrix.out_bf16 && p->k == 16 &&
+        p->n && !(p->n % 128) && rows && !(rows % 8) && p->n <= UINT32_MAX / 16 &&
+        rows <= UINT32_MAX / p->n && p->a_row_stride == 16 && p->b_row_stride == p->n &&
+        p->a_col_stride == 1 && p->b_col_stride == 1 &&
+        (!p->rank || (p->rank == 1 && !p->b_batch_strides[0] && p->a_batch_strides[0] == p->m * 16))) {
+        const RedwoodMetalGrid short_grid = {{p->n, rows / 8, 1}, {128, 1, 1}};
+        return REDWOOD_METAL_DISPATCH(context, redwood_metal_matmul, "short_product", bindings, short_grid);
+    }
     const RedwoodMetalGrid grid = {
         {((p->n + 31) / 32) * 128, (p->m + 31) / 32, p->batches}, {128, 1, 1}
     };
