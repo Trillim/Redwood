@@ -113,6 +113,9 @@ static bool blas_shape(const Parameters *p, size_t workers) {
     if ((precise(p) && !bf16_contiguous) || p->n > INT32_MAX || p->n < 32 || p->k < 32) {
         return false;
     }
+    if (p->m >= 256 && p->n >= 64 && direct_activation(p) && direct_weight(p)) {
+        return true;
+    }
     bool large = p->m >= 64 && p->n > 65535 / p->k;
     bool medium = p->m >= 32 && p->n > 2097152 / p->k;
     bool vocabulary = p->m >= 16 && p->n >= 32768 && p->k >= 512;
@@ -1440,6 +1443,15 @@ static RedwoodStatus pack_shared_activation(void *opaque, size_t tile, size_t wo
     return REDWOOD_OK;
 }
 
+static inline uint16x4_t to_bf16(float32x4_t value) {
+    uint32x4_t bits = vreinterpretq_u32_f32(value);
+    uint32x4_t upper = vshrq_n_u32(bits, 16);
+    uint32x4_t rounded = vaddq_u32(bits, vaddq_u32(vdupq_n_u32(0x7fff), vandq_u32(upper, vdupq_n_u32(1))));
+    uint32x4_t magnitude = vandq_u32(bits, vdupq_n_u32(0x7fffffff));
+    uint16x4_t nan = vorr_u16(vmovn_u32(upper), vdup_n_u16(64));
+    return vbsl_u16(vmovn_u32(vcgtq_u32(magnitude, vdupq_n_u32(0x7f800000))), nan, vshrn_n_u32(rounded, 16));
+}
+
 static void finish_projection(const Task *t, float *c, size_t stride, size_t output,
                               size_t column, size_t rows, size_t columns) {
     const Parameters *p = t->p;
@@ -1450,6 +1462,14 @@ static void finish_projection(const Task *t, float *c, size_t stride, size_t out
             for (; columns - col >= 4; col += 4) {
                 float32x4_t bias = load4(t->bias, column + col, p->bias_dtype);
                 vst1q_f32(row + col, vaddq_f32(vld1q_f32(row + col), bias));
+            }
+        } else if (p->out_dtype == REDWOOD_BF16 && p->linear_dtype == REDWOOD_BF16) {
+            for (; columns - col >= 4; col += 4) {
+                uint16x4_t product = to_bf16(vld1q_f32(row + col));
+                float32x4_t value = vreinterpretq_f32_u32(vshll_n_u16(product, 16));
+                float32x4_t bias = load4(t->bias, column + col, p->bias_dtype);
+                uint16x4_t bits = to_bf16(vaddq_f32(value, bias));
+                memcpy((uint8_t *)t->output + (output + r * p->n + col) * sizeof(uint16_t), &bits, sizeof(bits));
             }
         }
         for (; col < columns; ++col) {
@@ -1469,10 +1489,14 @@ static RedwoodStatus ungrouped_project_impl(void *opaque, size_t index, size_t w
     size_t depth = job->depth;
     size_t columns = p->n / width + (p->n % width != 0);
     size_t row_tiles = p->m / job->height + (p->m % job->height != 0);
-    float *a_pack = job->scratch + index * WORKSPACE;
-    float *b_pack = job->shared_activation != NULL
-        ? job->scratch + index * (WORKSPACE - BLOCK_M * BLOCK_K) : a_pack + BLOCK_M * BLOCK_K;
-    float *c_pack = b_pack + BLOCK_K * BLOCK_N;
+    // Tall FP32 projections can use BLAS without a packing workspace.
+    float *a_pack = NULL, *b_pack = NULL, *c_pack = NULL;
+    if (reserve_blas(p)) {
+        a_pack = job->scratch + index * WORKSPACE;
+        b_pack = job->shared_activation != NULL
+            ? job->scratch + index * (WORKSPACE - BLOCK_M * BLOCK_K) : a_pack + BLOCK_M * BLOCK_K;
+        c_pack = b_pack + (precise(p) ? width * depth : BLOCK_K * BLOCK_N);
+    }
     for (size_t tile = index; tile < job->count; tile += job->lanes) {
         if (t->context->is_cancelled(t->context->cancellation_context)) {
             return REDWOOD_CANCELLED;
@@ -1748,6 +1772,9 @@ REDWOOD_KERNEL RedwoodStatus redwood_neon_dense_bias_bf16_blas(void *const *outp
         bool direct_input = direct_activation(p);
         bool direct_weights = direct_weight(p);
         bool serial_tiles = workers == 1 && (direct_input || direct_weights);
+        bool large_panels = direct_input && p->b_dtype == REDWOOD_FP16 && p->out_dtype == REDWOOD_FP32 &&
+            p->m >= 1024 && p->n >= 512 && p->k >= 256 &&
+            (p->m / 512 + (p->m % 512 != 0)) * (p->n / BLOCK_N) >= workers;
         if (direct_weights) {
             if (workers == 1) {
                 /* Keep short edge tiles unchanged to preserve BLAS reduction order. */
@@ -1772,15 +1799,19 @@ REDWOOD_KERNEL RedwoodStatus redwood_neon_dense_bias_bf16_blas(void *const *outp
                 /* One lane can pack eight row tiles into their combined scratch. */
                 height = 8 * BLOCK_M;
             }
-        } else if (serial_tiles) {
+        } else if (serial_tiles || large_panels) {
             /* Reuse each packed weight panel across a full group of rows. */
             height = 512;
             width = BLOCK_N;
             depth = BLOCK_K;
         }
+        if (p->m >= 128 && depth == BLOCK_K / 2 && p->b_dtype == REDWOOD_BF16 && precise(p)) {
+            // A half-depth weight panel leaves room to accumulate a taller tile.
+            height = 2 * BLOCK_M;
+        }
         size_t rows = p->m / height + (p->m % height != 0);
         size_t columns = p->n / width + (p->n % width != 0);
-        size_t reuse = serial_tiles ? 1 : row_reuse(p, context);
+        size_t reuse = serial_tiles || large_panels ? 1 : row_reuse(p, context);
         size_t groups = rows / reuse + (rows % reuse != 0);
         size_t count = p->batches * groups * columns;
         size_t lanes = serial_tiles ? 1 : (count < LANES ? count : LANES);

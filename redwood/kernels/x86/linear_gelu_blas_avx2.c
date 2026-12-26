@@ -6,7 +6,7 @@ enum { ROWS = 192, COLS = 128, DEPTH = 512, LANES = 32 };
 
 typedef struct {
     size_t rows, width, channels;
-    uint32_t weight_dtype;
+    uint32_t apply_gelu, weight_dtype;
 } Parameters;
 
 typedef struct {
@@ -20,7 +20,7 @@ typedef struct {
 static RedwoodStatus requirements(const void *parameters, size_t *inputs, size_t *outputs, size_t *scratch) {
     const Parameters *p = parameters;
     inputs[0] = inputs[1] = inputs[2] = outputs[0] = *scratch = 0;
-    if (!p->rows || !p->width || !p->channels || p->width % 8 || p->channels % 8 ||
+    if (p->apply_gelu > 1 || !p->width || !p->channels || p->width % 8 || p->channels % 8 ||
         p->width > INT32_MAX || p->channels > INT32_MAX ||
         p->rows > SIZE_MAX / p->width / sizeof(float) || p->rows > SIZE_MAX / p->channels / sizeof(float) ||
         p->channels > SIZE_MAX / p->width / sizeof(float) ||
@@ -31,7 +31,7 @@ static RedwoodStatus requirements(const void *parameters, size_t *inputs, size_t
     inputs[1] = p->channels * p->width * redwood_itemsize(p->weight_dtype);
     inputs[2] = p->channels * sizeof(float);
     outputs[0] = p->rows * p->channels * sizeof(float);
-    if (p->weight_dtype == REDWOOD_FP16) {
+    if (p->rows && p->weight_dtype == REDWOOD_FP16) {
         *scratch = LANES * COLS * DEPTH * sizeof(float);
     }
     return REDWOOD_OK;
@@ -123,7 +123,8 @@ SIMD static RedwoodStatus project(void *opaque, size_t lane, size_t worker) {
             for (size_t j = 0; j < c; j += 8) {
                 __m256 v = _mm256_loadu_ps(out + i * n + j);
                 __m256 bias = _mm256_loadu_ps(t->bias + col + j);
-                _mm256_storeu_ps(out + i * n + j, gelu(_mm256_add_ps(v, bias)));
+                v = _mm256_add_ps(v, bias);
+                _mm256_storeu_ps(out + i * n + j, p->apply_gelu ? gelu(v) : v);
             }
         }
     }
@@ -137,41 +138,53 @@ REDWOOD_KERNEL RedwoodStatus redwood_x86_linear_gelu_blas_avx2(void *const *outp
         return REDWOOD_CANCELLED;
     }
     Task t = {inputs[0], inputs[2], inputs[1], outputs[0], scratch, parameters, context};
+    if (!t.p->rows) {
+        return REDWOOD_OK;
+    }
     return redwood_run_blas(context, LANES, project, &t);
 }
 
 REDWOOD_KERNEL const char *redwood_x86_linear_gelu_blas_avx2_rdl(void) {
     return "from redwood.rdl import *\n"
-           "from redwood.compiler.kernels.bindings import _contiguous_strides, _DTYPE_IDS\n"
+           "from redwood.compiler.kernels.bindings import _contiguous_strides, _DTYPE_IDS, _product\n"
            "\n"
            "def pattern(x: Tensor, weight: Tensor, bias: Tensor, *, approximate: str = 'none') -> tuple[Tensor, ...]:\n"
            "    if approximate != 'none':\n"
            "        raise ValueError('requires erf GELU')\n"
            "    return (Gelu(Linear(x, weight, bias=bias)),)\n"
            "\n"
+           "def plain(activations: Tensor, weight: Tensor, bias: Tensor) -> tuple[Tensor, ...]:\n"
+           "    return (Linear(activations, weight, bias=bias),)\n"
+           "\n"
+           "pattern_variants = {plain: ('activations', 'weight', 'bias')}\n"
+           "\n"
            "def bind(c):\n"
-           "    x, w, b = (c.inputs[name] for name in ('x', 'weight', 'bias'))\n"
+           "    fused = 'x' in c.inputs\n"
+           "    x = c.inputs['x' if fused else 'activations']\n"
+           "    w, b = c.inputs['weight'], c.inputs['bias']\n"
            "    y = c.outputs[0]\n"
            "    if c.attrs.get('approximate', 'none') != 'none':\n"
            "        raise ValueError('requires erf GELU')\n"
            "    if x.dtype != 'fp32' or b.dtype != 'fp32' or y.dtype != 'fp32' or w.dtype not in ('fp16', 'fp32'):\n"
            "        raise ValueError('requires FP32 activations and bias with FP16 or FP32 weights')\n"
            "    for t in (x, w, b, y):\n"
-           "        if any(d.op != 'const' for d in t.shape) or (t.strides and t.strides != _contiguous_strides(t.shape)):\n"
-           "            raise ValueError('requires static contiguous tensors')\n"
+           "        if t.strides and t.strides != _contiguous_strides(t.shape):\n"
+           "            raise ValueError('requires contiguous tensors')\n"
            "    if len(x.shape) < 2 or len(w.shape) != 2 or x.shape[-1] != w.shape[1]:\n"
            "        raise ValueError('incompatible matrix shapes')\n"
            "    if b.shape != w.shape[:1] or y.shape != (*x.shape[:-1], w.shape[0]):\n"
            "        raise ValueError('invalid projection shape')\n"
-           "    rows = 1\n"
-           "    for dim in x.shape[:-1]:\n"
-           "        rows *= dim.value\n"
+           "    rows = _product(x.shape[:-1])\n"
            "    channels, width = (dim.value for dim in w.shape)\n"
-           "    if rows < 192 or width < 64 or channels < 256 or rows * width * channels < 2**26:\n"
+           "    if not channels or not width or channels < 256 or width < 64:\n"
+           "        raise ValueError('requires static projection widths')\n"
+           "    if not fused and width < 1024:\n"
+           "        raise ValueError('requires a wide reduction for a plain projection')\n"
+           "    if (rows.maximum or 0) < 32 or rows.maximum * width * channels < 2**26:\n"
            "        raise ValueError('requires a large projection')\n"
            "    if width % 8 or channels % 8:\n"
            "        raise ValueError('requires vector-aligned projection widths')\n"
-           "    return dict(rows=rows, width=width, channels=channels, weight_dtype=_DTYPE_IDS[w.dtype])\n";
+           "    return dict(rows=rows, width=width, channels=channels, weight_dtype=_DTYPE_IDS[w.dtype], apply_gelu=int(fused))\n";
 }
 
 REDWOOD_KERNEL const RedwoodParameterSchema *redwood_x86_linear_gelu_blas_avx2_parameters(void) {
@@ -179,11 +192,12 @@ REDWOOD_KERNEL const RedwoodParameterSchema *redwood_x86_linear_gelu_blas_avx2_p
         {"rows", "size_t", offsetof(Parameters, rows), NULL},
         {"width", "size_t", offsetof(Parameters, width), NULL},
         {"channels", "size_t", offsetof(Parameters, channels), NULL},
+        {"apply_gelu", "uint32_t", offsetof(Parameters, apply_gelu), NULL},
         {"weight_dtype", "uint32_t", offsetof(Parameters, weight_dtype), NULL},
     };
     static const size_t inputs[] = {4, 4, 4}, outputs[] = {4};
     static const RedwoodParameterSchema schema = {
-        sizeof(Parameters), REDWOOD_ALIGNOF(Parameters), 4, fields, 3, 1, requirements, NULL, inputs, outputs, 64};
+        sizeof(Parameters), REDWOOD_ALIGNOF(Parameters), 5, fields, 3, 1, requirements, NULL, inputs, outputs, 64};
     return &schema;
 }
 

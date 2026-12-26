@@ -32,13 +32,23 @@ static inline float4 load_four(device const uchar *x, size_t i, uint dtype) {
     return as_type<float4>(uint4(bits) << 16);
 }
 
+static inline float error_function(float x) {
+    // Abramowitz and Stegun 7.1.26.
+    float t = 1.0f / (1.0f + 0.3275911f * abs(x));
+    float p = ((((1.061405429f * t - 1.453152027f) * t + 1.421413741f) * t
+               - 0.284496736f) * t + 0.254829592f) * t;
+    return copysign(1.0f - p * exp(-x * x), x);
+}
+
 static inline void write_result(
-    device uchar *output, constant Projection &p, uint row, uint col, float value, device const uchar *bias
+    device uchar *output, constant Projection &p, uint row, uint col, float value, device const uchar *bias,
+    bool gelu = false
 ) {
     // Linear rounds the matrix product to its promoted dtype before adding bias.
     if (p.linear == BFloat) value = as_type<float>(uint(round_bf16(value)) << 16);
     if (p.linear == Half) value = float(half(value));
     value += load_one(bias, size_t(row) * p.bias_row + size_t(col) * p.bias_stride, p.bias);
+    if (gelu) value = (value * 0.5f) * (1.0f + error_function(value * 0.7071067812f));
     size_t index = size_t(row) * p.n + col;
     if (p.output == Float) reinterpret_cast<device float *>(output)[index] = value;
     else if (p.output == Half) reinterpret_cast<device half *>(output)[index] = half(value);
@@ -91,7 +101,8 @@ static inline float4 load_tile(
     return result;
 }
 
-template <bool aligned_bf16, typename A = float, typename B = float, uint tm = 64, uint tn = 32, bool aligned_float = false>
+template <bool aligned_bf16, typename A = float, typename B = float, uint tm = 64, uint tn = 32,
+          bool aligned_float = false, bool gelu = false>
 kernel void project_matrix(
     device const uchar *x [[buffer(0)]], device const uchar *w [[buffer(1)]],
     device uchar *out [[buffer(2)]], constant Projection &p [[buffer(3)]],
@@ -170,7 +181,7 @@ kernel void project_matrix(
         for (uint j = 0; j < tn / 16; ++j) {
             uint r = row + i * 8, c = col + j * 8;
             for (uint l = 0; l < 2; ++l) {
-                if (r < p.m && c + l < p.n) write_result(out, p, r, c + l, sum[i][j].thread_elements()[l], bias);
+                if (r < p.m && c + l < p.n) write_result(out, p, r, c + l, sum[i][j].thread_elements()[l], bias, gelu);
             }
         }
     }
@@ -186,6 +197,19 @@ template [[host_name("project_float")]]
 kernel decltype(project_matrix<false, float, float, 64, 32, true>) project_matrix<false, float, float, 64, 32, true>;
 template [[host_name("project_half_weight")]]
 kernel decltype(project_matrix<false, float, half>) project_matrix<false, float, half>;
+template [[host_name("project_float_small")]]
+kernel decltype(project_matrix<false, float, float, 32, 32, true>) project_matrix<false, float, float, 32, 32, true>;
+template [[host_name("project_half_small")]]
+kernel decltype(project_matrix<false, float, half, 32>) project_matrix<false, float, half, 32>;
+template [[host_name("project_float_gelu")]]
+kernel decltype(project_matrix<false, float, float, 64, 32, true, true>) project_matrix<false, float, float, 64, 32, true, true>;
+template [[host_name("project_half_gelu")]]
+kernel decltype(project_matrix<false, float, half, 64, 32, true, true>) project_matrix<false, float, half, 64, 32, true, true>;
+template [[host_name("project_float_gelu_small")]]
+kernel decltype(project_matrix<false, float, float, 32, 32, true, true>) project_matrix<false, float, float, 32, 32, true, true>;
+template [[host_name("project_half_gelu_small")]]
+kernel decltype(project_matrix<false, float, half, 32, 32, true, true>) project_matrix<false, float, half, 32, 32, true, true>;
+template [[host_name("mixed_small")]] kernel decltype(project_matrix<true, float, bfloat, 32>) project_matrix<true, float, bfloat, 32>;
 template [[host_name("project_mixed")]] kernel decltype(project_matrix<true, float, bfloat>) project_matrix<true, float, bfloat>;
 
 #else
@@ -199,7 +223,7 @@ typedef struct {
     size_t a_row_stride, a_col_stride, b_row_stride, b_col_stride;
     size_t bias_stride, bias_row_stride;
     uint32_t a_dtype, b_dtype, out_dtype;
-    uint32_t bias_dtype, linear_dtype;
+    uint32_t bias_dtype, linear_dtype, gelu;
 } Parameters;
 
 static RedwoodStatus requirements(
@@ -213,6 +237,11 @@ static RedwoodStatus requirements(
     size_t bias;
     const size_t bias_shape[] = {p->m, p->n};
     const size_t bias_strides[] = {p->bias_row_stride, p->bias_stride};
+    if (p->gelu && (p->gelu > 1 || p->a_dtype != REDWOOD_FP32 || p->b_dtype == REDWOOD_BF16 ||
+        p->linear_dtype != REDWOOD_FP32 || p->bias_dtype != REDWOOD_FP32 || p->out_dtype != REDWOOD_FP32 ||
+        p->a_col_stride != 1 || p->b_row_stride != 1 || p->k % 16)) {
+        return REDWOOD_ERROR;
+    }
     if (!redwood_float(p->a_dtype) || !redwood_float(p->b_dtype) || !redwood_float(p->out_dtype) ||
         !redwood_float(p->bias_dtype) || !redwood_float(p->linear_dtype) ||
         p->bias_stride > UINT32_MAX || p->bias_row_stride > UINT32_MAX ||
@@ -258,7 +287,7 @@ REDWOOD_KERNEL RedwoodStatus redwood_metal_linear_bias_bf16(
         {inputs[2], 0}
     };
     bool contiguous_k = p->a_col_stride == 1 && p->b_row_stride == 1;
-    if (contiguous_k && p->m <= 4 && p->n <= UINT32_MAX / 256) {
+    if (!p->gelu && contiguous_k && p->m <= 4 && p->n <= UINT32_MAX / 256) {
         // Split long reductions across SIMD groups when output parallelism is limited.
         size_t width = 32;
         if (p->n < 16384 && p->k >= 2048) {
@@ -272,7 +301,16 @@ REDWOOD_KERNEL RedwoodStatus redwood_metal_linear_bias_bf16(
         {((p->n + 31) / 32) * 128, (p->m + 63) / 64, 1}, {128, 1, 1}
     };
     if (contiguous_k && p->a_dtype == REDWOOD_FP32 && p->b_dtype != REDWOOD_BF16 && p->k % 16 == 0) {
-        const char *entry = p->b_dtype == REDWOOD_FP32 ? "project_float" : "project_half_weight";
+        bool small = grid.threads[0] * grid.threads[1] <= 512 * 128;
+        if (small) grid.threads[1] = (p->m + 31) / 32;
+        const char *entry;
+        if (p->b_dtype == REDWOOD_FP32) {
+            entry = small ? "project_float_small" : "project_float";
+            if (p->gelu) entry = small ? "project_float_gelu_small" : "project_float_gelu";
+        } else {
+            entry = small ? "project_half_small" : "project_half_weight";
+            if (p->gelu) entry = small ? "project_half_gelu_small" : "project_half_gelu";
+        }
         return REDWOOD_METAL_DISPATCH(context, redwood_metal_linear_bias_bf16, entry, bindings, grid);
     }
     if (contiguous_k && p->a_dtype != REDWOOD_FP16 && p->b_dtype == REDWOOD_BF16 && p->k % 32 == 0) {
@@ -284,6 +322,8 @@ REDWOOD_KERNEL RedwoodStatus redwood_metal_linear_bias_bf16(
         } else if (p->a_dtype == REDWOOD_BF16 && p->m >= 16384 && grid.threads[0] * grid.threads[1] >= 32768 * 128) {
             entry = "project_wide";
             grid.threads[0] = (p->n + 63) / 64 * 128;
+        } else if (p->a_dtype == REDWOOD_FP32 && p->m <= 32) {
+            entry = "mixed_small";
         }
         return REDWOOD_METAL_DISPATCH(context, redwood_metal_linear_bias_bf16, entry, bindings, grid);
     }
@@ -294,28 +334,39 @@ REDWOOD_KERNEL RedwoodStatus redwood_metal_linear_bias_bf16(
 }
 
 REDWOOD_KERNEL const char *redwood_metal_linear_bias_bf16_rdl(void) {
-    return "from redwood.rdl import Add, Cast, Linear, Tensor\n"
+    return "from redwood.rdl import Add, Cast, Gelu, Linear, Tensor\n"
            "from redwood.compiler.kernels.bindings import _linear, _DTYPE_IDS, _contiguous_strides\n"
            "from redwood.compiler.passes.infer import _promote\n"
            "def pattern(x: Tensor, weight: Tensor, bias: Tensor) -> tuple[Tensor, ...]:\n"
            "    return (Linear(x, weight, bias=bias),)\n"
            "def with_residual(x: Tensor, weight: Tensor, residual: Tensor) -> tuple[Tensor, ...]:\n"
            "    return (Add(residual, Cast(Linear(x, weight), 'bf16')),)\n"
-           "pattern_variants = {with_residual: ('x', 'weight', 'residual')}\n"
+           "def with_gelu(x: Tensor, weight: Tensor, gelu_bias: Tensor, *, approximate: str = 'none') -> tuple[Tensor, ...]:\n"
+           "    if approximate != 'none':\n"
+           "        raise ValueError('expected erf GELU')\n"
+           "    return (Gelu(Linear(x, weight, bias=gelu_bias)),)\n"
+           "pattern_variants = {with_residual: ('x', 'weight', 'residual'), with_gelu: ('x', 'weight', 'gelu_bias')}\n"
            "def bind(context):\n"
            "    for tensor in context.inputs.values():\n"
            "        if tensor.dtype not in ('bf16', 'fp16', 'fp32'):\n"
            "            raise ValueError('Metal Linear requires floating tensors')\n"
            "    x, weight = context.inputs['x'], context.inputs['weight']\n"
            "    linear_dtype = _promote(x.dtype, weight.dtype)\n"
+           "    params = _linear(context)\n"
+           "    params['gelu'] = int('gelu_bias' in context.inputs)\n"
            "    if 'residual' in context.inputs:\n"
            "        if x.dtype != 'fp32' or weight.dtype != 'bf16':\n"
            "            raise ValueError('expected FP32 activations and BF16 weights')\n"
            "        bias = context.inputs['residual']\n"
            "        linear_dtype = 'bf16'\n"
+           "    elif params['gelu']:\n"
+           "        bias = context.inputs['gelu_bias']\n"
+           "        if context.attrs.get('approximate', 'none') != 'none' or x.dtype != 'fp32' or bias.dtype != 'fp32' or weight.dtype == 'bf16':\n"
+           "            raise ValueError('expected FP32 inputs and bias with FP32 or FP16 weights for erf GELU')\n"
+           "        if params['a_col_stride'].value != 1 or params['b_row_stride'].value != 1 or params['k'].op != 'const' or params['k'].value % 16:\n"
+           "            raise ValueError('expected a contiguous reduction axis divisible by 16')\n"
            "    else:\n"
            "        bias = context.inputs['bias']\n"
-           "    params = _linear(context)\n"
            "    strides = bias.strides or _contiguous_strides(bias.shape)\n"
            "    if bias.shape == weight.shape[:1]:\n"
            "        params['bias_row_stride'] = 0\n"
@@ -326,7 +377,7 @@ REDWOOD_KERNEL const char *redwood_metal_linear_bias_bf16_rdl(void) {
            "    params['bias_dtype'] = _DTYPE_IDS[bias.dtype]\n"
            "    params['linear_dtype'] = _DTYPE_IDS[linear_dtype]\n"
            "    params['bias_stride'] = strides[-1]\n"
-           "    return {k: v for k, v in params.items() if k.endswith(('_stride', '_dtype')) or k in ('m', 'n', 'k')}\n";
+           "    return {k: v for k, v in params.items() if k.endswith(('_stride', '_dtype')) or k in ('m', 'n', 'k', 'gelu')}\n";
 }
 
 REDWOOD_KERNEL const RedwoodParameterSchema *redwood_metal_linear_bias_bf16_parameters(void) {
@@ -345,6 +396,7 @@ REDWOOD_KERNEL const RedwoodParameterSchema *redwood_metal_linear_bias_bf16_para
         {"out_dtype", "uint32_t", offsetof(Parameters, out_dtype), NULL},
         {"bias_dtype", "uint32_t", offsetof(Parameters, bias_dtype), NULL},
         {"linear_dtype", "uint32_t", offsetof(Parameters, linear_dtype), NULL},
+        {"gelu", "uint32_t", offsetof(Parameters, gelu), NULL},
     };
     static const size_t inputs[] = {2, 2, 2}, outputs[] = {2};
     static const RedwoodParameterSchema schema = {

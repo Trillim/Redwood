@@ -2287,8 +2287,8 @@ static RedwoodStatus ordinary_inputs(void *opaque, size_t index, size_t worker) 
     uint32x4_t minimum = vdupq_n_u32(UINT32_MAX), maximum = vdupq_n_u32(0);
     uint16x8_t min_16bit = vdupq_n_u16(UINT16_MAX), max_16bit = vdupq_n_u16(0);
     bool fp16 = p->q_dtype == REDWOOD_FP16;
-    /* Keep large logits on the channel-ordered 64-wide kernel. */
-    uint32_t fp32_limit = redwood_attention_blocked(p) ? UINT32_C(0x41000000) : UINT32_C(0x4f800000);
+    bool blocked = redwood_attention_blocked(p);
+    uint32_t fp32_limit = blocked ? UINT32_C(0x41000000) : UINT32_C(0x4f800000);
     uint16_t low = fp16 ? 0 : 0x2f80;
     uint16_t high = fp16 ? 0x5c00 : 0x4380;  /* 256 in either format */
     float max_energy[2] = {0, 0};
@@ -2345,11 +2345,24 @@ static RedwoodStatus ordinary_inputs(void *opaque, size_t index, size_t worker) 
             }
             continue;
         }
+        /* A 64-wide row with |x| < 8 has norm < 64. Bounding Q and K by that
+           norm preserves the dot-product bound even with isolated outliers. */
+        bool check_norm = blocked && row < queries + keys;
+        float32x4_t energy = vdupq_n_f32(0);
         for (; channels - channel >= 4; channel += 4) {
-            uint32x4_t bits = vandq_u32(vreinterpretq_u32_f32(vld1q_f32((const float *)data + base + channel)), vdupq_n_u32(0x7fffffff));
-            maximum = vmaxq_u32(maximum, bits);
+            float32x4_t x = vld1q_f32((const float *)data + base + channel);
+            uint32x4_t bits = vandq_u32(vreinterpretq_u32_f32(x), vdupq_n_u32(0x7fffffff));
+            if (check_norm) {
+                energy = vfmaq_f32(energy, x, x);
+            } else {
+                maximum = vmaxq_u32(maximum, bits);
+            }
             bits = vbslq_u32(vceqq_u32(bits, vdupq_n_u32(0)), vdupq_n_u32(UINT32_MAX), bits);
             minimum = vminq_u32(minimum, bits);
+        }
+        if (check_norm && !(vaddvq_f32(energy) < 64.0f * 64.0f)) {
+            atomic_store_explicit(task->ordinary, false, memory_order_relaxed);
+            return REDWOOD_OK;
         }
         for (; channel < channels; ++channel) {
             uint32_t bits;
@@ -2519,7 +2532,7 @@ static RedwoodStatus blas_tile(const RedwoodAttentionTask *task, size_t index, s
             size_t key = begin_row;
             float block_sum;
             if (task->blas_queries > BLAS_16BIT_LONG_QUERIES ||
-                (packed && !p->causal && context->thread_pool->worker_count > 1)) {
+                ((packed || task->blas_keys > BLAS_EXP_KEYS) && !p->causal && context->thread_pool->worker_count > 1)) {
                 float32x4_t s1 = sum, s2 = sum, s3 = sum;
                 for (; end_row - key >= 16; key += 16) {
                     float32x4x4_t v = vld1q_f32_x4(probabilities + key);
@@ -2950,6 +2963,14 @@ REDWOOD_KERNEL RedwoodStatus redwood_neon_attention_bf16_blas(
             size_t workers = context->thread_pool->worker_count;
             if (workers <= task.blas_jobs) {
                 /* Each worker reuses one workspace as the pool assigns tiles. */
+                if (workers > 1 && redwood_attention_blocked(p) && p->length >= 512 && p->queries >= 512) {
+                    /* Use spare tile slots to normalize more keys in each pass. */
+                    size_t capacity = task.blas_jobs * (p->value_dim + task.blas_keys) / workers;
+                    size_t keys = p->length < BLAS_DENSE_KEYS ? (p->length + 15) & ~(size_t)15 : BLAS_DENSE_KEYS;
+                    if (keys + p->value_dim <= capacity) {
+                        task.blas_keys = keys;
+                    }
+                }
                 if (blas_16bit && !p->windowed) {
                     size_t capacity = task.blas_jobs * blas_16bit_stride(
                         p->key_dim, p->value_dim, task.blas_queries, task.blas_keys
