@@ -565,7 +565,14 @@ REDWOOD_KERNEL RedwoodStatus redwood_scalar_blas_linear_bias(void *const *output
         rows = rows >= limit ? limit : (rows + 15) / 16 * 16;
         const Task task = {outputs[0], inputs[0], inputs[1], inputs[2], p, context};
         size_t width = p->n;
-#if defined(__APPLE__) && defined(__aarch64__)
+#if defined(__x86_64__)
+        /* Split short FP32 projections by output channel to pack each weight once. */
+        if (p->a_dtype == REDWOOD_FP32 && p->m <= limit && pool->worker_count > 1 &&
+            p->n / pool->worker_count >= 32 && p->n % (16 * pool->worker_count) == 0) {
+            rows = p->m;
+            width = p->n / pool->worker_count;
+        }
+#elif defined(__APPLE__) && defined(__aarch64__)
         /* Tile both dimensions to reuse weights without idling workers. */
         if (pool->worker_count > 1 && p->a_dtype == REDWOOD_FP32 && p->m >= 512 && p->n >= 512 && p->k >= 512 &&
             ((p->m + 255) / 256) * ((p->n + 255) / 256) >= pool->worker_count) {
