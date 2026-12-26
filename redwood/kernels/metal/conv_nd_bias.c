@@ -171,6 +171,74 @@ kernel void tiled(
     }
 }
 
+// Split adjacent samples into even and odd taps, reusing the next even sample for a third tap.
+template <uint taps>
+kernel void downsample(
+    device const float *x [[buffer(0)]], device const float *w [[buffer(1)]],
+    device float *y [[buffer(2)]], constant Layout &p [[buffer(3)]],
+    device const float *bias [[buffer(4)]],
+    uint3 group [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
+    uint simd [[simdgroup_index_in_threadgroup]]
+) {
+    constexpr uint depth = 8 * taps;
+    alignas(16) threadgroup float a[2][32 * depth], b[2][depth * 32];
+    uint m = group.z * p.out_group + group.y * 32;
+    // Shift the last tile left to keep all vector loads in bounds. Only write its new positions.
+    uint n = min(group.x * 32, p.positions - 32);
+    uint row = (simd / 2) * 16, col = (simd % 2) * 16;
+    simdgroup_float8x8 sums[2][2];
+    for (uint i = 0; i < 2; ++i) {
+        for (uint j = 0; j < 2; ++j) sums[i][j] = simdgroup_float8x8(0);
+    }
+    for (uint k = 0; k < p.in_group; k += 8) {
+        auto weights = a[k / 8 % 2];
+        auto samples = b[k / 8 % 2];
+        uint r = tid / 4, c = tid % 4 * 2 * taps;
+        auto src_w = w + ((m + r) * p.in_group + k) * taps + c;
+        for (uint t = 0; t < taps; ++t) {
+            *reinterpret_cast<threadgroup float2 *>(weights + r * depth + c + t * 2) =
+                *reinterpret_cast<device const packed_float2 *>(src_w + t * 2);
+        }
+        uint channel = tid / 16, pos = tid % 16 * 2;
+        auto src = x + (group.z * p.in_group + k + channel) * p.channel_stride;
+        uint start = n + pos;
+        float4 input = *reinterpret_cast<device const packed_float4 *>(src + start * 2);
+        auto dst = reinterpret_cast<threadgroup float2 *>(samples + channel * taps * 32 + pos);
+        dst[0] = input.xz;
+        dst[16] = input.yw;
+        if (taps == 3) dst[32] = float2(input.z, src[start * 2 + 4]);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        #pragma clang loop unroll(full)
+        for (uint d = 0; d < depth; d += 8) {
+            simdgroup_float8x8 v[2];
+            for (uint j = 0; j < 2; ++j) simdgroup_load(v[j], samples + d * 32 + col + j * 8, 32);
+            for (uint i = 0; i < 2; ++i) {
+                simdgroup_float8x8 u;
+                simdgroup_load(u, weights + (row + i * 8) * depth + d, depth);
+                for (uint j = 0; j < 2; ++j) {
+                    simdgroup_multiply_accumulate(sums[i][j], u, v[j], sums[i][j]);
+                }
+            }
+        }
+    }
+    // Each SIMD lane owns two adjacent columns of an 8×8 fragment.
+    uint lane = tid % 32;
+    row += m + ((lane & 16) >> 2) + ((lane >> 1) & 3);
+    col += n + ((lane & 8) >> 1) + ((lane & 1) << 1);
+    for (uint i = 0; i < 2; ++i) {
+        uint out = row + i * 8;
+        for (uint j = 0; j < 2; ++j) {
+            for (uint l = 0; l < 2; ++l) {
+                uint t = col + j * 8 + l;
+                if (t >= group.x * 32) y[out * p.positions + t] = sums[i][j].thread_elements()[l] + bias[out];
+            }
+        }
+    }
+}
+
+template [[host_name("downsample2")]] kernel decltype(downsample<2>) downsample<2>;
+template [[host_name("downsample3")]] kernel decltype(downsample<3>) downsample<3>;
+
 #else
 
 #include "common.h"
@@ -270,7 +338,15 @@ REDWOOD_KERNEL RedwoodStatus redwood_metal_conv_nd_bias(
             {((layout.positions + 31ULL) / 32) * 128, (layout.out_group + 31ULL) / 32, p->groups},
             {128, 1, 1}
         };
-        return REDWOOD_METAL_DISPATCH(context, redwood_metal_conv_nd_bias, "tiled", bindings, grid);
+        const char *name = "tiled";
+        if (layout.rank == 1 && layout.stride[0] == 2 && !layout.padding[0] && layout.dilation[0] == 1 &&
+            (layout.taps == 2 || layout.taps == 3) && layout.spacing[0] == 1 && !layout.channels_last &&
+            layout.in_group % 8 == 0 && layout.out_group % 32 == 0 && layout.positions >= 32 &&
+            p->input_dtype == REDWOOD_FP32 && p->weight_dtype == REDWOOD_FP32 &&
+            p->output_dtype == REDWOOD_FP32 && p->bias_dtype == REDWOOD_FP32) {
+            name = layout.taps == 2 ? "downsample2" : "downsample3";
+        }
+        return REDWOOD_METAL_DISPATCH(context, redwood_metal_conv_nd_bias, name, bindings, grid);
     }
     const RedwoodMetalGrid grid = {{p->outputs * layout.positions, 1, 1}, {0, 1, 1}};
     return REDWOOD_METAL_DISPATCH(context, redwood_metal_conv_nd_bias, "direct", bindings, grid);
