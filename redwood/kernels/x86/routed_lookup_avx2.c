@@ -29,6 +29,13 @@ static RedwoodStatus requirements(const void *parameters, size_t *inputs, size_t
     return REDWOOD_OK;
 }
 
+enum { TILE = 16, BATCH = 4, BLOCK = 512 };
+#define SIMD __attribute__((target("avx2,fma")))
+
+typedef struct {
+    uint16_t count, items[BATCH];
+} Batch;
+
 typedef struct {
     const Parameters *p;
     const RedwoodKernelContext *context;
@@ -37,52 +44,120 @@ typedef struct {
     const uint8_t *codes, *scales;
     const float *values, *factors;
     float *out;
-    size_t tiles;
+    size_t tiles, base;
+    Batch batches[BLOCK];
+    uint8_t lo[16], hi[16];
+    bool nibbles;
 } Task;
 
-enum { TILE = 16 };
+// An arbitrary pair table needs gathers. Independent BF16 nibbles fit two byte shuffles.
+static bool split_table(Task *task) {
+    for (size_t i = 0; i < 256; ++i) {
+        const float *pair = task->values + 2 * i;
+        if (memcmp(pair, task->values + 2 * (i % 16), sizeof(float)) ||
+            memcmp(pair + 1, task->values + 2 * (i / 16), sizeof(float))) return false;
+        if (i < 16) {
+            uint32_t bits;
+            memcpy(&bits, pair, sizeof(bits));
+            if (bits & 65535) return false;
+            task->lo[i] = bits >> 16;
+            task->hi[i] = bits >> 24;
+        }
+    }
+    return true;
+}
 
-__attribute__((target("avx2,fma"))) static RedwoodStatus project(void *opaque, size_t tile, size_t worker) {
-    (void)worker;
-    const Task *task = opaque;
+SIMD static inline __m256 widen(__m128i bits) {
+    return _mm256_castsi256_ps(_mm256_slli_epi32(_mm256_cvtepu16_epi32(bits), 16));
+}
+
+SIMD static inline __m256 load8(const uint16_t *x) {
+    return widen(_mm_loadu_si128((const __m128i *)x));
+}
+
+SIMD static inline float reduce(__m256 sum) {
+    __m128 halves = _mm_add_ps(_mm256_castps256_ps128(sum), _mm256_extractf128_ps(sum, 1));
+    __m128 pairs = _mm_add_ps(halves, _mm_movehl_ps(halves, halves));
+    return _mm_cvtss_f32(_mm_add_ss(pairs, _mm_shuffle_ps(pairs, pairs, 1)));
+}
+
+SIMD static inline __attribute__((always_inline)) RedwoodStatus rows(
+    const Task *task, size_t tile, size_t count
+) {
     const Parameters *p = task->p;
-    size_t item = tile / task->tiles;
-    size_t expert = (size_t)task->indices[item];
-    if (expert >= p->experts) return REDWOOD_ERROR;
-    const uint16_t *x = task->x + (p->shared ? item / p->routes : item) * p->k;
+    const Batch *batch = &task->batches[tile / task->tiles];
     size_t first = tile % task->tiles * TILE;
+    size_t expert = task->indices[task->base + batch->items[0]];
+    const uint16_t *x[BATCH];
+    float *out[BATCH];
+    for (size_t j = 0; j < count; ++j) {
+        size_t item = task->base + batch->items[j];
+        x[j] = task->x + (p->shared ? item / p->routes : item) * p->k;
+        out[j] = task->out + item * p->rows;
+    }
     size_t group = 32 / p->pack;
     for (size_t row = first; row < first + TILE && row < p->rows; ++row) {
         size_t index = expert * p->rows + row;
         const uint8_t *codes = task->codes + index * (p->k / p->pack);
         const uint8_t *scales = task->scales + index * (p->k / group);
-        __m256 sum = _mm256_setzero_ps();
-        for (size_t k = 0; k < p->k; k += group) {
-            if (!(k % 1024) && task->context->is_cancelled(task->context->cancellation_context)) {
-                return REDWOOD_CANCELLED;
-            }
-            __m256 scale = _mm256_set1_ps(task->factors[scales[k / group]]);
-            for (size_t i = k; i < k + group; i += 8) {
-                __m128i bits = _mm_loadu_si128((const __m128i *)(x + i));
-                __m256 a = _mm256_castsi256_ps(_mm256_slli_epi32(_mm256_cvtepu16_epi32(bits), 16));
-                __m256 weights;
-                if (p->pack == 2) {
-                    int32_t packed;
-                    memcpy(&packed, codes + i / 2, sizeof(packed));
-                    __m128i ids = _mm_cvtepu8_epi32(_mm_cvtsi32_si128(packed));
-                    weights = _mm256_castsi256_ps(_mm256_i32gather_epi64((const long long *)task->values, ids, 8));
-                } else {
-                    __m128i packed = _mm_loadl_epi64((const __m128i *)(codes + i));
-                    weights = _mm256_i32gather_ps(task->values, _mm256_cvtepu8_epi32(packed), 4);
+        __m256 sums[BATCH] = {0};
+        if (task->nibbles) {
+            __m128i lo = _mm_loadu_si128((const __m128i *)task->lo);
+            __m128i hi = _mm_loadu_si128((const __m128i *)task->hi);
+            for (size_t k = 0; k < p->k; k += 16) {
+                if (!(k % 2048) && task->context->is_cancelled(task->context->cancellation_context)) {
+                    return REDWOOD_CANCELLED;
                 }
-                sum = _mm256_fmadd_ps(a, _mm256_mul_ps(weights, scale), sum);
+                __m256 scale = _mm256_set1_ps(task->factors[scales[k / 16]]);
+                __m128i bytes = _mm_loadl_epi64((const __m128i *)(codes + k / 2));
+                __m128i ids = _mm_and_si128(_mm_unpacklo_epi8(bytes, _mm_srli_epi16(bytes, 4)), _mm_set1_epi8(15));
+                __m128i l = _mm_shuffle_epi8(lo, ids), h = _mm_shuffle_epi8(hi, ids);
+                __m128i lower = _mm_unpacklo_epi8(l, h), upper = _mm_unpackhi_epi8(l, h);
+                __m256 a = _mm256_mul_ps(widen(lower), scale);
+                __m256 b = _mm256_mul_ps(widen(upper), scale);
+                for (size_t j = 0; j < count; ++j) {
+                    sums[j] = _mm256_fmadd_ps(load8(x[j] + k), a, sums[j]);
+                    sums[j] = _mm256_fmadd_ps(load8(x[j] + k + 8), b, sums[j]);
+                }
+            }
+        } else {
+            for (size_t k = 0; k < p->k; k += group) {
+                if (!(k % 2048) && task->context->is_cancelled(task->context->cancellation_context)) {
+                    return REDWOOD_CANCELLED;
+                }
+                __m256 scale = _mm256_set1_ps(task->factors[scales[k / group]]);
+                for (size_t i = k; i < k + group; i += 8) {
+                    __m256 weights;
+                    if (p->pack == 2) {
+                        int32_t packed;
+                        memcpy(&packed, codes + i / 2, sizeof(packed));
+                        __m128i ids = _mm_cvtepu8_epi32(_mm_cvtsi32_si128(packed));
+                        weights = _mm256_castsi256_ps(_mm256_i32gather_epi64((const long long *)task->values, ids, 8));
+                    } else {
+                        __m128i packed = _mm_loadl_epi64((const __m128i *)(codes + i));
+                        weights = _mm256_i32gather_ps(task->values, _mm256_cvtepu8_epi32(packed), 4);
+                    }
+                    weights = _mm256_mul_ps(weights, scale);
+                    for (size_t j = 0; j < count; ++j) {
+                        sums[j] = _mm256_fmadd_ps(load8(x[j] + i), weights, sums[j]);
+                    }
+                }
             }
         }
-        __m128 halves = _mm_add_ps(_mm256_castps256_ps128(sum), _mm256_extractf128_ps(sum, 1));
-        __m128 pairs = _mm_add_ps(halves, _mm_movehl_ps(halves, halves));
-        task->out[item * p->rows + row] = _mm_cvtss_f32(_mm_add_ss(pairs, _mm_shuffle_ps(pairs, pairs, 1)));
+        for (size_t j = 0; j < count; ++j) out[j][row] = reduce(sums[j]);
     }
     return REDWOOD_OK;
+}
+
+SIMD static RedwoodStatus project(void *opaque, size_t tile, size_t worker) {
+    (void)worker;
+    const Task *task = opaque;
+    // Constant batch sizes let the compiler keep each accumulator in a register.
+    size_t n = task->batches[tile / task->tiles].count;
+    if (n == 1) return rows(task, tile, 1);
+    if (n == 2) return rows(task, tile, 2);
+    if (n == 3) return rows(task, tile, 3);
+    return rows(task, tile, BATCH);
 }
 
 REDWOOD_KERNEL RedwoodStatus redwood_x86_routed_lookup_avx2(
@@ -93,10 +168,33 @@ REDWOOD_KERNEL RedwoodStatus redwood_x86_routed_lookup_avx2(
     if (context->is_cancelled(context->cancellation_context)) return REDWOOD_CANCELLED;
     const Parameters *p = parameters;
     if (!p->tokens || !p->routes) return REDWOOD_OK;
-    size_t tiles = (p->rows + TILE - 1) / TILE;
-    Task task = {p, context, inputs[0], inputs[1], inputs[2], inputs[3], inputs[4], inputs[5], outputs[0], tiles};
+    Task task = {p, context, inputs[0], inputs[1], inputs[2], inputs[3], inputs[4], inputs[5], outputs[0],
+                 .tiles = (p->rows + TILE - 1) / TILE};
+    task.nibbles = p->pack == 2 && split_table(&task);
     const RedwoodThreadPool *pool = context->thread_pool;
-    return pool->run(pool->context, p->tokens * p->routes * tiles, project, &task);
+    size_t items = p->tokens * p->routes;
+    for (size_t base = 0; base < items; base += BLOCK) {
+        task.base = base;
+        size_t n = items - base < BLOCK ? items - base : BLOCK;
+        // Keep one open batch per expert so each weight load serves up to four tokens.
+        uint16_t active[BLOCK] = {0};
+        size_t batches = 0;
+        for (size_t i = 0; i < n; ++i) {
+            size_t expert = task.indices[base + i];
+            if (expert >= p->experts) return REDWOOD_ERROR;
+            size_t id = expert < BLOCK ? active[expert] : 0;
+            if (!id) {
+                task.batches[batches].count = 0;
+                id = ++batches;
+            }
+            Batch *batch = &task.batches[id - 1];
+            batch->items[batch->count++] = i;
+            if (expert < BLOCK) active[expert] = batch->count < BATCH ? id : 0;
+        }
+        RedwoodStatus status = pool->run(pool->context, batches * task.tiles, project, &task);
+        if (status != REDWOOD_OK) return status;
+    }
+    return REDWOOD_OK;
 }
 
 REDWOOD_KERNEL const char *redwood_x86_routed_lookup_avx2_rdl(void) {

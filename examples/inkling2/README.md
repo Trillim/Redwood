@@ -25,4 +25,4 @@ uv run redwood compile "$example/model.rdl" checkpoint="$work/checkpoint" \
 uv run python "$example/run.py" "$work/metal" "What is the capital of Italy?" --max-gen-tokens 256
 ```
 
-The example accepts up to 32,768 prompt tokens, including the chat template, and 1–512 generated tokens. Prefill runs in chunks of 64. Every visit to a layer has its own KV and convolution state, including all three passes through layers 6–17. Local layers retain the preceding 1,023 entries. Global layers keep the full history and apply logarithmic query scaling after position 8,192.
+The example accepts up to 32,768 prompt tokens, including the chat template, and 1–512 generated tokens. Prefill runs in chunks of 256. Every visit to a layer has its own KV and convolution state, including all three passes through layers 6–17. Local layers retain the preceding 1,023 entries. Global layers keep the full history and apply logarithmic query scaling after position 8,192.

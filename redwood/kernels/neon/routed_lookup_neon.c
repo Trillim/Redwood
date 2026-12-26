@@ -29,6 +29,13 @@ static RedwoodStatus requirements(const void *parameters, size_t *inputs, size_t
     return REDWOOD_OK;
 }
 
+enum { TILE = 32, BLOCK = 512, BUCKETS = 256, MAX_BATCH = 8 };
+
+typedef struct {
+    uint16_t ids[MAX_BATCH];
+    uint16_t size;
+} Batch;
+
 typedef struct {
     const Parameters *p;
     const RedwoodKernelContext *context;
@@ -38,11 +45,169 @@ typedef struct {
     const float *values, *factors;
     float *out;
     size_t tiles;
+    const Batch *batches;
+    size_t start;
+    uint8x16x2_t pairs[256];
+    uint8x16_t fp8_lo, fp8_hi;
 } Task;
 
-enum { TILE = 16 };
+// Normal E4M3 magnitudes shift by four mantissa bits and add 120 to
+// the exponent. Wrap code 127 next to the low codes for the exceptions.
+static inline uint16x8x2_t unpack_fp8(const Task *task, uint8x16_t ids) {
+    uint8x16_t mask = vdupq_n_u8(127);
+    uint8x16_t pos = vandq_u8(vaddq_u8(ids, vdupq_n_u8(1)), mask);
+    uint8x16_t lo = vshlq_n_u8(ids, 4);
+    uint8x16_t hi = vaddq_u8(vdupq_n_u8(60), vshrq_n_u8(vandq_u8(ids, mask), 4));
+    lo = vqtbx1q_u8(lo, task->fp8_lo, pos);
+    hi = vqtbx1q_u8(hi, task->fp8_hi, pos);
+    hi = veorq_u8(hi, vbicq_u8(ids, mask));
+    return (uint16x8x2_t){{vreinterpretq_u16_u8(vzip1q_u8(lo, hi)),
+                           vreinterpretq_u16_u8(vzip2q_u8(lo, hi))}};
+}
 
-static RedwoodStatus project(void *opaque, size_t tile, size_t worker) {
+static bool single_table(Task *task) {
+    uint8_t lo[16], hi[16], ids[16];
+    for (size_t i = 0; i < 16; ++i) {
+        uint32_t bits;
+        memcpy(&bits, task->values + (i + 127) % 128, sizeof(bits));
+        lo[i] = bits >> 16;
+        hi[i] = bits >> 24;
+        ids[i] = i;
+    }
+    task->fp8_lo = vld1q_u8(lo);
+    task->fp8_hi = vld1q_u8(hi);
+    for (size_t i = 0; i < 256; i += 16) {
+        uint16_t words[16];
+        vst1q_u16_x2(words, unpack_fp8(task, vaddq_u8(vld1q_u8(ids), vdupq_n_u8(i))));
+        for (size_t j = 0; j < 16; ++j) {
+            uint32_t original;
+            memcpy(&original, task->values + i + j, sizeof(original));
+            uint32_t decoded = (uint32_t)words[j] << 16;
+            if (original != decoded && !((original ^ decoded) == 0x80000000u &&
+                    isnan(task->values[i + j]))) return false;
+        }
+    }
+    return true;
+}
+
+// Check that each nibble selects one independent value and that every
+// scaled weight fits exactly in the high two bytes of an FP32 word.
+static bool pair_tables(Task *task) {
+    const float *v = task->values;
+    for (size_t i = 0; i < 256; i++) {
+        if (memcmp(v + 2 * i, v + 2 * (i % 16), sizeof(float)) ||
+            memcmp(v + 2 * i + 1, v + 2 * (i / 16), sizeof(float))) return false;
+    }
+    for (size_t i = 0; i < 256; i++) {
+        uint8_t lo[16], hi[16];
+        for (size_t j = 0; j < 16; j++) {
+            float w = task->factors[i] * v[2 * j];
+            uint32_t bits;
+            memcpy(&bits, &w, sizeof(bits));
+            if (bits & 0xffff) return false;
+            lo[j] = bits >> 16;
+            hi[j] = bits >> 24;
+        }
+        task->pairs[i].val[0] = vld1q_u8(lo);
+        task->pairs[i].val[1] = vld1q_u8(hi);
+    }
+    return true;
+}
+
+static inline float32x4_t widen(uint16x4_t x) {
+    return vreinterpretq_f32_u32(vshll_n_u16(x, 16));
+}
+
+static inline float32x4x4_t decode(const Task *task, const uint8_t *codes, uint8_t scale, bool packed) {
+    uint16x8_t a, b;
+    if (packed) {
+        uint8x8_t pairs = vld1_u8(codes);
+        uint8x8x2_t ids = vzip_u8(vand_u8(pairs, vdup_n_u8(15)), vshr_n_u8(pairs, 4));
+        uint8x16_t index = vcombine_u8(ids.val[0], ids.val[1]);
+        uint8x16_t lo = vqtbl1q_u8(task->pairs[scale].val[0], index);
+        uint8x16_t hi = vqtbl1q_u8(task->pairs[scale].val[1], index);
+        a = vreinterpretq_u16_u8(vzip1q_u8(lo, hi));
+        b = vreinterpretq_u16_u8(vzip2q_u8(lo, hi));
+    } else {
+        uint16x8x2_t words = unpack_fp8(task, vld1q_u8(codes));
+        a = words.val[0];
+        b = words.val[1];
+    }
+    float32x4x4_t w = {{widen(vget_low_u16(a)), widen(vget_high_u16(a)),
+                         widen(vget_low_u16(b)), widen(vget_high_u16(b))}};
+    if (!packed) {
+        for (size_t j = 0; j < 4; ++j) {
+            w.val[j] = vmulq_n_f32(w.val[j], task->factors[scale]);
+        }
+    }
+    return w;
+}
+
+static inline __attribute__((always_inline)) RedwoodStatus grouped(
+    const Task *task, size_t tile, size_t count, bool packed, size_t rows
+) {
+    const Parameters *p = task->p;
+    const Batch *batch = task->batches + tile / task->tiles;
+    size_t first = tile % task->tiles * TILE;
+    size_t expert = task->indices[task->start + batch->ids[0]];
+    const uint16_t *x[MAX_BATCH];
+    float *out[MAX_BATCH];
+    for (size_t i = 0; i < count; i++) {
+        size_t item = task->start + batch->ids[i];
+        x[i] = task->x + (p->shared ? item / p->routes : item) * p->k;
+        out[i] = task->out + item * p->rows;
+    }
+    for (size_t row = first; row < first + TILE && row < p->rows; row += rows) {
+        size_t index = expert * p->rows + row;
+        const uint8_t *codes = task->codes + index * (p->k / (packed ? 2 : 1));
+        const uint8_t *scales = task->scales + index * (p->k / (packed ? 16 : 32));
+        float32x4_t sum[MAX_BATCH][4] = {0};
+        for (size_t k = 0; k < p->k; k += 16) {
+            if (!(k % 1024) && task->context->is_cancelled(task->context->cancellation_context)) {
+                return REDWOOD_CANCELLED;
+            }
+            for (size_t r = 0; r < rows; ++r) {
+                size_t pos = k + r * p->k;
+                float32x4x4_t w = decode(task, codes + pos / (packed ? 2 : 1),
+                                        scales[pos / (packed ? 16 : 32)], packed);
+                for (size_t i = 0; i < count; ++i) {
+                    for (size_t j = 0; j < 4; ++j) {
+                        float32x4_t a = widen(vld1_u16(x[i] + k + j * 4));
+                        sum[i][r] = vfmaq_f32(sum[i][r], a, w.val[j]);
+                    }
+                }
+            }
+        }
+        for (size_t i = 0; i < count; ++i) {
+            for (size_t r = 0; r < rows; ++r) {
+                out[i][row + r] = vaddvq_f32(sum[i][r]);
+            }
+        }
+    }
+    return REDWOOD_OK;
+}
+
+// Keep independent accumulators for several rows and share weights across routes.
+static inline __attribute__((always_inline)) RedwoodStatus project(const Task *task, size_t tile, bool packed) {
+    switch (task->batches[tile / task->tiles].size) {
+        case 1: return grouped(task, tile, 1, packed, 4);
+        case 2: return grouped(task, tile, 2, packed, 4);
+        case 3: return grouped(task, tile, 3, packed, 2);
+        case 4: return grouped(task, tile, 4, packed, 2);
+        case 5: return grouped(task, tile, 5, packed, 2);
+        case 6: return grouped(task, tile, 6, packed, 2);
+        case 7: return grouped(task, tile, 7, packed, 2);
+        default: return grouped(task, tile, 8, packed, 2);
+    }
+}
+
+static RedwoodStatus batch_project(void *opaque, size_t tile, size_t worker) {
+    (void)worker;
+    const Task *task = opaque;
+    return task->p->pack == 2 ? project(task, tile, true) : project(task, tile, false);
+}
+
+static RedwoodStatus generic(void *opaque, size_t tile, size_t worker) {
     (void)worker;
     const Task *task = opaque;
     const Parameters *p = task->p;
@@ -90,9 +255,39 @@ REDWOOD_KERNEL RedwoodStatus redwood_neon_routed_lookup_neon(
     const Parameters *p = parameters;
     if (!p->tokens || !p->routes) return REDWOOD_OK;
     size_t tiles = (p->rows + TILE - 1) / TILE;
-    Task task = {p, context, inputs[0], inputs[1], inputs[2], inputs[3], inputs[4], inputs[5], outputs[0], tiles};
+    Task task = {
+        .p = p, .context = context, .x = inputs[0], .indices = inputs[1],
+        .codes = inputs[2], .scales = inputs[3], .values = inputs[4], .factors = inputs[5],
+        .out = outputs[0], .tiles = tiles
+    };
     const RedwoodThreadPool *pool = context->thread_pool;
-    return pool->run(pool->context, p->tokens * p->routes * tiles, project, &task);
+    size_t items = p->tokens * p->routes;
+    if (p->rows % 4 || !(p->pack == 2 ? pair_tables(&task) : single_table(&task))) {
+        return pool->run(pool->context, items * tiles, generic, &task);
+    }
+
+    // Group a bounded block of routes without scratch. Colliding experts start a fresh batch.
+    Batch batches[BLOCK];
+    task.batches = batches;
+    for (size_t start = 0; start < items; start += BLOCK) {
+        task.start = start;
+        Batch *current[BUCKETS] = {0};
+        size_t count = 0;
+        for (size_t i = 0; i < BLOCK && start + i < items; ++i) {
+            size_t expert = task.indices[start + i];
+            if (expert >= p->experts) return REDWOOD_ERROR;
+            Batch *batch = current[expert % BUCKETS];
+            if (!batch || batch->size == MAX_BATCH || (size_t)task.indices[start + batch->ids[0]] != expert) {
+                batch = batches + count++;
+                batch->size = 0;
+                current[expert % BUCKETS] = batch;
+            }
+            batch->ids[batch->size++] = i;
+        }
+        RedwoodStatus status = pool->run(pool->context, count * tiles, batch_project, &task);
+        if (status != REDWOOD_OK) return status;
+    }
+    return REDWOOD_OK;
 }
 
 REDWOOD_KERNEL const char *redwood_neon_routed_lookup_neon_rdl(void) {

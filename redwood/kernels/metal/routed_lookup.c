@@ -5,7 +5,7 @@ using namespace metal;
 #include "common.h"
 #endif
 
-enum { TILE = 4, MAX_ITEMS = 16384 };
+enum { VECTOR_ROWS = 8, TILE = 4, MAX_ITEMS = 16384 };
 
 typedef struct {
     size_t tokens, routes, experts, rows, k, pack, shared;
@@ -13,20 +13,62 @@ typedef struct {
 
 #if defined(__METAL_VERSION__)
 
+// Reuse the activation vector across adjacent output rows without changing
+// the columns each lane accumulates or the order of the reduction.
+template <uint Rows, typename Index>
+inline void project_rows(
+    device const packed_ushort4 *x, device const uchar *codes, device const uchar *scales,
+    constant float *values, constant float *factors, device float *out,
+    Index k, uint pack, uint lane
+) {
+    float sums[Rows] = {};
+    if (pack == 2) {
+        auto pairs = reinterpret_cast<constant packed_float2 *>(values);
+        auto ids = reinterpret_cast<device const packed_uchar2 *>(codes);
+        for (Index i = lane; i < k / 4; i += 32) {
+            float4 a = as_type<float4>(uint4(x[i]) << 16);
+            #pragma clang loop unroll(full)
+            for (uint r = 0; r < Rows; ++r) {
+                uchar2 c = ids[r * (k / 4) + i];
+                float4 w = float4(float2(pairs[c.x]), float2(pairs[c.y]));
+                sums[r] += dot(a, w * factors[scales[r * (k / 16) + i / 4]]);
+            }
+        }
+    } else {
+        auto ids = reinterpret_cast<device const packed_uchar4 *>(codes);
+        for (Index i = lane; i < k / 4; i += 32) {
+            float4 a = as_type<float4>(uint4(x[i]) << 16);
+            #pragma clang loop unroll(full)
+            for (uint r = 0; r < Rows; ++r) {
+                uchar4 c = ids[r * (k / 4) + i];
+                float4 w = float4(values[c.x], values[c.y], values[c.z], values[c.w]);
+                sums[r] += dot(a, w * factors[scales[r * (k / 32) + i / 8]]);
+            }
+        }
+    }
+    #pragma clang loop unroll(full)
+    for (uint r = 0; r < Rows; ++r) {
+        float sum = simd_sum(sums[r]);
+        if (!lane) out[r] = sum;
+    }
+}
+
 kernel void project(
     device const packed_ushort4 *x [[buffer(0)]],
     device const long *indices [[buffer(1)]],
     device const uchar *codes [[buffer(2)]],
     device const uchar *scales [[buffer(3)]],
-    device const float *values [[buffer(4)]],
-    device const float *factors [[buffer(5)]],
+    constant float *values [[buffer(4)]],
+    constant float *factors [[buffer(5)]],
     device float *out [[buffer(6)]],
     constant Parameters &p [[buffer(7)]],
     device atomic_uint *error [[buffer(8)]],
     uint2 id [[thread_position_in_grid]],
+    uint2 grid [[threads_per_grid]],
     uint lane [[thread_index_in_simdgroup]]
 ) {
-    size_t row = id.x / 32, item = id.y;
+    uint rows = grid.x / 32 == p.rows ? 1 : (p.pack == 2 ? VECTOR_ROWS : TILE);
+    size_t row = id.x / 32 * rows, item = id.y;
     size_t expert = size_t(indices[item]);
     if (expert >= p.experts) {
         if (id.x == 0) atomic_store_explicit(error, 1u, memory_order_relaxed);
@@ -36,27 +78,14 @@ kernel void project(
     x += (p.shared ? item / p.routes : item) * (p.k / 4);
     codes += index * (p.k / p.pack);
     scales += index * (p.k / (32 / p.pack));
-    float sum = 0;
-    if (p.pack == 2) {
-        auto pairs = reinterpret_cast<device const packed_float2 *>(values);
-        auto ids = reinterpret_cast<device const packed_uchar2 *>(codes);
-        for (size_t i = lane; i < p.k / 4; i += 32) {
-            uchar2 c = ids[i];
-            float4 w = float4(float2(pairs[c.x]), float2(pairs[c.y]));
-            float4 a = as_type<float4>(uint4(x[i]) << 16);
-            sum += dot(a, w * factors[scales[i / 4]]);
-        }
+    out += item * p.rows + row;
+    if (rows == TILE) {
+        project_rows<TILE>(x, codes, scales, values, factors, out, uint(p.k), 1, lane);
+    } else if (rows == VECTOR_ROWS) {
+        project_rows<VECTOR_ROWS>(x, codes, scales, values, factors, out, uint(p.k), 2, lane);
     } else {
-        auto ids = reinterpret_cast<device const packed_uchar4 *>(codes);
-        for (size_t i = lane; i < p.k / 4; i += 32) {
-            uchar4 c = ids[i];
-            float4 w = float4(values[c.x], values[c.y], values[c.z], values[c.w]);
-            float4 a = as_type<float4>(uint4(x[i]) << 16);
-            sum += dot(a, w * factors[scales[i / 8]]);
-        }
+        project_rows<1>(x, codes, scales, values, factors, out, p.k, p.pack, lane);
     }
-    sum = simd_sum(sum);
-    if (!lane) out[item * p.rows + row] = sum;
 }
 
 // Each expert owns one list of route slots. Repeated indices are valid.
@@ -223,7 +252,9 @@ REDWOOD_KERNEL RedwoodStatus redwood_metal_routed_lookup(
         {inputs[0], 0}, {inputs[1], 0}, {inputs[2], 0}, {inputs[3], 0}, {inputs[4], 0},
         {inputs[5], 0}, {outputs[0], 0}, {p, sizeof(*p)}, {NULL, 0}
     };
-    const RedwoodMetalGrid grid = {{p->rows * 32, p->tokens * p->routes, 1}, {128, 1, 1}};
+    size_t tile = p->pack == 2 ? VECTOR_ROWS : TILE;
+    size_t rows = p->rows % tile == 0 && p->k <= 65536 ? p->rows / tile : p->rows;
+    const RedwoodMetalGrid grid = {{rows * 32, items, 1}, {64, 1, 1}};
     return REDWOOD_METAL_DISPATCH(context, redwood_metal_routed_lookup, "project", bindings, grid);
 }
 

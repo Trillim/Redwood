@@ -6,7 +6,7 @@ ROOT = "model.llm"
 WIDTH, INNER, ROUTES = 2304, 1152, 8
 HEADS, KV, DIM, WINDOW = 24, 8, 128, 1024
 VOCAB, EOS = 200058, 200006
-MAX_PROMPT, MAX_NEW, CHUNK = 32768, 512, 64
+MAX_PROMPT, MAX_NEW, CHUNK = 32768, 512, 256
 CAPACITY = MAX_PROMPT + MAX_NEW
 VISITS = (*range(6), *range(6, 18), *range(6, 18), *range(6, 18), *range(18, 24))
 
@@ -52,21 +52,33 @@ def softcap(x: Tensor, cap: float) -> Tensor:
     return Mul(Tanh(Div(x, cap)), cap)
 
 
-def moe(x: Tensor, name: str, nvfp4: bool) -> Tensor:
-    scores = Sigmoid(Linear(Cast(x, "fp32"), W[name + ".gate.weight"]))
-    _, selected = TopK(Add(scores, Constant(W[name + ".gate.bias"])), k=ROUTES, rank=2)
-    indices = Reshape(selected, (Dim(x, 0), ROUTES, 1))
-    positions = Mul(Iota(Dim(x, 0)), Dim(scores, 1))
+@Construct
+def SigmoidRouting(logits: Tensor, bias: Tensor, *, routes: int, scale: float) -> tuple[Tensor, Tensor]:
+    scores = Sigmoid(logits)
+    _, selected = TopK(Add(scores, bias), k=routes, rank=2)
+    indices = Reshape(selected, (Dim(scores, 0), routes, 1))
+    positions = Mul(Iota(Dim(scores, 0)), Dim(scores, 1))
     offsets = Add(selected, Reshape(positions, (-1, 1)))
-    weights = Gather(Reshape(scores, (-1,)), indices=Reshape(offsets, (-1, ROUTES, 1)))
+    weights = Gather(Reshape(scores, (-1,)), indices=Reshape(offsets, (-1, routes, 1)))
     weights = Div(weights, Add(Sum(weights, axes=(1,), keepdims=True), 1e-20))
-    weights = Reshape(Mul(weights, 8.0), (-1, ROUTES, 1))
-    fused = project(Reshape(x, (Dim(x, 0), 1, 1, WIDTH)), indices, name + ".experts.w13_weight", nvfp4)
+    return indices, Reshape(Mul(weights, scale), (-1, routes, 1))
+
+
+@Construct
+def SoftcappedSwiGLU(x: Tensor, *, gate_cap: float, up_cap: float) -> Tensor:
     # Even rows hold gates, odd rows hold up projections.
-    gate = Cast(Slice(fused, axis=2, start=0, step=2, rank=3), "fp32")
-    up = Cast(Slice(fused, axis=2, start=1, step=2, rank=3), "fp32")
-    hidden = Mul(Mul(softcap(gate, 4.0), Sigmoid(gate)), softcap(up, 25.0))
-    hidden = Reshape(Cast(hidden, "bf16"), (Dim(x, 0), ROUTES, 1, INNER))
+    gate = Cast(Slice(x, axis=2, start=0, step=2, rank=3), "fp32")
+    up = Cast(Slice(x, axis=2, start=1, step=2, rank=3), "fp32")
+    hidden = Mul(Mul(softcap(gate, gate_cap), Sigmoid(gate)), softcap(up, up_cap))
+    return Cast(hidden, "bf16")
+
+
+def moe(x: Tensor, name: str, nvfp4: bool) -> Tensor:
+    logits = Linear(Cast(x, "fp32"), W[name + ".gate.weight"])
+    indices, weights = SigmoidRouting(logits, Constant(W[name + ".gate.bias"]), routes=ROUTES, scale=8.0)
+    fused = project(Reshape(x, (Dim(x, 0), 1, 1, WIDTH)), indices, name + ".experts.w13_weight", nvfp4)
+    hidden = SoftcappedSwiGLU(fused, gate_cap=4.0, up_cap=25.0)
+    hidden = Reshape(hidden, (Dim(x, 0), ROUTES, 1, INNER))
     out = project(hidden, indices, name + ".experts.w2_weight", nvfp4)
     return Cast(Sum(Mul(weights, out), axes=(1,)), "bf16")
 
@@ -91,28 +103,63 @@ def dynamic_conv(x: Tensor, source: Tensor, name: str, state: Cache) -> Tensor:
     return Cast(Div(Add(x, Reshape(filtered, (-1, KV * DIM))), 3.0), "bf16")
 
 
-def clip_heads(x: Tensor, limit: float, scale: str | None = None) -> Tensor:
+@Construct
+def ClipHeads(x: Tensor, limit: Tensor, scale: Tensor | None = None) -> Tensor:
     x = Cast(x, "fp32")
     if scale is not None:
-        x = Mul(x, Constant(W[scale]))
+        x = Mul(x, Cast(scale, "fp32"))
     length = Sqrt(Sum(Mul(x, x), axes=(-1,), keepdims=True))
-    factor = Minimum(Div(Constant(limit), Add(length, 1e-6)), 1.0)
+    factor = Minimum(Div(limit, Add(length, 1e-6)), 1.0)
     return Cast(Mul(x, factor), "bf16")
 
 
-def local_kv(cache: Cache, chunk: Tensor) -> Tensor:
-    previous = cache.read()
-    offset, count = Dim(previous, 0), Dim(chunk, 0)
-    joined = FullLike(previous, shape=(Add(offset, count), KV, DIM))
-    joined = Scatter(joined, indices=Reshape(Iota(offset), (-1, 1)), values=previous)
-    # Keep the index count bounded by the chunk size as the cache grows.
-    indices = Reshape(Add(Iota(count), offset), (-1, 1))
-    joined = Scatter(joined, indices=indices, values=chunk)
-    cache.assign(Slice(joined, axis=0, start=1 - WINDOW, rank=3))
-    return joined
+def local_kv(cache: Cache, chunk: Tensor, past: Tensor) -> Tensor:
+    # Trim unused slots on the left until the window fills.
+    joined = Concat((cache.read(), chunk), axis=0, rank=3)
+    cache.assign(Take(joined, Add(Iota(WINDOW - 1), Dim(chunk, 0)), axis=0, rank=3))
+    return Slice(joined, axis=0, start=Maximum(Sub(Constant(WINDOW - 1), past), 0), rank=3)
 
 
-def attention(q_in: Tensor, k_in: Tensor, v_in: Tensor, name: str, full: bool, visit: int) -> Tensor:
+@Construct
+def GatedRelativeAttention(
+    q: Tensor,
+    k: Tensor,
+    v: Tensor,
+    rel: Tensor,
+    sinks: Tensor,
+    gate: Tensor,
+    *,
+    heads: int,
+    kv: int,
+    dim: int,
+    window: int,
+    full: bool,
+) -> Tensor:
+    length, count = Dim(k, 0), Dim(q, 0)
+    position = Add(Iota(count), Sub(length, count))
+    distance = Sub(Reshape(position, (-1, 1)), Iota(length))
+    near = Compare(distance, window, predicate="lt")
+    causal = Compare(distance, 0, predicate="ge")
+    local = Select(near, causal, False)
+    offsets = Add(distance, Reshape(Mul(Iota(count), window), (-1, 1)))
+    profiles = Reshape(Permute(rel, (0, 2, 1)), (-1, heads))
+    bias = Gather(profiles, indices=Reshape(offsets, (count, length, 1)), mask=local)
+    bias = Permute(bias, (2, 0, 1))
+    grouped = Permute(Reshape(q, (count, kv, heads // kv, dim)), (1, 2, 0, 3))
+    kt = Reshape(Permute(k, (1, 2, 0)), (kv, 1, dim, length))
+    scores = Reshape(Matmul(Cast(grouped, "fp32"), kt), (heads, count, length))
+    scores = Add(Mul(scores, dim ** -0.5), bias)
+    scores = Select(causal if full else local, scores, float("-inf"))
+    sinks = Permute(sinks, (1, 0))
+    probs = Softmax(scores, sinks=Reshape(sinks, (heads, count, 1)))
+    probs = Reshape(probs, (kv, heads // kv, count, length))
+    vt = Reshape(Permute(v, (1, 0, 2)), (kv, 1, length, dim))
+    context = Permute(Matmul(probs, vt), (2, 0, 1, 3))
+    gated = Mul(Reshape(context, (count, heads * dim)), Sigmoid(Cast(gate, "fp32")))
+    return Cast(gated, "bf16")
+
+
+def attention(q_in: Tensor, k_in: Tensor, v_in: Tensor, name: str, full: bool, visit: int, past: Tensor) -> Tensor:
     q = SplitHeads(Linear(q_in, W[name + ".wq_du.weight"]), heads=HEADS)
     r = SplitHeads(Linear(q_in, W[name + ".wr_du.weight"]), heads=HEADS)
     k = Linear(k_in, W[name + ".wk_dv.weight"])
@@ -124,46 +171,31 @@ def attention(q_in: Tensor, k_in: Tensor, v_in: Tensor, name: str, full: bool, v
     else:
         k = short_conv(k, name + ".k_sconv", kc, KV * DIM)
         v = short_conv(v, name + ".v_sconv", vc, KV * DIM)
-    q = clip_heads(q, 2 * DIM ** 0.5, name + ".q_l2_clip.scale")
-    r = clip_heads(r, 8.0, name + ".rel_l2_clip.scale")
-    k = clip_heads(SplitHeads(k, heads=KV), 2 * DIM ** 0.5)
+    q = ClipHeads(q, Constant(2 * DIM ** 0.5), Constant(W[name + ".q_l2_clip.scale"]))
+    r = ClipHeads(r, Constant(8.0), Constant(W[name + ".rel_l2_clip.scale"]))
+    k = ClipHeads(SplitHeads(k, heads=KV), Constant(2 * DIM ** 0.5))
     v = RMSNorm(Cast(SplitHeads(v, heads=KV), "fp32"), dtype="bf16")
     if full:
         keys[visit].append(k)
         values[visit].append(v)
         k, v = keys[visit].read(), values[visit].read()
     else:
-        k = local_kv(keys[visit], k)
-        v = local_kv(values[visit], v)
-    length, count = Dim(k, 0), Dim(q, 0)
-    position = Add(Iota(count), Sub(length, count))
+        k = local_kv(keys[visit], k, past)
+        v = local_kv(values[visit], v, past)
     if full:
+        length, count = Dim(k, 0), Dim(q, 0)
+        position = Add(Iota(count), Sub(length, count))
         ratio = Div(Cast(Add(position, 1), "fp32"), 8192.0)
         scale = Reshape(Add(Mul(Log(Maximum(ratio, 1.0)), 0.1), 1.0), (-1, 1, 1))
         q = Cast(Mul(q, scale), "bf16")
         r = Cast(Mul(r, scale), "bf16")
-    distance = Sub(Reshape(position, (-1, 1)), Iota(length))
-    near = Compare(distance, WINDOW, predicate="lt")
-    causal = Compare(distance, 0, predicate="ge")
-    local = Select(near, causal, False)
     rel = Matmul(r, Constant(W[name + ".rel_logits_proj.proj"]))
-    offsets = Add(distance, Reshape(Mul(Iota(count), WINDOW), (-1, 1)))
-    profiles = Reshape(Permute(rel, (0, 2, 1)), (-1, HEADS))
-    bias = Gather(profiles, indices=Reshape(offsets, (count, length, 1)), mask=local)
-    bias = Permute(bias, (2, 0, 1))
-    grouped = Permute(Reshape(q, (count, KV, HEADS // KV, DIM)), (1, 2, 0, 3))
-    kt = Reshape(Permute(k, (1, 2, 0)), (KV, 1, DIM, length))
-    scores = Reshape(Matmul(Cast(grouped, "fp32"), kt), (HEADS, count, length))
-    scores = Add(Mul(scores, DIM ** -0.5), bias)
-    scores = Select(causal if full else local, scores, float("-inf"))
-    sinks = Permute(Linear(q_in, W[name + ".attn_sink_proj.weight"]), (1, 0))
-    probs = Softmax(scores, sinks=Reshape(sinks, (HEADS, count, 1)))
-    probs = Reshape(probs, (KV, HEADS // KV, count, length))
-    vt = Reshape(Permute(v, (1, 0, 2)), (KV, 1, length, DIM))
-    context = Permute(Matmul(probs, vt), (2, 0, 1, 3))
+    sinks = Linear(q_in, W[name + ".attn_sink_proj.weight"])
     gate = Linear(q_in, W[name + ".gate_attn.weight"])
-    gated = Mul(Reshape(context, (count, HEADS * DIM)), Sigmoid(Cast(gate, "fp32")))
-    return Linear(Cast(gated, "bf16"), W[name + ".wo_ud.weight"])
+    gated = GatedRelativeAttention(
+        q, k, v, rel, sinks, gate, heads=HEADS, kv=KV, dim=DIM, window=WINDOW, full=full
+    )
+    return Linear(gated, W[name + ".wo_ud.weight"])
 
 
 def mix(bank: Tensor, query: Tensor) -> Tensor:
@@ -190,6 +222,7 @@ def part(x: Tensor, index: int) -> Tensor:
 
 
 def forward(ids: Tensor) -> Tensor:
+    past = Sub(Dim(history.read(), 0), Dim(ids, 0))
     x = Embedding(ids, W[ROOT + ".embed.weight"])
     x = RMSNorm(x, weight=W[ROOT + ".embed_norm.weight"], dtype="bf16")
     blocks = []
@@ -226,7 +259,7 @@ def forward(ids: Tensor) -> Tensor:
                 value = controller(value, message, f"{name}.controllers.{label}")
             norm = ("q_input_norm", "k_input_norm", "v_input_norm")[j] if full else "attn_norm"
             inputs.append(RMSNorm(value, weight=W[f"{name}.{norm}.weight"], dtype="bf16"))
-        update = attention(*inputs, name + ".attn", full, visit)
+        update = attention(*inputs, name + ".attn", full, visit, past)
         update = short_conv(update, name + ".attn_sconv", conv[visit][2], WIDTH)
         partial = Cast(update, "fp32")
         if i % 6 == 0:
@@ -252,8 +285,9 @@ def logits(hidden: Tensor) -> Tensor:
 def kv_cache(visit: int, name: str) -> Cache:
     full = VISITS[visit] % 6 == 5
     # The first query in a chunk needs WINDOW - 1 keys before the chunk.
-    length = CAPACITY if full else WINDOW - 1
-    return Cache(name=f"{visit}.{name}", shape=(length, KV, DIM), dtype="bf16",
+    if not full:
+        return Cache(name=f"{visit}.{name}", shape=(WINDOW - 1, KV, DIM), dtype="bf16")
+    return Cache(name=f"{visit}.{name}", shape=(CAPACITY, KV, DIM), dtype="bf16",
                  mode="append", axis=0)
 
 
@@ -269,8 +303,7 @@ with Graph() as graph:
               for j, width in enumerate((KV * DIM, KV * DIM, WIDTH, WIDTH)))
         for i in range(len(VISITS))
     ]
-    # Convolution state forces rollback to restart. On a continuation,
-    # ReusePrefix keeps the entire retained suffix of each local cache.
+    # Overwritten convolution and local KV state require a restart on rollback.
     caches = (*keys, *values, *(c for states in conv for c in states))
     start = ReusePrefix(tokens, history, caches=caches, reset=reset)
 
