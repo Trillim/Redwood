@@ -5,6 +5,7 @@ W = Model("checkpoint")
 ENCODER_LAYERS, DECODER_LAYERS = 32, 26
 PREFIX, CAPACITY = 39, 499
 MAX_NEW = CAPACITY - PREFIX
+BLOCK, PAD = 4, 32
 TEXT = "language_model.model"
 EMBEDDING = W[f"{TEXT}.embed_tokens.weight"]
 
@@ -44,12 +45,18 @@ def mlp(x: Tensor, name: str, audio: bool = False) -> Tensor:
 
 
 def encode(x: Tensor) -> Tensor:
+    # Flatten each causal window in the channel-major order of the convolution weights.
+    x = Permute(x, (1, 0))
     for stride in (1, 2):
         name = f"audio_tower.embedder.conv{stride}"
-        x = Pad(x, padding=((0, 0), (3 - stride, 0)))
-        x = Conv(x, W[f"{name}.weight"], kernel=(3,), bias=W[f"{name}.bias"], stride=stride)
-        x = Cast(Gelu(Cast(x, "bf16")), "bf16")
-    x = Permute(x, (1, 0))
+        rows = FloorDiv(Dim(x, 0), stride)
+        starts = Mul(Reshape(Iota(rows), (-1, 1)), stride)
+        indices = Add(starts, Iota(3))
+        padded = Pad(x, padding=((3 - stride, 0), (0, 0)))
+        frames = Take(padded, indices, rank=2, index_rank=2)
+        frames = Reshape(Permute(frames, (0, 2, 1)), (rows, -1))
+        kernel = Reshape(Constant(W[f"{name}.weight"]), (1280, -1))
+        x = Cast(Gelu(Linear(frames, kernel, bias=W[f"{name}.bias"])), "bf16")
     positions = Iota(Dim(x, 0))
     for i in range(ENCODER_LAYERS):
         name = f"audio_tower.layers.{i}"
@@ -80,16 +87,28 @@ with Graph() as graph:
     for cache in (*keys, *values):
         cache.assign(Broadcast(Constant(0.0, dtype="bf16"), (0, 8, 128)))
 
-    def decode(state: tuple[Tensor, ...]) -> tuple[Tensor, ...]:
-        index, previous, output, _ = state
+    def forward(index: Tensor, previous: Tensor, rollback: Tensor) -> tuple[Tensor, ...]:
         prefill = Compare(index, 0, predicate="eq")
         position = Select(prefill, 0, Add(index, PREFIX - 1))
-        ids = If(
+
+        # Verify a possible run of streaming pads in one causal pass.
+        propose = Compare(previous, PAD, predicate="eq")
+        count = Clip(Sub(limit, index), 1, Select(propose, BLOCK, 1))
+        proposed = Broadcast(Constant(PAD, dtype="int32"), (count,))
+        ids, prefix = If(
             prefill,
-            then_branch=lambda: (tokens,),
-            else_branch=lambda: (Reshape(previous, (1,)),),
-        )[0]
-        positions = Add(Iota(Dim(ids, 0)), position)
+            then_branch=lambda: (tokens, Iota(0)),
+            else_branch=lambda: (Scatter(proposed, indices=Iota(1), values=previous), Iota(position)),
+        )
+
+        # On a mismatch only the consumed prefix belongs in the KV caches.
+        def truncate() -> tuple[Tensor, ...]:
+            for cache in (*keys, *values):
+                cache.assign(Take(cache.read(), prefix, rank=3))
+            return (position,)
+
+        start = If(rollback, then_branch=truncate, else_branch=lambda: (position,))[0]
+        positions = Add(Iota(Dim(ids, 0)), start)
         x = Add(Cast(Embedding(ids, EMBEDDING), "bf16"), Take(audio, positions, rank=2))
         for i in range(DECODER_LAYERS):
             name = f"{TEXT}.layers.{i}"
@@ -97,15 +116,31 @@ with Graph() as graph:
             x = Add(x, attention(y, positions, f"{name}.self_attn", (keys[i], values[i])))
             y = Mul(norm(x, f"{name}.post_attention_layernorm"), scales[i])
             x = Add(x, mlp(y, f"{name}.mlp"))
-        x = norm(Slice(x, axis=0, start=-1, rank=2), f"{TEXT}.norm")
-        logits = Reshape(Linear(x, EMBEDDING), (131072,))
-        token = Greedy(logits)
+        first = Select(prefill, PREFIX - 1, 0)
+        x = norm(Slice(x, axis=0, start=first, rank=2), f"{TEXT}.norm")
+        logits = Linear(x, EMBEDDING)
+        return Cast(Argmax(logits, rank=2), "int32"), Constant(0)
+
+    def decode(state: tuple[Tensor, ...]) -> tuple[Tensor, ...]:
+        index, previous, output, _, pending, offset = state
+        # Emit one verified greedy token at a time, preserving EOS and streaming.
+        available = Compare(offset, Dim(pending, 0), predicate="lt")
+        reuse = Select(available, Compare(previous, PAD, predicate="eq"), False)
+        pending, offset = If(
+            reuse,
+            then_branch=lambda: (pending, offset),
+            else_branch=lambda: forward(index, previous, available),
+        )
+        token = Take(pending, offset, index_rank=0)
         output = Scatter(output, indices=Reshape(index, (1,)), values=token)
-        return Add(index, 1), token, output, Compare(token, 2, predicate="eq")
+        return (
+            Add(index, 1), token, output, Compare(token, 2, predicate="eq"),
+            pending, Minimum(Add(offset, 1), BLOCK),
+        )
 
     output = Broadcast(Constant(0, dtype="int32"), (MAX_NEW,))
     result = While(
-        (Constant(0), Constant(0, dtype="int32"), output, Constant(False)),
+        (Constant(0), Constant(0, dtype="int32"), output, Constant(False), Iota(0, dtype="int32"), Constant(0)),
         condition=lambda s: Select(Compare(s[0], limit, predicate="lt"), Compare(s[3], False, predicate="eq"), False),
         body=decode,
     )

@@ -40,10 +40,17 @@ The driver loads mono 16 kHz samples and applies the checkpoint's silence
 padding and 128-bin log-mel transform. It prepares a 39-token prefix with
 BOS followed by 38 streaming padding tokens.
 
-The graph runs the causal convolutions and audio encoder with a 750-frame
-attention window. It projects groups of four frames into text embeddings,
-adds the corresponding audio vector at each text position and uses the
-delay embedding to modulate the decoder. Greedy decoding stops at EOS or
-the generation limit, capped to the audio length plus ten trailing tokens.
-The output includes special tokens. The driver removes them and decodes
-the remaining bytes with the Tekken vocabulary.
+The graph applies the two causal convolutions by projecting windows of
+three frames. The audio encoder uses a 750-frame attention window. The
+graph then projects groups of four frames into text embeddings, adds one
+audio vector at each text position and uses the delay embedding to
+modulate the decoder.
+
+After a streaming padding token, the decoder predicts up to four tokens
+in one pass by assuming the padding continues. It emits each greedy choice
+in order. At the first non-padding token it discards the remaining guesses
+and their cached keys and values before continuing from that token.
+
+Decoding stops at EOS or the generation limit, capped to the audio length
+plus ten trailing tokens. The output includes special tokens. The driver
+removes them and decodes the remaining bytes with the Tekken vocabulary.
