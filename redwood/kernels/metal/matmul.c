@@ -30,20 +30,56 @@ static inline void store_value(device uchar *data, size_t index, float value, ui
     else reinterpret_cast<device half *>(data)[index] = half(value);
 }
 
+struct Offsets {
+    size_t a, b;
+};
+
+inline Offsets batch_offsets(constant Matrix &p, uint batch) {
+    Offsets base = {};
+    for (uint i = p.rank; i > 0; --i) {
+        uint axis = i - 1, coordinate = batch % p.shape[axis];
+        batch /= p.shape[axis];
+        base.a += size_t(coordinate) * p.a_batch[axis];
+        base.b += size_t(coordinate) * p.b_batch[axis];
+    }
+    return base;
+}
+
+// For a small output, reduce each dot product across a full threadgroup.
+kernel void dot_product(
+    device const uchar *a [[buffer(0)]], device const uchar *b [[buffer(1)]],
+    device uchar *out [[buffer(2)]], constant Matrix &p [[buffer(3)]],
+    uint3 group [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
+    uint simd [[simdgroup_index_in_threadgroup]]
+) {
+    Offsets base = batch_offsets(p, group.z);
+    size_t ai = base.a + size_t(group.y) * p.a_row;
+    size_t bi = base.b + size_t(group.x) * p.b_col;
+    float sum = 0;
+    for (uint k = tid; k < p.k; k += 256) {
+        float x = read_value(a, ai + size_t(k) * p.a_col, p.a_bytes, p.a_bf16);
+        float y = read_value(b, bi + size_t(k) * p.b_row, p.b_bytes, p.b_bf16);
+        sum = fma(x, y, sum);
+    }
+    threadgroup float partial[8];
+    sum = simd_sum(sum);
+    if (tid % 32 == 0) partial[simd] = sum;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (simd) return;
+    sum = simd_sum(tid < 8 ? partial[tid] : 0.0f);
+    if (tid == 0) {
+        size_t index = (size_t(group.z) * p.m + group.y) * p.n + group.x;
+        store_value(out, index, sum, p.out_bytes, p.out_bf16);
+    }
+}
+
 kernel void matmul(
     device const uchar *a [[buffer(0)]], device const uchar *b [[buffer(1)]],
     device uchar *out [[buffer(2)]], constant Matrix &p [[buffer(3)]],
     uint3 group [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
     uint simd [[simdgroup_index_in_threadgroup]]
 ) {
-    size_t base_a = 0, base_b = 0;
-    uint batch = group.z;
-    for (uint i = p.rank; i > 0; --i) {
-        uint axis = i - 1, coordinate = batch % p.shape[axis];
-        batch /= p.shape[axis];
-        base_a += size_t(coordinate) * p.a_batch[axis];
-        base_b += size_t(coordinate) * p.b_batch[axis];
-    }
+    Offsets base = batch_offsets(p, group.z);
     constexpr uint tile = 32, stride = 36;
     threadgroup float x[tile * stride], y[tile * stride];
     uint m = group.y * tile, n = group.x * tile;
@@ -55,8 +91,8 @@ kernel void matmul(
     for (uint k = 0; k < p.k; k += tile) {
         for (uint i = tid; i < tile * tile; i += 128) {
             uint r = i / tile, c = i % tile;
-            size_t ai = base_a + size_t(m + r) * p.a_row + size_t(k + c) * p.a_col;
-            size_t bi = base_b + size_t(k + r) * p.b_row + size_t(n + c) * p.b_col;
+            size_t ai = base.a + size_t(m + r) * p.a_row + size_t(k + c) * p.a_col;
+            size_t bi = base.b + size_t(k + r) * p.b_row + size_t(n + c) * p.b_col;
             x[r * stride + c] = m + r < p.m && k + c < p.k ? read_value(a, ai, p.a_bytes, p.a_bf16) : 0;
             y[r * stride + c] = n + c < p.n && k + r < p.k ? read_value(b, bi, p.b_bytes, p.b_bf16) : 0;
         }
@@ -162,6 +198,12 @@ REDWOOD_KERNEL RedwoodStatus redwood_metal_matmul(
         {p->k ? inputs[0] : outputs[0], 0}, {p->k ? inputs[1] : outputs[0], 0},
         {outputs[0], 0}, {&matrix, sizeof(matrix)}
     };
+    // With many outputs, reusing inputs across the tile outweighs its padding.
+    if (p->m <= 8 && p->n <= 16 && p->batches * p->m * p->n <= 1024 &&
+        p->k >= 256 && p->k <= UINT32_MAX - 255) {
+        const RedwoodMetalGrid small = {{p->n * 256, p->m, p->batches}, {256, 1, 1}};
+        return REDWOOD_METAL_DISPATCH(context, redwood_metal_matmul, "dot_product", bindings, small);
+    }
     const RedwoodMetalGrid grid = {
         {((p->n + 31) / 32) * 128, (p->m + 31) / 32, p->batches}, {128, 1, 1}
     };
