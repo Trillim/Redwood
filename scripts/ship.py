@@ -280,6 +280,8 @@ def main() -> None:
     subprocess.run(
         ["git", "tag", "-a", release_tag, "-m", f"Release {release_tag}"], check=True
     )
+    subprocess.run(["git", "push"], check=True)
+    subprocess.run(["git", "push", "--tags"], check=True)
 
 
 if __name__ == "__main__":
