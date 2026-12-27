@@ -84,15 +84,20 @@ static bool domain(size_t rank, const size_t *shape, const size_t *strides,
     return product == count;
 }
 
+static uint32_t lanes(const Parameters *p) {
+    bool columns = p->output_rank && p->output_strides[p->output_rank - 1] == 1;
+    return p->reduce_count < 16 || (columns && p->outputs >= 128) ? 1 : 32;
+}
+
 static RedwoodStatus requirements(const void *parameters, size_t *inputs,
                                   size_t *outputs, size_t *scratch) {
     const Parameters *p = parameters;
     size_t outer, inner;
     if (!redwood_float(p->input_dtype) || !redwood_float(p->output_dtype) ||
-        p->outputs > UINT32_MAX / 32 || p->reduce_count > UINT32_MAX - 32 ||
+        p->reduce_count > UINT32_MAX - 32 ||
         !domain(p->output_rank, p->output_shape, p->output_strides, p->outputs, &outer) ||
         !domain(p->reduce_rank, p->reduce_shape, p->reduce_strides, p->reduce_count, &inner) ||
-        outer + inner > (size_t)UINT32_MAX + 1) return REDWOOD_ERROR;
+        outer + inner > (size_t)UINT32_MAX + 1 || p->outputs > UINT32_MAX / lanes(p)) return REDWOOD_ERROR;
     inputs[0] = outer && inner ? (outer + inner - 1) * redwood_itemsize(p->input_dtype) : 0;
     outputs[0] = p->outputs * redwood_itemsize(p->output_dtype);
     *scratch = 0;
@@ -105,11 +110,10 @@ REDWOOD_KERNEL RedwoodStatus redwood_metal_sum(
 ) {
     (void)scratch;
     const Parameters *p = parameters;
-    bool columns = p->output_rank && p->output_strides[p->output_rank - 1] == 1;
     Layout layout = {
         .outer.rank = p->output_rank, .inner.rank = p->reduce_rank,
         .count = p->reduce_count, .input_dtype = p->input_dtype, .output_dtype = p->output_dtype,
-        .lanes = p->reduce_count < 16 || (columns && p->outputs >= 128) ? 1 : 32
+        .lanes = lanes(p)
     };
     for (size_t i = 0; i < p->output_rank; ++i) {
         layout.outer.shape[i] = p->output_shape[i];

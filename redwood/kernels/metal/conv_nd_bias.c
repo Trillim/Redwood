@@ -83,6 +83,47 @@ kernel void direct(
     store(y, bias, p, channel, pos, result);
 }
 
+// Adjacent threads read neighboring channels of the same pixel.
+kernel void depthwise_image(
+    device const float *x [[buffer(0)]], device const float *w [[buffer(1)]],
+    device float *y [[buffer(2)]], constant Layout &p [[buffer(3)]],
+    device const float *bias [[buffer(4)]], uint3 id [[thread_position_in_grid]]
+) {
+    uint c = id.x, left = id.y * 2, top = id.z * 2;
+    float4 sum = 0;
+    // Four overlapping 7x7 windows share an 8x8 patch. Keep two rows at a time.
+    float row[8] = {};
+    for (uint j = 0; j < 8; ++j) {
+        uint r = top + j - 3;
+        float prev[8];
+        for (uint i = 0; i < 8; ++i) {
+            uint col = left + i - 3;
+            prev[i] = row[i];
+            row[i] = r < p.input[0] && col < p.input[1]
+                ? x[r * p.spacing[0] + col * p.spacing[1] + c] : 0;
+        }
+        if (!j) continue;
+        for (uint i = 0; i < 7; ++i) {
+            uint col = left + i - 3;
+            float weight = w[c * 49 + (j - 1) * 7 + i];
+            if (r - 1 < p.input[0]) {
+                if (col < p.input[1]) sum.x = fma(prev[i], weight, sum.x);
+                if (col + 1 < p.input[1]) sum.y = fma(prev[i + 1], weight, sum.y);
+            }
+            if (r < p.input[0]) {
+                if (col < p.input[1]) sum.z = fma(row[i], weight, sum.z);
+                if (col + 1 < p.input[1]) sum.w = fma(row[i + 1], weight, sum.w);
+            }
+        }
+    }
+    for (uint k = 0; k < 4; ++k) {
+        uint r = top + k / 2, col = left + k % 2;
+        if (r >= p.input[0] || col >= p.input[1]) continue;
+        uint pos = r * p.input[1] + col;
+        y[p.channels_last ? pos * p.channels + c : c * p.positions + pos] = sum[k] + bias[c];
+    }
+}
+
 // Read channels together from time-major inputs, then transpose the tile for contiguous writes.
 kernel void depthwise(
     device const uchar *x [[buffer(0)]], device const uchar *w [[buffer(1)]],
@@ -111,6 +152,56 @@ kernel void depthwise(
             uint out = group.x * 32 + i;
             if (out < p.channels) store(y, bias, p, out, pos, tile[lane * 33 + i]);
         }
+    }
+}
+
+// A time-contiguous 1D input lets each thread fetch four adjacent samples.
+// Load aligned filter blocks directly from device memory, staging only the input.
+kernel void temporal(
+    device const float *x [[buffer(0)]], device const float *w [[buffer(1)]],
+    device float *y [[buffer(2)]], constant Layout &p [[buffer(3)]],
+    device const float *bias [[buffer(4)]],
+    uint3 group [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
+    uint simd [[simdgroup_index_in_threadgroup]]
+) {
+    threadgroup float samples[16 * 68], result[32 * 64];
+    uint row = (simd / 2) * 16, col = (simd % 2) * 32;
+    uint start = group.x * 64, channel = group.z * p.out_group + group.y * 32;
+    uint width = p.in_group * p.taps;
+    simdgroup_float8x8 sums[2][4];
+    for (uint i = 0; i < 2; ++i)
+        for (uint j = 0; j < 4; ++j) sums[i][j] = simdgroup_float8x8(0.0f);
+    for (uint begin = 0; begin < width; begin += 16) {
+        for (uint i = tid; i < 256; i += 128) {
+            uint depth = begin + i / 16;
+            uint c = group.z * p.in_group + depth / p.taps;
+            uint offset = start + (i % 16) * 4 + (depth % p.taps) * p.dilation[0] - p.padding[0];
+            for (uint j = 0; j < 4; ++j) {
+                uint t = offset + j;
+                samples[i / 16 * 68 + (i % 16) * 4 + j] = t < p.input[0] ? x[c * p.channel_stride + t] : 0;
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint k = 0; k < 16; k += 8) {
+            simdgroup_float8x8 a[2];
+            for (uint i = 0; i < 2; ++i)
+                simdgroup_load(a[i], w + (channel + row + i * 8) * width + begin + k, width);
+            for (uint j = 0; j < 4; ++j) {
+                simdgroup_float8x8 b;
+                simdgroup_load(b, samples + k * 68 + col + j * 8, 68);
+                for (uint i = 0; i < 2; ++i)
+                    simdgroup_multiply_accumulate(sums[i][j], a[i], b, sums[i][j]);
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    for (uint i = 0; i < 2; ++i)
+        for (uint j = 0; j < 4; ++j)
+            simdgroup_store(sums[i][j], result + (row + 8 * i) * 64 + col + 8 * j, 64);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint i = tid; i < 32 * 64; i += 128) {
+        uint c = channel + i / 64, pos = start + i % 64;
+        if (pos < p.positions) y[c * p.positions + pos] = result[i] + bias[c];
     }
 }
 
@@ -170,6 +261,74 @@ kernel void tiled(
         }
     }
 }
+
+// Split adjacent samples into even and odd taps, reusing the next even sample for a third tap.
+template <uint taps>
+kernel void downsample(
+    device const float *x [[buffer(0)]], device const float *w [[buffer(1)]],
+    device float *y [[buffer(2)]], constant Layout &p [[buffer(3)]],
+    device const float *bias [[buffer(4)]],
+    uint3 group [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
+    uint simd [[simdgroup_index_in_threadgroup]]
+) {
+    constexpr uint depth = 8 * taps;
+    alignas(16) threadgroup float a[2][32 * depth], b[2][depth * 32];
+    uint m = group.z * p.out_group + group.y * 32;
+    // Shift the last tile left to keep all vector loads in bounds. Only write its new positions.
+    uint n = min(group.x * 32, p.positions - 32);
+    uint row = (simd / 2) * 16, col = (simd % 2) * 16;
+    simdgroup_float8x8 sums[2][2];
+    for (uint i = 0; i < 2; ++i) {
+        for (uint j = 0; j < 2; ++j) sums[i][j] = simdgroup_float8x8(0);
+    }
+    for (uint k = 0; k < p.in_group; k += 8) {
+        auto weights = a[k / 8 % 2];
+        auto samples = b[k / 8 % 2];
+        uint r = tid / 4, c = tid % 4 * 2 * taps;
+        auto src_w = w + ((m + r) * p.in_group + k) * taps + c;
+        for (uint t = 0; t < taps; ++t) {
+            *reinterpret_cast<threadgroup float2 *>(weights + r * depth + c + t * 2) =
+                *reinterpret_cast<device const packed_float2 *>(src_w + t * 2);
+        }
+        uint channel = tid / 16, pos = tid % 16 * 2;
+        auto src = x + (group.z * p.in_group + k + channel) * p.channel_stride;
+        uint start = n + pos;
+        float4 input = *reinterpret_cast<device const packed_float4 *>(src + start * 2);
+        auto dst = reinterpret_cast<threadgroup float2 *>(samples + channel * taps * 32 + pos);
+        dst[0] = input.xz;
+        dst[16] = input.yw;
+        if (taps == 3) dst[32] = float2(input.z, src[start * 2 + 4]);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        #pragma clang loop unroll(full)
+        for (uint d = 0; d < depth; d += 8) {
+            simdgroup_float8x8 v[2];
+            for (uint j = 0; j < 2; ++j) simdgroup_load(v[j], samples + d * 32 + col + j * 8, 32);
+            for (uint i = 0; i < 2; ++i) {
+                simdgroup_float8x8 u;
+                simdgroup_load(u, weights + (row + i * 8) * depth + d, depth);
+                for (uint j = 0; j < 2; ++j) {
+                    simdgroup_multiply_accumulate(sums[i][j], u, v[j], sums[i][j]);
+                }
+            }
+        }
+    }
+    // Each SIMD lane owns two adjacent columns of an 8×8 fragment.
+    uint lane = tid % 32;
+    row += m + ((lane & 16) >> 2) + ((lane >> 1) & 3);
+    col += n + ((lane & 8) >> 1) + ((lane & 1) << 1);
+    for (uint i = 0; i < 2; ++i) {
+        uint out = row + i * 8;
+        for (uint j = 0; j < 2; ++j) {
+            for (uint l = 0; l < 2; ++l) {
+                uint t = col + j * 8 + l;
+                if (t >= group.x * 32) y[out * p.positions + t] = sums[i][j].thread_elements()[l] + bias[out];
+            }
+        }
+    }
+}
+
+template [[host_name("downsample2")]] kernel decltype(downsample<2>) downsample<2>;
+template [[host_name("downsample3")]] kernel decltype(downsample<3>) downsample<3>;
 
 #else
 
@@ -257,6 +416,17 @@ REDWOOD_KERNEL RedwoodStatus redwood_metal_conv_nd_bias(
     const RedwoodMetalBinding bindings[] = {
         {inputs[0], 0}, {inputs[1], 0}, {outputs[0], 0}, {&layout, sizeof(layout)}, {inputs[2], 0}
     };
+    if (layout.rank == 2 && layout.in_group == 1 && layout.out_group == 1 &&
+        layout.channel_stride == 1 && layout.window[0] == 7 && layout.window[1] == 7 &&
+        layout.stride[0] == 1 && layout.stride[1] == 1 && layout.padding[0] == 3 &&
+        layout.padding[1] == 3 && layout.dilation[0] == 1 && layout.dilation[1] == 1 &&
+        p->input_dtype == REDWOOD_FP32 && p->weight_dtype == REDWOOD_FP32 &&
+        p->bias_dtype == REDWOOD_FP32 && p->output_dtype == REDWOOD_FP32) {
+        const RedwoodMetalGrid grid = {
+            {p->outputs, (layout.input[1] + 1) / 2, (layout.input[0] + 1) / 2}, {32, 4, 1}
+        };
+        return REDWOOD_METAL_DISPATCH(context, redwood_metal_conv_nd_bias, "depthwise_image", bindings, grid);
+    }
     if (layout.rank == 1 && layout.in_group == 1 && layout.out_group == 1 &&
         layout.channel_stride == 1 && !layout.channels_last && layout.positions >= 16) {
         const RedwoodMetalGrid grid = {
@@ -265,12 +435,32 @@ REDWOOD_KERNEL RedwoodStatus redwood_metal_conv_nd_bias(
         };
         return REDWOOD_METAL_DISPATCH(context, redwood_metal_conv_nd_bias, "depthwise", bindings, grid);
     }
+    if (layout.rank == 1 && layout.stride[0] == 1 && layout.spacing[0] == 1 &&
+        !layout.channels_last && layout.positions >= 8 && layout.out_group % 32 == 0 &&
+        layout.in_group >= 8 && layout.in_group * layout.taps % 16 == 0 &&
+        p->input_dtype == REDWOOD_FP32 &&
+        p->weight_dtype == REDWOOD_FP32 && p->bias_dtype == REDWOOD_FP32 &&
+        p->output_dtype == REDWOOD_FP32) {
+        const RedwoodMetalGrid grid = {
+            {((layout.positions + 63ULL) / 64) * 128, layout.out_group / 32, p->groups},
+            {128, 1, 1}
+        };
+        return REDWOOD_METAL_DISPATCH(context, redwood_metal_conv_nd_bias, "temporal", bindings, grid);
+    }
     if (layout.out_group >= 16 && layout.in_group >= 8 && layout.positions >= 8) {
         const RedwoodMetalGrid grid = {
             {((layout.positions + 31ULL) / 32) * 128, (layout.out_group + 31ULL) / 32, p->groups},
             {128, 1, 1}
         };
-        return REDWOOD_METAL_DISPATCH(context, redwood_metal_conv_nd_bias, "tiled", bindings, grid);
+        const char *name = "tiled";
+        if (layout.rank == 1 && layout.stride[0] == 2 && !layout.padding[0] && layout.dilation[0] == 1 &&
+            (layout.taps == 2 || layout.taps == 3) && layout.spacing[0] == 1 && !layout.channels_last &&
+            layout.in_group % 8 == 0 && layout.out_group % 32 == 0 && layout.positions >= 32 &&
+            p->input_dtype == REDWOOD_FP32 && p->weight_dtype == REDWOOD_FP32 &&
+            p->output_dtype == REDWOOD_FP32 && p->bias_dtype == REDWOOD_FP32) {
+            name = layout.taps == 2 ? "downsample2" : "downsample3";
+        }
+        return REDWOOD_METAL_DISPATCH(context, redwood_metal_conv_nd_bias, name, bindings, grid);
     }
     const RedwoodMetalGrid grid = {{p->outputs * layout.positions, 1, 1}, {0, 1, 1}};
     return REDWOOD_METAL_DISPATCH(context, redwood_metal_conv_nd_bias, "direct", bindings, grid);
