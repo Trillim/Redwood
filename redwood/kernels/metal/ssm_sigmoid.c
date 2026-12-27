@@ -107,8 +107,10 @@ REDWOOD_KERNEL const char *redwood_metal_sigmoid_rdl(void) {
            "    return (Sigmoid(x),)\n"
            "def gated(x: Tensor, value: Tensor) -> tuple[Tensor, ...]:\n"
            "    return (Mul(Cast(value, 'fp32'), Sigmoid(x)),)\n"
+           "def gated_fp32(x: Tensor, value: Tensor) -> tuple[Tensor, ...]:\n"
+           "    return (Mul(value, Sigmoid(x)),)\n"
            "physical_inputs = ('x', 'x')\n"
-           "pattern_variants = {gated: ('x', 'value')}\n";
+           "pattern_variants = {gated: ('x', 'value'), gated_fp32: ('x', 'value')}\n";
 }
 
 REDWOOD_KERNEL const RedwoodParameterSchema *redwood_metal_sigmoid_parameters(void) {

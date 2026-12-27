@@ -12,7 +12,7 @@ typedef struct {
     const Parameters *p;
     const RedwoodKernelContext *context;
     bool flat;
-    size_t a_step, b_step;
+    size_t a_step, b_step, grain;
 } Task;
 
 static inline float32x4_t load4(const void *data, size_t index, uint32_t dtype) {
@@ -73,8 +73,8 @@ static RedwoodStatus apply(void *opaque, size_t tile, size_t worker) {
     const Task *task = opaque;
     const Parameters *p = task->p;
     if (task->context->is_cancelled(task->context->cancellation_context)) return REDWOOD_CANCELLED;
-    size_t i = tile * 4096;
-    size_t end = p->count - i < 4096 ? p->count : i + 4096;
+    size_t i = tile * task->grain;
+    size_t end = p->count - i < task->grain ? p->count : i + task->grain;
     while (i < end) {
         size_t limit = end;
         size_t a = i * task->a_step, b = i * task->b_step;
@@ -88,7 +88,15 @@ static RedwoodStatus apply(void *opaque, size_t tile, size_t worker) {
             a_step = p->a_strides[p->rank - 1];
             b_step = p->b_strides[p->rank - 1];
         }
-        if (a_step <= 1 && b_step <= 1) {
+        if (p->dtype == REDWOOD_FP32 && a_step <= 1 && b_step <= 1) {
+            const float *left = task->a, *right = task->b;
+            float *out = task->output;
+            for (; limit - i >= 4; i += 4, a += a_step * 4, b += b_step * 4) {
+                float32x4_t x = a_step ? vld1q_f32(left + a) : vdupq_n_f32(left[a]);
+                float32x4_t y = b_step ? vld1q_f32(right + b) : vdupq_n_f32(right[b]);
+                vst1q_f32(out + i, vmulq_f32(x, y));
+            }
+        } else if (a_step <= 1 && b_step <= 1) {
             for (; limit - i >= 4; i += 4, a += a_step * 4, b += b_step * 4) {
                 float32x4_t x = a_step ? load4(task->a, a, p->dtype) : vdupq_n_f32(redwood_load(task->a, a, p->dtype).f);
                 float32x4_t y = b_step ? load4(task->b, b, p->dtype) : vdupq_n_f32(redwood_load(task->b, b, p->dtype).f);
@@ -125,9 +133,10 @@ REDWOOD_KERNEL RedwoodStatus redwood_neon_mul(
     bool a_contiguous = redwood_contiguous(p->rank, p->shape, p->a_strides);
     bool b_contiguous = redwood_contiguous(p->rank, p->shape, p->b_strides);
     bool flat = (a_contiguous || a_span == 1) && (b_contiguous || b_span == 1);
+    size_t grain = p->count >= 524288 ? 16384 : 4096;
     Task task = {outputs[0], inputs[0], inputs[1], p, context, flat,
-                 a_contiguous ? 1 : 0, b_contiguous ? 1 : 0};
-    size_t tiles = p->count / 4096 + (p->count % 4096 != 0);
+                 a_contiguous ? 1 : 0, b_contiguous ? 1 : 0, grain};
+    size_t tiles = p->count / grain + (p->count % grain != 0);
     if (p->count <= 16384) {
         for (size_t tile = 0; tile < tiles; ++tile) {
             RedwoodStatus status = apply(&task, tile, 0);
