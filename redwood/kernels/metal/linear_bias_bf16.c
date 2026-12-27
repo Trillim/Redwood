@@ -45,7 +45,7 @@ static inline void write_result(
     else reinterpret_cast<device ushort *>(output)[index] = round_bf16(value);
 }
 
-template <bool split>
+template <bool split, uint rows = 1>
 kernel void project_vector(
     device const uchar *x [[buffer(0)]], device const uchar *w [[buffer(1)]],
     device uchar *out [[buffer(2)]], constant Projection &p [[buffer(3)]],
@@ -57,25 +57,40 @@ kernel void project_vector(
     uint width = split ? threads.x : 32;
     uint row = thread_id.y, col = thread_id.x / width;
     size_t a = size_t(row) * p.a_row, b = size_t(col) * p.b_col;
-    float sum = 0;
+    float sums[rows] = {};
     for (uint i = (split ? tid : lane) * 4; i + 3 < p.k; i += width * 4) {
-        sum += dot(load_four(x, a + i, p.input), load_four(w, b + i, p.weight));
+        float4 v = load_four(w, b + i, p.weight);
+        for (uint r = 0; r < rows; ++r) {
+            sums[r] += dot(load_four(x, a + size_t(r) * p.a_row + i, p.input), v);
+        }
     }
     uint tail = (p.k & ~3u) + (split ? tid : lane);
-    if (tail < p.k) sum += load_one(x, a + tail, p.input) * load_one(w, b + tail, p.weight);
-    sum = simd_sum(sum);
+    for (uint r = 0; r < rows; ++r) {
+        if (tail < p.k) {
+            float v = load_one(w, b + tail, p.weight);
+            sums[r] += load_one(x, a + size_t(r) * p.a_row + tail, p.input) * v;
+        }
+        sums[r] = simd_sum(sums[r]);
+    }
     if (split) {
-        threadgroup float partial[8];
-        if (lane == 0) partial[simd] = sum;
+        threadgroup float partial[rows][8];
+        if (lane == 0) {
+            for (uint r = 0; r < rows; ++r) partial[r][simd] = sums[r];
+        }
         threadgroup_barrier(mem_flags::mem_threadgroup);
         if (simd != 0) return;
-        sum = simd_sum(lane < width / 32 ? partial[lane] : 0.0f);
+        for (uint r = 0; r < rows; ++r) sums[r] = simd_sum(lane < width / 32 ? partial[r][lane] : 0.0f);
     }
-    if (lane == 0) write_result(out, p, row, col, sum, bias);
+    if (lane == 0) {
+        for (uint r = 0; r < rows; ++r) write_result(out, p, row + r, col, sums[r], bias);
+    }
 }
 
 template [[host_name("project_vector")]] kernel decltype(project_vector<false>) project_vector<false>;
-template [[host_name("project_split")]] kernel decltype(project_vector<true>) project_vector<true>;
+template [[host_name("project_split1")]] kernel decltype(project_vector<true, 1>) project_vector<true, 1>;
+template [[host_name("project_split2")]] kernel decltype(project_vector<true, 2>) project_vector<true, 2>;
+template [[host_name("project_split3")]] kernel decltype(project_vector<true, 3>) project_vector<true, 3>;
+template [[host_name("project_split4")]] kernel decltype(project_vector<true, 4>) project_vector<true, 4>;
 
 static inline float4 load_tile(
     device const uchar *x, uint row, uint col, uint rows, uint width, uint dtype,
@@ -248,6 +263,7 @@ REDWOOD_KERNEL RedwoodStatus redwood_metal_linear_bias_bf16(
         .bias = precision(p->bias_dtype), .linear = precision(p->linear_dtype),
         .output = precision(p->out_dtype)
     };
+    if (!p->m) return REDWOOD_OK;
     const RedwoodMetalBinding bindings[] = {
         {p->k ? inputs[0] : outputs[0], 0}, {p->k ? inputs[1] : outputs[0], 0},
         {outputs[0], 0}, {&projection, sizeof(projection)},
@@ -260,8 +276,9 @@ REDWOOD_KERNEL RedwoodStatus redwood_metal_linear_bias_bf16(
         if (p->n < 16384 && p->k >= 2048) {
             width = p->k >= 8192 ? 256 : 128;
         }
-        const RedwoodMetalGrid grid = {{p->n * width, p->m, 1}, {width == 32 ? 128 : width, 1, 1}};
-        const char *name = width == 32 ? "project_vector" : "project_split";
+        const RedwoodMetalGrid grid = {{p->n * width, width == 32 ? p->m : 1, 1}, {width == 32 ? 128 : width, 1, 1}};
+        const char *split[] = {"project_split1", "project_split2", "project_split3", "project_split4"};
+        const char *name = width == 32 ? "project_vector" : split[p->m - 1];
         return REDWOOD_METAL_DISPATCH(context, redwood_metal_linear_bias_bf16, name, bindings, grid);
     }
     RedwoodMetalGrid grid = {

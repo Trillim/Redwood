@@ -40,23 +40,29 @@ static inline void write_result(
     else reinterpret_cast<device ushort *>(output)[index] = round_bf16(value);
 }
 
-template <typename T>
+template <typename T, uint rows = 1>
 kernel void project_wide(
     device const T *x [[buffer(0)]], device const bfloat4 *w [[buffer(1)]],
     device uchar *out [[buffer(2)]], constant Projection &p [[buffer(3)]],
     uint tid [[thread_position_in_grid]], uint lane [[thread_index_in_simdgroup]]
 ) {
     uint col = tid / 32, k = p.k / 4, offset = col * k;
-    float sum = 0;
+    float sum[rows] = {};
     #pragma clang loop unroll_count(4)
     for (uint i = lane; i < k; i += 32) {
-        sum += dot(float4(x[i]), float4(w[offset + i]));
+        float4 v = float4(w[offset + i]);
+        for (uint r = 0; r < rows; ++r) sum[r] += dot(float4(x[r * k + i]), v);
     }
-    sum = simd_sum(sum);
-    if (!lane) write_result(out, p, 0, col, sum);
+    for (uint r = 0; r < rows; ++r) {
+        float value = simd_sum(sum[r]);
+        if (!lane) write_result(out, p, r, col, value);
+    }
 }
 
 template [[host_name("wide_bf16")]] kernel decltype(project_wide<bfloat4>) project_wide<bfloat4>;
+template [[host_name("wide_bf16_2")]] kernel decltype(project_wide<bfloat4, 2>) project_wide<bfloat4, 2>;
+template [[host_name("wide_bf16_3")]] kernel decltype(project_wide<bfloat4, 3>) project_wide<bfloat4, 3>;
+template [[host_name("wide_bf16_4")]] kernel decltype(project_wide<bfloat4, 4>) project_wide<bfloat4, 4>;
 template [[host_name("wide_fp32")]] kernel decltype(project_wide<float4>) project_wide<float4>;
 
 template <bool split>
@@ -247,17 +253,20 @@ REDWOOD_KERNEL RedwoodStatus redwood_metal_linear_bf16(
         .input = precision(p->a_dtype), .weight = precision(p->b_dtype),
         .output = precision(p->out_dtype)
     };
+    if (!p->m) return REDWOOD_OK;
     const RedwoodMetalBinding bindings[] = {
         {p->k ? inputs[0] : outputs[0], 0}, {p->k ? inputs[1] : outputs[0], 0},
         {outputs[0], 0}, {&projection, sizeof(projection)},
     };
     bool contiguous_k = p->a_col_stride == 1 && p->b_row_stride == 1;
     if (contiguous_k && p->m <= 4 && p->n <= UINT32_MAX / 256) {
-        if (p->m == 1 && p->n >= 16384 && p->b_col_stride == p->k && p->k % 4 == 0 &&
+        if ((p->m == 1 || (p->a_dtype == REDWOOD_BF16 && p->a_row_stride == p->k)) &&
+            (p->n >= 16384 || (p->m == 1 && p->k < 2048)) && p->b_col_stride == p->k && p->k % 4 == 0 &&
             p->n * p->k <= UINT32_MAX && p->b_dtype == REDWOOD_BF16 && p->a_dtype != REDWOOD_FP16 &&
             (((uintptr_t)inputs[0] | (uintptr_t)inputs[1]) & 15) == 0) {
             const RedwoodMetalGrid grid = {{p->n * 32, 1, 1}, {128, 1, 1}};
-            const char *entry = p->a_dtype == REDWOOD_BF16 ? "wide_bf16" : "wide_fp32";
+            const char *bf16[] = {"wide_bf16", "wide_bf16_2", "wide_bf16_3", "wide_bf16_4"};
+            const char *entry = p->a_dtype == REDWOOD_BF16 ? bf16[p->m - 1] : "wide_fp32";
             return REDWOOD_METAL_DISPATCH(context, redwood_metal_linear_bf16, entry, bindings, grid);
         }
         // Split long reductions across SIMD groups when output parallelism is limited.
