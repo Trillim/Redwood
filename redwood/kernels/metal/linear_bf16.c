@@ -40,23 +40,29 @@ static inline void write_result(
     else reinterpret_cast<device ushort *>(output)[index] = round_bf16(value);
 }
 
-template <typename T>
+template <typename T, uint rows = 1>
 kernel void project_wide(
     device const T *x [[buffer(0)]], device const bfloat4 *w [[buffer(1)]],
     device uchar *out [[buffer(2)]], constant Projection &p [[buffer(3)]],
     uint tid [[thread_position_in_grid]], uint lane [[thread_index_in_simdgroup]]
 ) {
     uint col = tid / 32, k = p.k / 4, offset = col * k;
-    float sum = 0;
+    float sum[rows] = {};
     #pragma clang loop unroll_count(4)
     for (uint i = lane; i < k; i += 32) {
-        sum += dot(float4(x[i]), float4(w[offset + i]));
+        float4 v = float4(w[offset + i]);
+        for (uint r = 0; r < rows; ++r) sum[r] += dot(float4(x[r * k + i]), v);
     }
-    sum = simd_sum(sum);
-    if (!lane) write_result(out, p, 0, col, sum);
+    for (uint r = 0; r < rows; ++r) {
+        float value = simd_sum(sum[r]);
+        if (!lane) write_result(out, p, r, col, value);
+    }
 }
 
 template [[host_name("wide_bf16")]] kernel decltype(project_wide<bfloat4>) project_wide<bfloat4>;
+template [[host_name("wide_bf16_2")]] kernel decltype(project_wide<bfloat4, 2>) project_wide<bfloat4, 2>;
+template [[host_name("wide_bf16_3")]] kernel decltype(project_wide<bfloat4, 3>) project_wide<bfloat4, 3>;
+template [[host_name("wide_bf16_4")]] kernel decltype(project_wide<bfloat4, 4>) project_wide<bfloat4, 4>;
 template [[host_name("wide_fp32")]] kernel decltype(project_wide<float4>) project_wide<float4>;
 
 template <bool split>
@@ -104,15 +110,15 @@ static inline float4 load_tile(
     return result;
 }
 
-template <bool aligned_bf16, typename A = float, typename B = float>
+template <bool aligned_bf16, typename A = float, typename B = float, bool aligned_float = false, uint tm = 64>
 kernel void project_matrix(
     device const uchar *x [[buffer(0)]], device const uchar *w [[buffer(1)]],
     device uchar *out [[buffer(2)]], constant Projection &p [[buffer(3)]],
     uint2 group [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
     uint simd [[simdgroup_index_in_threadgroup]]
 ) {
-    constexpr bool native = sizeof(B) == 2;
-    constexpr uint tm = 64, tn = 32;
+    constexpr bool native = sizeof(B) == 2 || aligned_float;
+    constexpr uint tn = 32;
     constexpr uint depth = sizeof(A) == 2 ? 32 : 16, stride = native ? depth : 20;
     constexpr uint buffers = native ? 2 : 1;
     alignas(16) threadgroup A a_tiles[buffers][tm * stride];
@@ -192,6 +198,11 @@ kernel void project_matrix(
 template [[host_name("project_matrix")]] kernel decltype(project_matrix<false>) project_matrix<false>;
 template [[host_name("project_aligned")]] kernel decltype(project_matrix<true>) project_matrix<true>;
 template [[host_name("project_bf16")]] kernel decltype(project_matrix<true, bfloat, bfloat>) project_matrix<true, bfloat, bfloat>;
+template [[host_name("project_float")]]
+kernel decltype(project_matrix<false, float, float, true>) project_matrix<false, float, float, true>;
+template [[host_name("project_half_weight")]]
+kernel decltype(project_matrix<false, float, half>) project_matrix<false, float, half>;
+template [[host_name("project_small")]] kernel decltype(project_matrix<true, bfloat, bfloat, false, 32>) project_matrix<true, bfloat, bfloat, false, 32>;
 template [[host_name("project_mixed")]] kernel decltype(project_matrix<true, float, bfloat>) project_matrix<true, float, bfloat>;
 
 #else
@@ -247,17 +258,20 @@ REDWOOD_KERNEL RedwoodStatus redwood_metal_linear_bf16(
         .input = precision(p->a_dtype), .weight = precision(p->b_dtype),
         .output = precision(p->out_dtype)
     };
+    if (!p->m) return REDWOOD_OK;
     const RedwoodMetalBinding bindings[] = {
         {p->k ? inputs[0] : outputs[0], 0}, {p->k ? inputs[1] : outputs[0], 0},
         {outputs[0], 0}, {&projection, sizeof(projection)},
     };
     bool contiguous_k = p->a_col_stride == 1 && p->b_row_stride == 1;
     if (contiguous_k && p->m <= 4 && p->n <= UINT32_MAX / 256) {
-        if (p->m == 1 && p->n >= 16384 && p->b_col_stride == p->k && p->k % 4 == 0 &&
+        if ((p->m == 1 || (p->a_dtype == REDWOOD_BF16 && p->a_row_stride == p->k)) &&
+            (p->n >= 16384 || (p->m == 1 && p->k < 2048)) && p->b_col_stride == p->k && p->k % 4 == 0 &&
             p->n * p->k <= UINT32_MAX && p->b_dtype == REDWOOD_BF16 && p->a_dtype != REDWOOD_FP16 &&
             (((uintptr_t)inputs[0] | (uintptr_t)inputs[1]) & 15) == 0) {
             const RedwoodMetalGrid grid = {{p->n * 32, 1, 1}, {128, 1, 1}};
-            const char *entry = p->a_dtype == REDWOOD_BF16 ? "wide_bf16" : "wide_fp32";
+            const char *bf16[] = {"wide_bf16", "wide_bf16_2", "wide_bf16_3", "wide_bf16_4"};
+            const char *entry = p->a_dtype == REDWOOD_BF16 ? bf16[p->m - 1] : "wide_fp32";
             return REDWOOD_METAL_DISPATCH(context, redwood_metal_linear_bf16, entry, bindings, grid);
         }
         // Split long reductions across SIMD groups when output parallelism is limited.
@@ -272,8 +286,13 @@ REDWOOD_KERNEL RedwoodStatus redwood_metal_linear_bf16(
     const RedwoodMetalGrid grid = {
         {((p->n + 31) / 32) * 128, (p->m + 63) / 64, 1}, {128, 1, 1}
     };
+    if (contiguous_k && p->a_dtype == REDWOOD_FP32 && p->b_dtype != REDWOOD_BF16 && p->k % 16 == 0) {
+        const char *entry = p->b_dtype == REDWOOD_FP32 ? "project_float" : "project_half_weight";
+        return REDWOOD_METAL_DISPATCH(context, redwood_metal_linear_bf16, entry, bindings, grid);
+    }
     if (contiguous_k && p->a_dtype != REDWOOD_FP16 && p->b_dtype == REDWOOD_BF16 && p->k % 32 == 0) {
-        const char *entry = p->a_dtype == REDWOOD_BF16 ? "project_bf16" : "project_mixed";
+        const char *entry = p->a_dtype == REDWOOD_FP32 ? "project_mixed" :
+            p->m <= 32 ? "project_small" : "project_bf16";
         return REDWOOD_METAL_DISPATCH(context, redwood_metal_linear_bf16, entry, bindings, grid);
     }
     bool aligned_bf16 = contiguous_k && p->a_dtype == REDWOOD_BF16 && p->b_dtype == REDWOOD_BF16 &&

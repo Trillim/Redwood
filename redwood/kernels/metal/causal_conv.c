@@ -27,6 +27,10 @@ static inline float rounded(float value, uint dtype) {
 }
 
 static inline float silu(float value, uint dtype) {
+    if (dtype == FP32) {
+        float e = precise::exp(-abs(value));
+        return value * precise::divide(value >= 0.0f ? 1.0f : e, e + 1.0f);
+    }
     float x = rounded(value, dtype);
     float e = rounded(exp(-abs(x)), dtype);
     float denominator = rounded(e + 1.0f, dtype);
@@ -132,8 +136,7 @@ static RedwoodStatus requirements(
         !redwood_float(p->input_dtype) || !redwood_float(p->weight_dtype) ||
         !redwood_float(p->state_dtype) || !redwood_float(p->output_dtype) ||
         (p->state_dtype != REDWOOD_FP32 && p->state_dtype != p->input_dtype) ||
-        (p->silu_dtype && (p->output_dtype != REDWOOD_FP32 ||
-            (p->silu_dtype != REDWOOD_BF16 && p->silu_dtype != REDWOOD_FP16)))) {
+        (p->silu_dtype && (p->output_dtype != REDWOOD_FP32 || !redwood_float(p->silu_dtype)))) {
         return REDWOOD_ERROR;
     }
     size_t x_shape[] = {p->tokens, p->channels}, w_shape[] = {p->channels, p->taps};
@@ -173,7 +176,7 @@ REDWOOD_KERNEL RedwoodStatus redwood_metal_causal_conv(
 }
 
 REDWOOD_KERNEL const char *redwood_metal_causal_conv_rdl(void) {
-    return "from redwood.rdl import Cast, Concat, Conv, DType, Mul, Permute, Sigmoid, Slice, Tensor\n"
+    return "from redwood.rdl import Cast, Concat, Conv, DType, Mul, Permute, Sigmoid, Silu, Slice, Tensor\n"
            "from redwood.compiler.kernels.bindings import _contiguous_strides, _DTYPE_IDS\n"
            "def pattern(x: Tensor, weight: Tensor, previous: Tensor, *, kernel: tuple, groups: int,\n"
            "            dtype: DType | None = None) -> tuple[Tensor, ...]:\n"
@@ -181,11 +184,16 @@ REDWOOD_KERNEL const char *redwood_metal_causal_conv_rdl(void) {
            "        raise ValueError('causal convolution requires history')\n"
            "    sequence = Concat((previous, Permute(x, (1, 0))), axis=1, rank=2)\n"
            "    result = Conv(sequence, weight, kernel=kernel, groups=groups)\n"
-           "    if dtype:\n"
+           "    if dtype == 'fp32':\n"
+           "        result = Silu(Permute(result, (1, 0)))\n"
+           "    elif dtype:\n"
            "        gate = Cast(Permute(result, (1, 0)), dtype)\n"
            "        result = Mul(Cast(gate, 'fp32'), Sigmoid(gate))\n"
            "    tail = Slice(sequence, axis=1, start=-(kernel[0] - 1), rank=2)\n"
            "    return result, tail\n"
+           "def activated(x: Tensor, weight: Tensor, previous: Tensor, *, kernel: tuple, groups: int, dtype: DType = 'fp32'):\n"
+           "    return pattern(x, weight, previous, kernel=kernel, groups=groups, dtype=dtype)\n"
+           "pattern_variants = {activated: ('x', 'weight', 'previous')}\n"
            "def bind(c):\n"
            "    x, w, previous = (c.inputs[k] for k in ('x', 'weight', 'previous'))\n"
            "    result, tail = c.outputs\n"
@@ -198,13 +206,16 @@ REDWOOD_KERNEL const char *redwood_metal_causal_conv_rdl(void) {
            "        raise ValueError('expected contiguous history')\n"
            "    if any(t.dtype not in ('fp16', 'bf16', 'fp32') for t in (x, w, previous, result)) or tail.dtype != previous.dtype:\n"
            "        raise ValueError('expected floating activations, weights and history')\n"
+           "    activation = c.attrs.get('dtype')\n"
+           "    if activation == 'fp32' and previous.dtype == w.dtype != 'fp32':\n"
+           "        raise ValueError('SiLU requires an FP32 convolution result')\n"
            "    xs = x.strides or _contiguous_strides(x.shape)\n"
            "    ws = w.strides or _contiguous_strides(w.shape)\n"
            "    return dict(tokens=x.shape[0], channels=groups, taps=taps, token_stride=xs[0],\n"
            "                channel_stride=xs[1], weight_stride=ws[0], tap_stride=ws[2],\n"
            "                input_dtype=_DTYPE_IDS[x.dtype], weight_dtype=_DTYPE_IDS[w.dtype],\n"
            "                state_dtype=_DTYPE_IDS[previous.dtype], output_dtype=_DTYPE_IDS[result.dtype],\n"
-           "                silu_dtype=_DTYPE_IDS.get(c.attrs.get('dtype'), 0))\n";
+           "                silu_dtype=_DTYPE_IDS.get(activation, 0))\n";
 }
 
 REDWOOD_KERNEL const RedwoodParameterSchema *redwood_metal_causal_conv_parameters(void) {

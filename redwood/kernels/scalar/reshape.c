@@ -548,6 +548,10 @@ REDWOOD_KERNEL RedwoodStatus redwood_scalar_reshape(
         (p->input_dtype == REDWOOD_FP32 || p->input_dtype == REDWOOD_BF16) &&
         dense_layout(p, &rows, &columns)) {
         size_t stripe = p->count <= 4096 ? rows : LAYOUT_ROWS;
+        /* Batch narrow transposes so a pool task covers about 1,024 elements. */
+        if (p->count > 4096 && columns < 128) {
+            stripe = (128 / columns) * LAYOUT_ROWS;
+        }
         size_t work = rows == 1 ? p->count : rows;
         size_t step = rows == 1 ? LAYOUT_CONTIGUOUS : stripe;
         size_t tiles = work / step + (work % step != 0);

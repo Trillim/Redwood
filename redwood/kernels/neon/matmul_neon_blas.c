@@ -1225,9 +1225,9 @@ static RedwoodStatus ungrouped_project_impl(void *opaque, size_t index, size_t w
     size_t depth = job->depth;
     size_t columns = p->n / width + (p->n % width != 0);
     size_t row_tiles = p->m / job->height + (p->m % job->height != 0);
-    float *a_pack = job->scratch + index * WORKSPACE;
-    float *b_pack = a_pack + BLOCK_M * BLOCK_K;
-    float *c_pack = b_pack + BLOCK_K * BLOCK_N;
+    float *a_pack = job->scratch ? job->scratch + index * WORKSPACE : NULL;
+    float *b_pack = a_pack ? a_pack + BLOCK_M * BLOCK_K : NULL;
+    float *c_pack = b_pack ? b_pack + BLOCK_K * BLOCK_N : NULL;
     for (size_t tile = index; tile < job->count; tile += job->lanes) {
         if (t->context->is_cancelled(t->context->cancellation_context)) {
             return REDWOOD_CANCELLED;
@@ -1398,12 +1398,18 @@ REDWOOD_KERNEL RedwoodStatus redwood_neon_matmul_blas(void *const *outputs, cons
         return REDWOOD_OK;
     }
     Task task = {outputs[0], inputs[0], inputs[1], p, context};
-    if (blas_shape(p, context->thread_pool->worker_count)) {
+    bool shallow = p->k > 0 && p->k < 32 && p->m >= 32 && p->n >= 512 && p->n <= INT32_MAX &&
+        p->out_dtype == REDWOOD_FP32 && direct_activation(p) && direct_weight(p);
+    if (shallow || blas_shape(p, context->thread_pool->worker_count)) {
         size_t height = block_m(p), width = block_n(p), depth = block_k(p);
         bool single = context->thread_pool->worker_count == 1 && p->out_dtype == REDWOOD_FP32;
         bool direct_input = single && direct_activation(p);
         bool direct_weights = single && direct_weight(p);
-        if (direct_weights) {
+        if (shallow) {
+            /* Both matrices are read directly, so wide tiles need no packing buffers. */
+            height = BLOCK_M;
+            width = 1024;
+        } else if (direct_weights) {
             /* Direct weights need no packing buffer. Bound each call for cancellation. */
             width = 1024;
             if (direct_input) {
@@ -1424,7 +1430,7 @@ REDWOOD_KERNEL RedwoodStatus redwood_neon_matmul_blas(void *const *outputs, cons
         size_t groups = rows / reuse + (rows % reuse != 0);
         size_t count = p->batches * groups * columns;
         size_t lanes = direct_input ? 1 : (count < LANES ? count : LANES);
-        BlasTask job = {task, scratch, count, lanes, reuse, height, width, depth};
+        BlasTask job = {task, shallow ? NULL : scratch, count, lanes, reuse, height, width, depth};
         return redwood_run_blas(context, lanes, blas_project, &job);
     }
     size_t height = tile_rows(p, context->thread_pool->worker_count);

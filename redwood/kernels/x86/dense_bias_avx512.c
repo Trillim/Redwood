@@ -10,12 +10,13 @@ typedef struct {
 
 typedef struct {
     size_t rows, width, outputs;
-    uint32_t dtype;
+    uint32_t dtype, fp32_io;
 } Parameters;
 
 typedef struct {
-    uint16_t *output;
-    const uint16_t *input, *weight, *bias;
+    void *output;
+    const void *input;
+    const uint16_t *weight, *bias;
     const Parameters *p;
     const RedwoodKernelContext *context;
     Workspace *scratch;
@@ -29,15 +30,17 @@ static size_t tasks(const Parameters *p) {
 
 static RedwoodStatus requirements(const void *parameters, size_t *inputs, size_t *outputs, size_t *scratch) {
     const Parameters *p = parameters;
-    if ((p->dtype != REDWOOD_FP16 && p->dtype != REDWOOD_BF16) || !p->width || p->width % 16 ||
+    size_t item = p->fp32_io ? sizeof(float) : sizeof(uint16_t);
+    if (p->fp32_io > 1 ||
+        (p->dtype != REDWOOD_FP16 && p->dtype != REDWOOD_BF16) || !p->width || p->width % 16 ||
         p->width > INT32_MAX / 16 || !p->outputs || p->outputs % 32 || p->outputs > SIZE_MAX / 2 / p->width ||
-        p->rows > SIZE_MAX / 2 / p->width || p->rows > SIZE_MAX / 2 / p->outputs) {
+        p->rows > SIZE_MAX / item / p->width || p->rows > SIZE_MAX / item / p->outputs) {
         return REDWOOD_ERROR;
     }
-    inputs[0] = p->rows * p->width * 2;
+    inputs[0] = p->rows * p->width * item;
     inputs[1] = p->outputs * p->width * 2;
     inputs[2] = p->outputs * 2;
-    outputs[0] = p->rows * p->outputs * 2;
+    outputs[0] = p->rows * p->outputs * item;
     *scratch = tasks(p) * sizeof(Workspace);
     return REDWOOD_OK;
 }
@@ -126,7 +129,12 @@ SIMD static RedwoodStatus multiply(void *opaque, size_t lane, size_t worker) {
             }
             size_t depth = p->width - k < DEPTH ? p->width - k : DEPTH;
             for (size_t r = 0; r < rows; r++) {
-                const uint16_t *src = t->input + (row + r) * p->width + k;
+                size_t offset = (row + r) * p->width + k;
+                if (p->fp32_io) {
+                    memcpy(w->left + r * depth, (const uint8_t *)t->input + offset * sizeof(float), depth * sizeof(float));
+                    continue;
+                }
+                const uint16_t *src = (const uint16_t *)t->input + offset;
                 for (size_t d = 0; d < depth; d += 16) {
                     _mm512_storeu_ps(w->left + r * depth + d, load16(src + d, p->dtype));
                 }
@@ -144,14 +152,20 @@ SIMD static RedwoodStatus multiply(void *opaque, size_t lane, size_t worker) {
         for (size_t c = 0; c < cols; c += 16) {
             __m512 bias = load16(t->bias + col + c, p->dtype);
             for (size_t r = 0; r < rows; r++) {
+                size_t offset = (row + r) * p->outputs + col + c;
+                __m512 sum = _mm512_loadu_ps(w->output + r * COLUMNS + c);
+                if (p->fp32_io) {
+                    _mm512_storeu_ps((uint8_t *)t->output + offset * sizeof(float), _mm512_add_ps(sum, bias));
+                    continue;
+                }
                 // Linear rounds its product to the tensor dtype before adding bias.
-                __m256i product_bits = narrow(_mm512_loadu_ps(w->output + r * COLUMNS + c), p->dtype);
+                __m256i product_bits = narrow(sum, p->dtype);
                 __m512 value =
                     p->dtype == REDWOOD_FP16
                         ? _mm512_cvtph_ps(product_bits)
                         : _mm512_castsi512_ps(_mm512_slli_epi32(_mm512_cvtepu16_epi32(product_bits), 16));
                 __m256i result = narrow(_mm512_add_ps(value, bias), p->dtype);
-                _mm256_storeu_si256((__m256i *)(t->output + (row + r) * p->outputs + col + c), result);
+                _mm256_storeu_si256((__m256i *)((uint16_t *)t->output + offset), result);
             }
         }
     }
@@ -183,8 +197,8 @@ REDWOOD_KERNEL const char *redwood_x86_dense_bias_avx512_rdl(void) {
            "    x, w, b = c.inputs['x'], c.inputs['weight'], c.inputs['bias']\n"
            "    if len(w.shape) != 2 or not x.shape or x.shape[-1] != w.shape[1] or b.shape != w.shape[:1]:\n"
            "        raise ValueError('requires aligned input, matrix weights and channel bias')\n"
-           "    if x.dtype not in ('bf16','fp16') or w.dtype != x.dtype or b.dtype != x.dtype or c.outputs[0].dtype != x.dtype:\n"
-           "        raise ValueError('requires matching half or BF16 tensors')\n"
+           "    if w.dtype not in ('bf16','fp16') or b.dtype != w.dtype or x.dtype not in (w.dtype, 'fp32') or c.outputs[0].dtype != x.dtype:\n"
+           "        raise ValueError('requires half or BF16 weights and bias with matching or FP32 activations')\n"
            "    for t in c.inputs.values():\n"
            "        if (t.strides or _contiguous_strides(t.shape)) != _contiguous_strides(t.shape):\n"
            "            raise ValueError('requires contiguous tensors')\n"
@@ -192,7 +206,7 @@ REDWOOD_KERNEL const char *redwood_x86_dense_bias_avx512_rdl(void) {
            "    rows = _product(x.shape[:-1])\n"
            "    if rows.maximum < 24 or not k.value or k.value % 16 or not n.value or n.value % 32:\n"
            "        raise ValueError('requires aligned matrix tiles')\n"
-           "    return dict(rows=rows, width=k, outputs=n, dtype=_native_dtype(x.dtype))\n";
+           "    return dict(rows=rows, width=k, outputs=n, dtype=_native_dtype(w.dtype), fp32_io=int(x.dtype == 'fp32'))\n";
 }
 
 REDWOOD_KERNEL const RedwoodParameterSchema *redwood_x86_dense_bias_avx512_parameters(void) {
@@ -201,6 +215,7 @@ REDWOOD_KERNEL const RedwoodParameterSchema *redwood_x86_dense_bias_avx512_param
         {"width", "size_t", offsetof(Parameters, width), NULL},
         {"outputs", "size_t", offsetof(Parameters, outputs), NULL},
         {"dtype", "uint32_t", offsetof(Parameters, dtype), NULL},
+        {"fp32_io", "uint32_t", offsetof(Parameters, fp32_io), NULL},
     };
     static const size_t inputs[] = {2, 2, 2}, outputs[] = {2};
     static const RedwoodParameterSchema schema = {sizeof(Parameters),
