@@ -1,6 +1,6 @@
 typedef struct {
     unsigned int tokens, heads, k_heads, dim, rotary_dim;
-    unsigned int position_stride, weight_dtype, interleaved;
+    unsigned int position_stride, weight_dtype, interleaved, scaled;
     float eps, weight_offset, amplitude;
 } RotaryParameters;
 
@@ -23,6 +23,11 @@ static inline ushort normalized(
     float denominator, constant RotaryParameters &p
 ) {
     float value = unpack(x[i]);
+    if (p.scaled) {
+        // The scalar query multiplier acts on the rounded RMSNorm output.
+        ushort y = pack(value / denominator);
+        return weight ? pack(unpack(y) * unpack(weight[0])) : y;
+    }
     float w;
     if (p.weight_dtype == 11) w = reinterpret_cast<device const float *>(weight)[i];
     else if (p.weight_dtype == 10) w = unpack(weight[i]);
@@ -48,7 +53,7 @@ kernel void parallel_rmsnorm_rotary(
     bool key = head >= p.heads;
     uint row = key ? token * p.k_heads + (head - p.heads) : token * p.heads + head;
     auto x = (key ? k : q) + row * p.dim;
-    auto weight = key ? k_weight : q_weight;
+    auto weight = key ? (p.scaled ? nullptr : k_weight) : q_weight;
     auto frequency = key ? k_frequency : q_frequency;
     auto output = (key ? k_out : q_out) + row * p.dim;
 
@@ -126,7 +131,7 @@ static RedwoodStatus requirements(
         (size_t)p->tokens * p->heads > UINT32_MAX / p->dim ||
         (size_t)p->tokens * p->k_heads > UINT32_MAX / p->dim ||
         (p->weight_dtype && !redwood_float(p->weight_dtype)) ||
-        p->position_stride > 1 || p->interleaved > 1 ||
+        p->position_stride > 1 || p->interleaved > 1 || p->scaled > 1 || (p->scaled && p->weight_dtype) ||
         !isfinite(p->eps) || p->eps < 0 || !isfinite(p->weight_offset) || !isfinite(p->amplitude)) {
         return REDWOOD_ERROR;
     }
@@ -134,7 +139,8 @@ static RedwoodStatus requirements(
     inputs[2] = outputs[1] = (size_t)p->tokens * p->k_heads * p->dim * sizeof(uint16_t);
     inputs[4] = (p->position_stride ? p->tokens : 1) * sizeof(int64_t);
     inputs[5] = inputs[6] = (p->rotary_dim / 2) * sizeof(float);
-    inputs[1] = inputs[3] = p->weight_dtype ? p->dim * redwood_itemsize(p->weight_dtype) : inputs[5];
+    inputs[1] = inputs[3] = p->scaled ? sizeof(uint16_t) :
+        p->weight_dtype ? p->dim * redwood_itemsize(p->weight_dtype) : inputs[5];
     *scratch = 0;
     return REDWOOD_OK;
 }
@@ -150,7 +156,7 @@ REDWOOD_KERNEL RedwoodStatus redwood_metal_parallel_rmsnorm_rotary(
 ) {
     (void)scratch;
     const RotaryParameters *p = parameters;
-    if (!p->weight_dtype) {
+    if (!p->weight_dtype && !p->scaled) {
         const RedwoodMetalBinding bindings[] = {
             {inputs[0], 0}, {inputs[2], 0}, {inputs[4], 0}, {inputs[5], 0}, {inputs[6], 0},
             {outputs[0], 0}, {outputs[1], 0}, {p, sizeof(*p)}
@@ -172,7 +178,7 @@ REDWOOD_KERNEL RedwoodStatus redwood_metal_parallel_rmsnorm_rotary(
 }
 
 REDWOOD_KERNEL const char *redwood_metal_parallel_rmsnorm_rotary_rdl(void) {
-    return "from redwood.rdl import DType, RMSNorm, Rotary, Tensor\n"
+    return "from redwood.rdl import DType, Mul, RMSNorm, Rotary, Tensor\n"
            "from redwood.compiler.kernels.bindings import _broadcast_strides, _contiguous_strides, _DTYPE_IDS\n"
            "physical_inputs = ('x', 'weight', 'k', 'k_weight', 'positions', 'frequency', 'k_frequency')\n"
            "def pattern(x: Tensor, weight: Tensor, k: Tensor, k_weight: Tensor, positions: Tensor,\n"
@@ -189,15 +195,25 @@ REDWOOD_KERNEL const char *redwood_metal_parallel_rmsnorm_rotary_rdl(void) {
            "            Rotary(k, positions, dim=dim, theta=theta, frequencies=k_frequency,\n"
            "                   interleaved=interleaved, amplitude=amplitude, dtype=dtype))\n"
            "plain_inputs = ('x', 'frequency', 'k', 'k_frequency', 'positions', 'frequency', 'k_frequency')\n"
-           "pattern_variants = {plain: plain_inputs}\n"
+           "def scaled(x: Tensor, scale: Tensor, k: Tensor, positions: Tensor, frequency: Tensor, k_frequency: Tensor, *,\n"
+           "           dim: int, theta: float, interleaved: bool, amplitude: float, dtype: DType, eps: float = 1e-5) -> tuple[Tensor, ...]:\n"
+           "    q = Mul(RMSNorm(x, eps=eps, dtype=dtype), scale)\n"
+           "    k = RMSNorm(k, eps=eps, dtype=dtype)\n"
+           "    return plain(q, k, positions, frequency, k_frequency, dim=dim, theta=theta,\n"
+           "                 interleaved=interleaved, amplitude=amplitude, dtype=dtype)\n"
+           "scaled_inputs = ('x', 'scale', 'k', 'scale', 'positions', 'frequency', 'k_frequency')\n"
+           "pattern_variants = {plain: plain_inputs, scaled: scaled_inputs}\n"
            "def bind(c):\n"
            "    normalized = 'weight' in c.inputs\n"
-           "    names = physical_inputs if normalized else plain_inputs\n"
+           "    query_scaled = 'scale' in c.inputs\n"
+           "    names = physical_inputs if normalized else scaled_inputs if query_scaled else plain_inputs\n"
            "    x, w, k, kw, positions, freq, kfreq = (c.inputs[name] for name in names)\n"
            "    if len(x.shape) != 3 or len(k.shape) != 3 or x.shape[::2] != k.shape[::2]:\n"
            "        raise ValueError('requires matching token counts and head dimensions')\n"
            "    if any(t.dtype != 'bf16' for t in (x, k, *c.outputs)) or c.attrs['dtype'] != 'bf16':\n"
            "        raise ValueError('requires BF16 activations')\n"
+           "    if query_scaled and (w.dtype != 'bf16' or w.shape):\n"
+           "        raise ValueError('requires a BF16 scalar query scale')\n"
            "    if normalized and (w.dtype not in ('fp16', 'bf16', 'fp32') or w.dtype != kw.dtype or\n"
            "                       w.shape != x.shape[-1:] or kw.shape != w.shape):\n"
            "        raise ValueError('requires matching floating-point channel vectors')\n"
@@ -213,7 +229,7 @@ REDWOOD_KERNEL const char *redwood_metal_parallel_rmsnorm_rotary_rdl(void) {
            "    stride = _broadcast_strides(positions.shape, x.shape[:1], positions.strides)[0]\n"
            "    return dict(tokens=x.shape[0], heads=x.shape[1], k_heads=k.shape[1], dim=x.shape[2],\n"
            "                rotary_dim=dim, position_stride=stride, weight_dtype=_DTYPE_IDS[w.dtype] if normalized else 0,\n"
-           "                interleaved=int(c.attrs['interleaved']), eps=float(c.attrs.get('eps', 0.0)),\n"
+           "                interleaved=int(c.attrs['interleaved']), scaled=int(query_scaled), eps=float(c.attrs.get('eps', 0.0)),\n"
            "                weight_offset=float(c.attrs.get('weight_offset', 0.0)), amplitude=float(c.attrs['amplitude']))\n";
 }
 
@@ -227,6 +243,7 @@ REDWOOD_KERNEL const RedwoodParameterSchema *redwood_metal_parallel_rmsnorm_rota
         {"position_stride", "uint32_t", offsetof(RotaryParameters, position_stride), NULL},
         {"weight_dtype", "uint32_t", offsetof(RotaryParameters, weight_dtype), NULL},
         {"interleaved", "uint32_t", offsetof(RotaryParameters, interleaved), NULL},
+        {"scaled", "uint32_t", offsetof(RotaryParameters, scaled), NULL},
         {"eps", "float", offsetof(RotaryParameters, eps), NULL},
         {"weight_offset", "float", offsetof(RotaryParameters, weight_offset), NULL},
         {"amplitude", "float", offsetof(RotaryParameters, amplitude), NULL}
