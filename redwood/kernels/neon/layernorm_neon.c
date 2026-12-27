@@ -183,6 +183,18 @@ static RedwoodStatus normalize(void *opaque, size_t row, size_t worker) {
     }
     return REDWOOD_OK;
 }
+
+static RedwoodStatus normalize_rows(void *opaque, size_t block, size_t worker) {
+    const Task *task = opaque;
+    size_t first = block * 16;
+    size_t end = task->p->rows - first < 16 ? task->p->rows : first + 16;
+    for (size_t row = first; row < end; ++row) {
+        RedwoodStatus status = normalize(opaque, row, worker);
+        if (status != REDWOOD_OK) return status;
+    }
+    return REDWOOD_OK;
+}
+
 static bool can_alias(const void *parameters, size_t output, size_t input) {
     if (!parameters) return false;
     const Parameters *p = parameters;
@@ -200,6 +212,9 @@ REDWOOD_KERNEL RedwoodStatus redwood_neon_layernorm(void *const *outputs, const 
         p->width % 4 == 0 && p->rows >= 4) {
         size_t tiles = p->rows / 4 + p->rows % 4;
         return context->thread_pool->run(context->thread_pool->context, tiles, normalize_bf16, &task);
+    }
+    if (p->rows >= 128 && p->width <= 1024) {
+        return context->thread_pool->run(context->thread_pool->context, (p->rows + 15) / 16, normalize_rows, &task);
     }
     return p->rows == 1 ? normalize(&task, 0, 0)
                         : context->thread_pool->run(context->thread_pool->context, p->rows, normalize, &task);
