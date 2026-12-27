@@ -6,10 +6,76 @@ using namespace metal;
 #endif
 
 typedef struct {
-    size_t rows, width, k;
+    size_t rows, width, k, normalize;
 } Parameters;
 
 #if defined(__METAL_VERSION__)
+
+template<uint count>
+kernel void rank_routes(device const float *x [[buffer(0)]], device float *values [[buffer(1)]],
+                        device long *indices [[buffer(2)]], constant Parameters &p [[buffer(3)]],
+                        uint row [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {
+    // One SIMD group keeps the entire row in registers. Only the winning lane updates its candidates.
+    float scores[count];
+    uint valid = 0, nan = 0;
+    x += row * p.width;
+    values += row * p.k;
+    indices += row * p.k;
+    for (uint j = 0; j < count; ++j) {
+        uint i = lane + 32 * j;
+        scores[j] = i < p.width ? x[i] : -INFINITY;
+        if (i < p.width) valid |= 1u << j;
+        if ((as_type<uint>(scores[j]) & 0x7fffffffu) > 0x7f800000u) nan |= 1u << j;
+    }
+    bool ordered = !simd_any(nan != 0);
+    float score_out = -INFINITY;
+    for (uint t = 0; t < p.k; ++t) {
+        // The suffix following the last remaining NaN ranks first, then that NaN.
+        uint lower = 0;
+        if (!ordered) {
+            uint mask = nan & valid;
+            lower = simd_max(mask ? lane + 32 * (31 - clz(mask)) + 1 : 0u);
+        }
+        float best = -INFINITY;
+        uint idx = UINT_MAX;
+        for (uint j = 0; j < count; ++j) {
+            uint i = lane + 32 * j;
+            if ((valid & (1u << j)) && i >= lower && (scores[j] > best || idx == UINT_MAX)) {
+                best = scores[j];
+                idx = i;
+            }
+        }
+        float score = simd_max(best);
+        uint winner = simd_min(best == score ? idx : UINT_MAX);
+        if (winner == UINT_MAX) winner = lower - 1;
+        if (lane == winner % 32) valid &= ~(1u << (winner / 32));
+        if (lane == t) {
+            score_out = x[winner];
+            indices[t] = winner;
+        }
+    }
+    if (p.normalize) {
+        float maximum = simd_max(score_out);
+        if (!ordered) {
+            // Nonfinite rows follow the scalar maximum's order.
+            bool reset = true;
+            for (uint i = 0; i < p.k; ++i) {
+                float next = simd_shuffle(score_out, i);
+                bool isnan = (as_type<uint>(next) & 0x7fffffffu) > 0x7f800000u;
+                if (reset || isnan || next > maximum) maximum = next;
+                reset = isnan;
+            }
+        }
+        if (as_type<uint>(maximum) == 0xff800000u) maximum = 0;
+        float numerator = lane < p.k ? precise::exp(score_out - maximum) : 0;
+        float sum = simd_sum(numerator);
+        score_out = numerator / (sum > 0 ? sum : 1);
+    }
+    if (lane < p.k) values[lane] = score_out;
+}
+
+template [[host_name("rank_short")]] kernel decltype(rank_routes<8>) rank_routes<8>;
+template [[host_name("rank_medium")]] kernel decltype(rank_routes<16>) rank_routes<16>;
 
 template<bool sorting>
 kernel void rank_memory(device const float *x [[buffer(0)]], device float *values [[buffer(1)]],
@@ -146,7 +212,8 @@ REDWOOD_METAL_LIBRARY(redwood_metal_topk_rows_fp32);
 
 static RedwoodStatus requirements(const void *parameters, size_t *inputs, size_t *outputs, size_t *scratch) {
     const Parameters *p = parameters;
-    if (!p->width || p->width > 65536 || p->rows > 65536 || !p->k || p->k > 128 || p->k > p->width) {
+    if ((p->normalize && (p->width > 512 || p->k > 32)) ||
+        !p->width || p->width > 65536 || p->rows > 65536 || !p->k || p->k > 128 || p->k > p->width) {
         return REDWOOD_ERROR;
     }
     inputs[0] = p->rows * p->width * 4;
@@ -161,14 +228,20 @@ REDWOOD_KERNEL RedwoodStatus redwood_metal_topk_rows_fp32(void *const *outputs, 
                                                           const RedwoodKernelContext *context) {
     const Parameters *p = parameters;
     (void)scratch;
+    if (!p->rows) return REDWOOD_OK;
     const RedwoodMetalBinding b[] = {{inputs[0], 0}, {outputs[0], 0}, {outputs[1], 0}, {p, sizeof(*p)}};
+    if (p->width <= 512 && p->k <= 32) {
+        const RedwoodMetalGrid g = {{p->rows * 32, 1, 1}, {32, 1, 1}};
+        const char *entry = p->width <= 256 ? "rank_short" : "rank_medium";
+        return REDWOOD_METAL_DISPATCH(context, redwood_metal_topk_rows_fp32, entry, b, g);
+    }
     const RedwoodMetalGrid g = {{p->rows * 512, 1, 1}, {512, 1, 1}};
     const char *entry = p->k >= 64 && p->width <= 2048 ? "rank_sorted" : "rank_memory";
     return REDWOOD_METAL_DISPATCH(context, redwood_metal_topk_rows_fp32, entry, b, g);
 }
 
 REDWOOD_KERNEL const char *redwood_metal_topk_rows_fp32_rdl(void) {
-    return "from redwood.rdl import Tensor, TopK\n"
+    return "from redwood.rdl import Construct, Softmax, Tensor, TopK\n"
            "from redwood.compiler.kernels.bindings import _contiguous_strides\n"
            "\n"
            "\n"
@@ -176,8 +249,16 @@ REDWOOD_KERNEL const char *redwood_metal_topk_rows_fp32_rdl(void) {
            "    return TopK(x, k=k, rank=rank)\n"
            "\n"
            "\n"
+           "@Construct\n"
+           "def route(logits: Tensor, *, k: int, rank: int) -> tuple[Tensor, ...]:\n"
+           "    scores, indices = TopK(logits, k=k, rank=rank)\n"
+           "    return Softmax(scores), indices\n"
+           "def routing(logits: Tensor, *, k: int, rank: int) -> tuple[Tensor, ...]:\n"
+           "    return route(logits, k=k, rank=rank)\n"
+           "pattern_variants = {routing: ('logits',)}\n"
            "def bind(ctx):\n"
-           "    x = ctx.inputs['x']\n"
+           "    normalize = 'logits' in ctx.inputs\n"
+           "    x = ctx.inputs['logits' if normalize else 'x']\n"
            "    if (\n"
            "        len(x.shape) != 2\n"
            "        or x.dtype != 'fp32'\n"
@@ -194,7 +275,10 @@ REDWOOD_KERNEL const char *redwood_metal_topk_rows_fp32_rdl(void) {
            "        raise ValueError('row too long or invalid indices')\n"
            "    if ctx.outputs[0].shape[-1].value not in range(1, 129):\n"
            "        raise ValueError('supports k from 1 to 128')\n"
-           "    return dict(rows=x.shape[0], width=x.shape[1], k=ctx.outputs[0].shape[-1])\n";
+           "    k = ctx.outputs[0].shape[-1]\n"
+           "    if normalize and (x.maximum_shape[1] > 512 or k.value > 32):\n"
+           "        raise ValueError('routing requires up to 512 candidates and 32 winners')\n"
+           "    return dict(rows=x.shape[0], width=x.shape[1], k=k, normalize=int(normalize))\n";
 }
 
 REDWOOD_KERNEL const RedwoodParameterSchema *redwood_metal_topk_rows_fp32_parameters(void) {
@@ -202,10 +286,11 @@ REDWOOD_KERNEL const RedwoodParameterSchema *redwood_metal_topk_rows_fp32_parame
         {"rows", "size_t", offsetof(Parameters, rows), NULL},
         {"width", "size_t", offsetof(Parameters, width), NULL},
         {"k", "size_t", offsetof(Parameters, k), NULL},
+        {"normalize", "size_t", offsetof(Parameters, normalize), NULL},
     };
     static const size_t inputs[] = {4}, outputs[] = {4, 8};
     static const RedwoodParameterSchema schema = {
-        sizeof(Parameters), REDWOOD_ALIGNOF(Parameters), 3, fields, 1, 2, requirements, NULL, inputs, outputs, 1};
+        sizeof(Parameters), REDWOOD_ALIGNOF(Parameters), 4, fields, 1, 2, requirements, NULL, inputs, outputs, 1};
     return &schema;
 }
 

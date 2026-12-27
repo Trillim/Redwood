@@ -1,6 +1,10 @@
 #include "common.h"
 #include <arm_neon.h>
 #include <math.h>
+#if defined(__APPLE__)
+#include <Accelerate/Accelerate.h>
+#include <stdatomic.h>
+#endif
 
 #if defined(__FLT16_MANT_DIG__)
 __extension__ typedef _Float16 RedwoodFloat16;
@@ -1746,6 +1750,60 @@ static RedwoodStatus packed_project(void *opaque, size_t tile, size_t worker) {
     return REDWOOD_OK;
 }
 
+#if defined(__APPLE__)
+typedef ssize_t (*MatmulWorkspace)(bool, bool, float, const BNNSNDArrayDescriptor *,
+    const BNNSNDArrayDescriptor *, const BNNSNDArrayDescriptor *, const BNNSFilterParameters *);
+typedef int (*Matmul)(bool, bool, float, const BNNSNDArrayDescriptor *,
+    const BNNSNDArrayDescriptor *, const BNNSNDArrayDescriptor *, void *, const BNNSFilterParameters *);
+
+enum { BF16_ROWS = 256, BF16_COLUMNS = 128 };
+
+typedef struct {
+    const Task *task;
+    size_t count, lanes;
+    atomic_bool fallback;
+} Bf16Job;
+
+static RedwoodStatus direct_bf16(void *opaque, size_t lane, size_t worker) {
+    (void)worker;
+    Bf16Job *job = opaque;
+    const Task *task = job->task;
+    const Parameters *p = task->p;
+    const RedwoodBlas *blas = redwood_blas(task->context);
+    MatmulWorkspace workspace = (MatmulWorkspace)blas->matmul_workspace;
+    Matmul matmul = (Matmul)blas->matmul;
+    BNNSFilterParameters options = {.n_threads = 1};
+    const size_t panels = p->n / BF16_COLUMNS + (p->n % BF16_COLUMNS != 0);
+    // Keep the existing SGEMM scratch bound. Only C must be materialized in FP32.
+    float *output = task->packed + lane * WORKSPACE;
+    float *scratch = output + BF16_ROWS * BF16_COLUMNS;
+    for (size_t i = lane; i < job->count; i += job->lanes) {
+        if (task->context->is_cancelled(task->context->cancellation_context)) {
+            return REDWOOD_CANCELLED;
+        }
+        size_t row = i / panels * BF16_ROWS, col = i % panels * BF16_COLUMNS;
+        size_t rows = p->m - row < BF16_ROWS ? p->m - row : BF16_ROWS;
+        size_t cols = p->n - col < BF16_COLUMNS ? p->n - col : BF16_COLUMNS;
+        BNNSNDArrayDescriptor a = {.layout = BNNSDataLayoutRowMajorMatrix,
+            .size = {p->k, rows}, .data = (uint16_t *)task->a + row * p->k,
+            .data_type = BNNSDataTypeBFloat16};
+        BNNSNDArrayDescriptor b = {.layout = BNNSDataLayoutRowMajorMatrix,
+            .size = {p->k, cols}, .data = (uint16_t *)task->b + col * p->k,
+            .data_type = BNNSDataTypeBFloat16};
+        BNNSNDArrayDescriptor c = {.layout = BNNSDataLayoutRowMajorMatrix,
+            .size = {cols, rows}, .data = output, .data_type = BNNSDataTypeFloat32};
+        ssize_t needed = workspace(false, true, 1.0f, &a, &b, &c, &options);
+        if (needed < 0 || (size_t)needed > (WORKSPACE - BF16_ROWS * BF16_COLUMNS) * sizeof(float) ||
+            matmul(false, true, 1.0f, &a, &b, &c, scratch, &options) != 0) {
+            atomic_store_explicit(&job->fallback, true, memory_order_relaxed);
+            return REDWOOD_OK;
+        }
+        finish_projection(task, output, cols, row * p->n + col, col, rows, cols);
+    }
+    return REDWOOD_OK;
+}
+#endif
+
 REDWOOD_KERNEL RedwoodStatus redwood_neon_dense_bias_bf16_blas(void *const *outputs, const void *const *inputs,
                                   void *scratch, const void *parameters,
                                   const RedwoodKernelContext *context) {
@@ -1758,6 +1816,20 @@ REDWOOD_KERNEL RedwoodStatus redwood_neon_dense_bias_bf16_blas(void *const *outp
     }
     Task task = {outputs[0], inputs[0], inputs[1], inputs[2], p, context, scratch};
     bool blas = blas_shape(p, context->thread_pool->worker_count);
+#if defined(__APPLE__)
+    if (blas && bf16_blas_shape(p) && p->k <= 2048 && p->n >= 256 &&
+        redwood_blas(context)->matmul && redwood_blas(context)->matmul_workspace) {
+        size_t rows = p->m / BF16_ROWS + (p->m % BF16_ROWS != 0);
+        size_t columns = p->n / BF16_COLUMNS + (p->n % BF16_COLUMNS != 0);
+        size_t count = rows * columns;
+        size_t lanes = count < LANES ? count : LANES;
+        Bf16Job job = {&task, count, lanes, false};
+        RedwoodStatus status = redwood_run_blas(context, lanes, direct_bf16, &job);
+        if (status != REDWOOD_OK || !atomic_load_explicit(&job.fallback, memory_order_relaxed)) {
+            return status;
+        }
+    }
+#endif
     if (packed_fp32(p) && !(blas && (direct_weight(p) || context->thread_pool->worker_count == 1))) {
         size_t blocks = (p->n + 7) / 8;
         RedwoodStatus status = context->thread_pool->run(context->thread_pool->context, blocks, pack_columns, &task);

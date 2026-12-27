@@ -2,7 +2,7 @@ typedef struct {
     unsigned int rank, in_group, out_group, channel_stride;
     unsigned int input[3], output[3], window[3], stride[3], padding[3], dilation[3], spacing[3];
     unsigned int positions, taps, channels, channels_last;
-    unsigned int x_type, w_type, y_type, compute_type, bias_type;
+    unsigned int x_type, w_type, y_type, compute_type, bias_type, gelu, post;
 } Layout;
 
 #if defined(__METAL_VERSION__)
@@ -31,12 +31,25 @@ static inline float rounded(float value, uint type) {
     return value;
 }
 
+static inline float activate(float x, constant Layout &p) {
+    if (!p.gelu) return x;
+    // Match the standalone erf GELU, including the FP16 rounding points.
+    float z = p.y_type == FP16 ? float(half(x) * half(0.7071067812f)) : x * 0.7071067812f;
+    float t = 1.0f / (1.0f + 0.3275911f * abs(z));
+    float v = ((((1.061405429f * t - 1.453152027f) * t + 1.421413741f) * t
+               - 0.284496736f) * t + 0.254829592f) * t;
+    float cdf = copysign(1.0f - v * exp(-z * z), z);
+    if (p.y_type == FP16) return float((half(x) * 0.5h) * (half(cdf) + 1.0h));
+    return (x * 0.5f) * (1.0f + cdf);
+}
+
 static inline void store(
     device uchar *y, device const uchar *bias, constant Layout &p, uint channel, uint position, float value
 ) {
     value = rounded(value, p.compute_type);
     value += read_value(bias, channel, p.bias_type);
     if (p.compute_type == p.bias_type) value = rounded(value, p.compute_type);
+    value = activate(value, p);
     uint index = p.channels_last ? position * p.channels + channel : channel * p.positions + position;
     if (p.y_type == FP32) {
         reinterpret_cast<device float *>(y)[index] = value;
@@ -120,7 +133,7 @@ kernel void depthwise_image(
         uint r = top + k / 2, col = left + k % 2;
         if (r >= p.input[0] || col >= p.input[1]) continue;
         uint pos = r * p.input[1] + col;
-        y[p.channels_last ? pos * p.channels + c : c * p.positions + pos] = sum[k] + bias[c];
+        y[p.channels_last ? pos * p.channels + c : c * p.positions + pos] = activate(sum[k] + bias[c], p);
     }
 }
 
@@ -160,11 +173,11 @@ kernel void depthwise(
 kernel void temporal(
     device const float *x [[buffer(0)]], device const float *w [[buffer(1)]],
     device float *y [[buffer(2)]], constant Layout &p [[buffer(3)]],
-    device const float *bias [[buffer(4)]],
+    device const float *bias [[buffer(4)]], device const float *extra [[buffer(5)]],
     uint3 group [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
     uint simd [[simdgroup_index_in_threadgroup]]
 ) {
-    threadgroup float samples[16 * 68], result[32 * 64];
+    threadgroup float samples[16 * 68];
     uint row = (simd / 2) * 16, col = (simd % 2) * 32;
     uint start = group.x * 64, channel = group.z * p.out_group + group.y * 32;
     uint width = p.in_group * p.taps;
@@ -195,14 +208,72 @@ kernel void temporal(
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
-    for (uint i = 0; i < 2; ++i)
-        for (uint j = 0; j < 4; ++j)
-            simdgroup_store(sums[i][j], result + (row + 8 * i) * 64 + col + 8 * j, 64);
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    for (uint i = tid; i < 32 * 64; i += 128) {
-        uint c = channel + i / 64, pos = start + i % 64;
-        if (pos < p.positions) y[c * p.positions + pos] = result[i] + bias[c];
+    // Each lane owns two neighboring output samples per 8x8 fragment.
+    uint lane = tid % 32;
+    row += channel + ((lane & 16) >> 2) + ((lane >> 1) & 3);
+    col += start + ((lane & 8) >> 1) + (lane & 1) * 2;
+    for (uint i = 0; i < 2; ++i) {
+        uint c = row + i * 8;
+        for (uint j = 0; j < 4; ++j) {
+            for (uint l = 0; l < 2; ++l) {
+                uint pos = col + j * 8 + l;
+                if (pos >= p.positions) continue;
+                uint index = c * p.positions + pos;
+                float value = sums[i][j].thread_elements()[l] + bias[c];
+                if (p.post == 1) {
+                    float scaled = value * extra[0];
+                    value = value >= scaled ? value : scaled;
+                } else if (p.post == 2) {
+                    value = extra[index] + value;
+                } else {
+                    value = activate(value, p);
+                }
+                y[index] = value;
+            }
+        }
     }
+}
+
+// When input channels are contiguous, each tap is a strided matrix product.
+// Read transposed input fragments directly, expanding the filter only in registers.
+kernel void channelwise_input(
+    device const float *x [[buffer(0)]], device const uchar *w [[buffer(1)]],
+    device uchar *y [[buffer(2)]], constant Layout &p [[buffer(3)]],
+    device const uchar *bias [[buffer(4)]], uint3 group [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]], uint simd [[simdgroup_index_in_threadgroup]]
+) {
+    uint row = group.z * p.out_group + group.y * 32 + (simd / 2) * 16;
+    uint col = min(group.x * 32, p.positions - 32) + (simd % 2) * 16;
+    uint fr = ((lane & 16) >> 2) + ((lane >> 1) & 3);
+    uint fc = ((lane & 8) >> 1) + (lane & 1) * 2;
+    uint stride = p.stride[0] * p.spacing[0];
+    simdgroup_float8x8 sums[2][2];
+    for (uint i = 0; i < 2; ++i)
+        for (uint j = 0; j < 2; ++j) sums[i][j] = simdgroup_float8x8(0);
+    for (uint tap = 0; tap < p.taps; ++tap) {
+        uint offset = group.z * p.in_group + tap * p.dilation[0] * p.spacing[0];
+        for (uint k = 0; k < p.in_group; k += 8) {
+            simdgroup_float8x8 a[2];
+            for (uint i = 0; i < 2; ++i) {
+                uint base = ((row + fr + i * 8) * p.in_group + k + fc) * p.taps + tap;
+                a[i].thread_elements()[0] = read_value(w, base, p.w_type);
+                a[i].thread_elements()[1] = read_value(w, base + p.taps, p.w_type);
+            }
+            for (uint j = 0; j < 2; ++j) {
+                simdgroup_float8x8 b;
+                simdgroup_load(b, x + offset + (col + j * 8) * stride + k, stride, ulong2(0), true);
+                for (uint i = 0; i < 2; ++i)
+                    simdgroup_multiply_accumulate(sums[i][j], a[i], b, sums[i][j]);
+            }
+        }
+    }
+    for (uint i = 0; i < 2; ++i)
+        for (uint j = 0; j < 2; ++j)
+            for (uint t = 0; t < 2; ++t) {
+                uint pos = col + fc + j * 8 + t;
+                if (pos >= group.x * 32)
+                    store(y, bias, p, row + fr + i * 8, pos, sums[i][j].thread_elements()[t]);
+            }
 }
 
 // Four SIMD groups compute a 32-channel by 32-position tile directly from the input.
@@ -321,7 +392,9 @@ kernel void downsample(
         for (uint j = 0; j < 2; ++j) {
             for (uint l = 0; l < 2; ++l) {
                 uint t = col + j * 8 + l;
-                if (t >= group.x * 32) y[out * p.positions + t] = sums[i][j].thread_elements()[l] + bias[out];
+                if (t >= group.x * 32) {
+                    y[out * p.positions + t] = activate(sums[i][j].thread_elements()[l] + bias[out], p);
+                }
             }
         }
     }
@@ -339,10 +412,18 @@ REDWOOD_METAL_LIBRARY(redwood_metal_conv_nd_bias);
 typedef struct {
     size_t dimensions, channels, outputs, groups;
     const size_t *input_shape, *output_shape, *kernel, *stride, *padding, *dilation, *output_padding;
-    uint32_t input_dtype, weight_dtype, bias_dtype, output_dtype, channels_last;
+    uint32_t input_dtype, weight_dtype, bias_dtype, output_dtype, post, gelu, channels_last;
     size_t channel_stride;
     const size_t *input_strides;
 } Parameters;
+
+static bool temporal_layout(const Parameters *p) {
+    return p->dimensions == 1 && p->stride[0] == 1 && p->input_strides[0] == 1 &&
+           !p->channels_last && p->outputs / p->groups % 32 == 0 && p->channels / p->groups >= 8 &&
+           (p->channels / p->groups * p->kernel[0]) % 16 == 0 &&
+           p->input_dtype == REDWOOD_FP32 && p->weight_dtype == REDWOOD_FP32 &&
+           p->bias_dtype == REDWOOD_FP32 && p->output_dtype == REDWOOD_FP32;
+}
 
 static RedwoodStatus requirements(
     const void *parameters, size_t *inputs, size_t *outputs, size_t *scratch
@@ -350,7 +431,7 @@ static RedwoodStatus requirements(
     const Parameters *p = parameters;
     if (!p->dimensions || p->dimensions > 3 || !p->channels || !p->outputs || !p->groups ||
         p->channels > UINT32_MAX || p->outputs > UINT32_MAX || p->channel_stride > UINT32_MAX ||
-        p->channels_last > 1 ||
+        p->channels_last > 1 || p->gelu > 1 || p->post > 2 ||
         p->channels % p->groups || p->outputs % p->groups || !redwood_float(p->input_dtype) ||
         !redwood_float(p->weight_dtype) || !redwood_float(p->output_dtype) || !redwood_float(p->bias_dtype)) {
         return REDWOOD_ERROR;
@@ -379,10 +460,12 @@ static RedwoodStatus requirements(
         return REDWOOD_ERROR;
     }
     span += (p->channels - 1) * p->channel_stride;
+    if (p->post && (p->gelu || !temporal_layout(p))) return REDWOOD_ERROR;
     inputs[0] = span * redwood_itemsize(p->input_dtype);
     inputs[1] = weights * redwood_itemsize(p->weight_dtype);
     inputs[2] = p->outputs * redwood_itemsize(p->bias_dtype);
     outputs[0] = positions * redwood_itemsize(p->output_dtype);
+    inputs[3] = p->post == 2 ? outputs[0] : p->post ? sizeof(float) : inputs[2];
     *scratch = 0;
     return REDWOOD_OK;
 }
@@ -400,7 +483,7 @@ REDWOOD_KERNEL RedwoodStatus redwood_metal_conv_nd_bias(
         .x_type = p->input_dtype - REDWOOD_FP16, .w_type = p->weight_dtype - REDWOOD_FP16,
         .y_type = p->output_dtype - REDWOOD_FP16,
         .compute_type = (p->input_dtype == p->weight_dtype ? p->input_dtype : REDWOOD_FP32) - REDWOOD_FP16,
-        .bias_type = p->bias_dtype - REDWOOD_FP16,
+        .bias_type = p->bias_dtype - REDWOOD_FP16, .gelu = p->gelu, .post = p->post,
     };
     for (size_t d = 0; d < p->dimensions; ++d) {
         layout.input[d] = p->input_shape[d];
@@ -414,7 +497,7 @@ REDWOOD_KERNEL RedwoodStatus redwood_metal_conv_nd_bias(
         layout.taps *= layout.window[d];
     }
     const RedwoodMetalBinding bindings[] = {
-        {inputs[0], 0}, {inputs[1], 0}, {outputs[0], 0}, {&layout, sizeof(layout)}, {inputs[2], 0}
+        {inputs[0], 0}, {inputs[1], 0}, {outputs[0], 0}, {&layout, sizeof(layout)}, {inputs[2], 0}, {inputs[3], 0}
     };
     if (layout.rank == 2 && layout.in_group == 1 && layout.out_group == 1 &&
         layout.channel_stride == 1 && layout.window[0] == 7 && layout.window[1] == 7 &&
@@ -435,12 +518,7 @@ REDWOOD_KERNEL RedwoodStatus redwood_metal_conv_nd_bias(
         };
         return REDWOOD_METAL_DISPATCH(context, redwood_metal_conv_nd_bias, "depthwise", bindings, grid);
     }
-    if (layout.rank == 1 && layout.stride[0] == 1 && layout.spacing[0] == 1 &&
-        !layout.channels_last && layout.positions >= 8 && layout.out_group % 32 == 0 &&
-        layout.in_group >= 8 && layout.in_group * layout.taps % 16 == 0 &&
-        p->input_dtype == REDWOOD_FP32 &&
-        p->weight_dtype == REDWOOD_FP32 && p->bias_dtype == REDWOOD_FP32 &&
-        p->output_dtype == REDWOOD_FP32) {
+    if (temporal_layout(p) && (p->post || layout.positions >= 8)) {
         const RedwoodMetalGrid grid = {
             {((layout.positions + 63ULL) / 64) * 128, layout.out_group / 32, p->groups},
             {128, 1, 1}
@@ -452,6 +530,12 @@ REDWOOD_KERNEL RedwoodStatus redwood_metal_conv_nd_bias(
             {((layout.positions + 31ULL) / 32) * 128, (layout.out_group + 31ULL) / 32, p->groups},
             {128, 1, 1}
         };
+        if (layout.rank == 1 && !layout.padding[0] && layout.channel_stride == 1 &&
+            layout.spacing[0] >= layout.in_group && layout.positions >= 32 &&
+            layout.in_group % 8 == 0 && layout.out_group % 32 == 0 &&
+            p->input_dtype == REDWOOD_FP32) {
+            return REDWOOD_METAL_DISPATCH(context, redwood_metal_conv_nd_bias, "channelwise_input", bindings, grid);
+        }
         const char *name = "tiled";
         if (layout.rank == 1 && layout.stride[0] == 2 && !layout.padding[0] && layout.dilation[0] == 1 &&
             (layout.taps == 2 || layout.taps == 3) && layout.spacing[0] == 1 && !layout.channels_last &&
@@ -466,8 +550,10 @@ REDWOOD_KERNEL RedwoodStatus redwood_metal_conv_nd_bias(
     return REDWOOD_METAL_DISPATCH(context, redwood_metal_conv_nd_bias, "direct", bindings, grid);
 }
 
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Woverlength-strings"
 REDWOOD_KERNEL const char *redwood_metal_conv_nd_bias_rdl(void) {
-    return "from redwood.rdl import Cast, Conv, DType, Tensor\n"
+    return "from redwood.rdl import Add, Cast, Conv, DType, Gelu, Maximum, Mul, Tensor\n"
            "from redwood.compiler.kernels.bindings import _contiguous_strides, _DTYPE_IDS\n"
            "from redwood.compiler.passes.infer import _constant_expression\n"
            "def pattern(x: Tensor, weight: Tensor, bias: Tensor, *,\n"
@@ -476,6 +562,27 @@ REDWOOD_KERNEL const char *redwood_metal_conv_nd_bias_rdl(void) {
            "    result = Conv(x, weight, kernel=kernel, stride=stride,\n"
            "                  padding=padding, dilation=dilation, groups=groups, bias=bias)\n"
            "    return (result if dtype is None else Cast(result, dtype),)\n"
+           "\n"
+           "def with_gelu(x: Tensor, weight: Tensor, gelu_bias: Tensor, *,\n"
+           "              kernel: tuple[int, ...], stride=1, padding=0, dilation=1, groups: int=1):\n"
+           "    return (Gelu(Conv(x, weight, kernel=kernel, stride=stride, padding=padding,\n"
+           "                      dilation=dilation, groups=groups, bias=gelu_bias)),)\n"
+           "def with_leaky_relu(x: Tensor, weight: Tensor, bias: Tensor, slope: Tensor, *,\n"
+           "                    kernel: tuple[int, ...], stride=1, padding=0, dilation=1, groups: int=1):\n"
+           "    y = Conv(x, weight, kernel=kernel, stride=stride, padding=padding,\n"
+           "             dilation=dilation, groups=groups, bias=bias)\n"
+           "    return (Maximum(y, Mul(y, slope)),)\n"
+           "\n"
+           "def with_residual(x: Tensor, weight: Tensor, bias: Tensor, residual: Tensor, *,\n"
+           "                  kernel: tuple[int, ...], stride=1, padding=0, dilation=1, groups: int=1):\n"
+           "    y = Conv(x, weight, kernel=kernel, stride=stride, padding=padding,\n"
+           "             dilation=dilation, groups=groups, bias=bias)\n"
+           "    return (Add(residual, y),)\n"
+           "\n"
+           "physical_inputs = ('x', 'weight', 'bias', 'bias')\n"
+           "pattern_variants = {with_gelu: ('x', 'weight', 'gelu_bias', 'gelu_bias'),\n"
+           "                    with_leaky_relu: ('x', 'weight', 'bias', 'slope'),\n"
+           "                    with_residual: ('x', 'weight', 'bias', 'residual')}\n"
            "\n"
            "def bind(c):\n"
            "    x, w, y = c.inputs['x'], c.inputs['weight'], c.outputs[0]\n"
@@ -507,7 +614,8 @@ REDWOOD_KERNEL const char *redwood_metal_conv_nd_bias_rdl(void) {
            "        expected = (_constant_expression(1), *_contiguous_strides((*y.shape[1:], out))[:-1])\n"
            "        if not matches(y, expected):\n"
            "            raise ValueError('convolution requires channel-first or channel-last output storage')\n"
-           "    bias = c.inputs['bias']\n"
+           "    gelu = 'gelu_bias' in c.inputs\n"
+           "    bias = c.inputs['gelu_bias' if gelu else 'bias']\n"
            "    if bias.shape != (out,) or bias.dtype not in ('fp16', 'bf16', 'fp32'):\n"
            "        raise ValueError('convolution requires a floating bias per output channel')\n"
            "    if not matches(bias, _contiguous_strides(bias.shape)):\n"
@@ -516,14 +624,27 @@ REDWOOD_KERNEL const char *redwood_metal_conv_nd_bias_rdl(void) {
            "        value = c.attrs.get(name, default)\n"
            "        return (value,) * n if isinstance(value, int) else value\n"
            "    xs = x.strides or _contiguous_strides(x.shape)\n"
+           "    post = 1 if 'slope' in c.inputs else 2 if 'residual' in c.inputs else 0\n"
+           "    if post:\n"
+           "        extra = c.inputs['slope' if post == 1 else 'residual']\n"
+           "        if any(t.dtype != 'fp32' for t in (x, w, bias, y, extra)):\n"
+           "            raise ValueError('expected an FP32 temporal convolution')\n"
+           "        if (n != 1 or last or axes('stride', 1)[0] != 1 or xs[1] != _constant_expression(1)\n"
+           "                or out.op != 'const' or out.value // groups % 32\n"
+           "                or channels.value // groups < 8 or channels.value // groups * k[0] % 16):\n"
+           "            raise ValueError('requires a compatible temporal layout')\n"
+           "        if extra.shape != (() if post == 1 else y.shape) or not matches(extra, _contiguous_strides(extra.shape)):\n"
+           "            raise ValueError('expected scalar slope or contiguous residual')\n"
            "    return dict(dimensions=n, channels=channels, outputs=out, groups=groups,\n"
            "                input_shape=x.shape[1:], output_shape=y.shape[1:], kernel=k,\n"
            "                channel_stride=xs[0], input_strides=xs[1:], channels_last=int(last),\n"
            "                stride=axes('stride', 1), padding=axes('padding', 0),\n"
            "                dilation=axes('dilation', 1), output_padding=axes('output_padding', 0),\n"
            "                input_dtype=_DTYPE_IDS[x.dtype], weight_dtype=_DTYPE_IDS[w.dtype],\n"
-           "                output_dtype=_DTYPE_IDS[y.dtype], bias_dtype=_DTYPE_IDS[bias.dtype])\n";
+           "                output_dtype=_DTYPE_IDS[y.dtype], bias_dtype=_DTYPE_IDS[bias.dtype], gelu=int(gelu), post=post)\n";
 }
+
+#pragma clang diagnostic pop
 
 REDWOOD_KERNEL const RedwoodParameterSchema *redwood_metal_conv_nd_bias_parameters(void) {
     static const RedwoodParameter fields[] = {
@@ -542,14 +663,16 @@ REDWOOD_KERNEL const RedwoodParameterSchema *redwood_metal_conv_nd_bias_paramete
         {"weight_dtype", "uint32_t", offsetof(Parameters, weight_dtype), NULL},
         {"bias_dtype", "uint32_t", offsetof(Parameters, bias_dtype), NULL},
         {"output_dtype", "uint32_t", offsetof(Parameters, output_dtype), NULL},
+        {"post", "uint32_t", offsetof(Parameters, post), NULL},
+        {"gelu", "uint32_t", offsetof(Parameters, gelu), NULL},
         {"channels_last", "uint32_t", offsetof(Parameters, channels_last), NULL},
         {"channel_stride", "size_t", offsetof(Parameters, channel_stride), NULL},
         {"input_strides", "size_t", offsetof(Parameters, input_strides), "dimensions"},
     };
-    static const size_t inputs[] = {2, 2, 2}, outputs[] = {2};
+    static const size_t inputs[] = {2, 2, 2, 2}, outputs[] = {2};
     static const RedwoodParameterSchema schema = {
         sizeof(Parameters), REDWOOD_ALIGNOF(Parameters), sizeof(fields) / sizeof(fields[0]), fields,
-        3, 1, requirements, NULL, inputs, outputs, 1
+        4, 1, requirements, NULL, inputs, outputs, 1
     };
     return &schema;
 }

@@ -1,5 +1,5 @@
 typedef struct {
-    unsigned int rows, width, a, b, c, biased;
+    unsigned int rows, width, a, b, c, biases, fp32;
 } Projections;
 
 #if defined(__METAL_VERSION__)
@@ -29,15 +29,27 @@ static inline void stage(threadgroup float *dest, device const ushort *src) {
     *reinterpret_cast<threadgroup float4 *>(dest) = read_four(src);
 }
 
-template<bool matrix, uint group_size = 0>
+static inline float finish(float value, device const float *bias, uint col) {
+    return bias ? value + bias[col] : value;
+}
+
+static inline float4 read_four(device const float *data) {
+    return *reinterpret_cast<device const packed_float4 *>(data);
+}
+
+static inline void stage(threadgroup float *dest, device const float *src) {
+    *reinterpret_cast<threadgroup float4 *>(dest) = read_four(src);
+}
+
+template<bool matrix, uint group_size = 0, typename T = ushort>
 kernel void project(
-    device const ushort *x [[buffer(0)]],
-    device const ushort *a [[buffer(1)]], device const ushort *b [[buffer(2)]],
-    device const ushort *c [[buffer(3)]], device ushort *ya [[buffer(4)]],
-    device ushort *yb [[buffer(5)]], device ushort *yc [[buffer(6)]],
+    device const T *x [[buffer(0)]],
+    device const T *a [[buffer(1)]], device const T *b [[buffer(2)]],
+    device const T *c [[buffer(3)]], device T *ya [[buffer(4)]],
+    device T *yb [[buffer(5)]], device T *yc [[buffer(6)]],
     constant Projections &p [[buffer(7)]],
-    device const ushort *ba [[buffer(8)]], device const ushort *bb [[buffer(9)]],
-    device const ushort *bc [[buffer(10)]], uint2 group [[threadgroup_position_in_grid]],
+    device const T *ba [[buffer(8)]], device const T *bb [[buffer(9)]],
+    device const T *bc [[buffer(10)]], uint2 group [[threadgroup_position_in_grid]],
     uint tid [[thread_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]],
     uint simd [[simdgroup_index_in_threadgroup]]
 ) {
@@ -48,7 +60,7 @@ kernel void project(
     bool first = col < p.a, last = col >= p.a + p.b;
     auto w = first ? a : last ? c : b;
     auto y = first ? ya : last ? yc : yb;
-    auto bias = p.biased ? (first ? ba : last ? bc : bb) : nullptr;
+    auto bias = p.biases > (first ? 0u : last ? 2u : 1u) ? (first ? ba : last ? bc : bb) : nullptr;
     uint n = first ? p.a : last ? p.c : p.b;
     col -= first ? 0 : last ? p.a + p.b : p.a;
     if (matrix) {
@@ -137,6 +149,11 @@ template [[host_name("split_proj64")]] kernel decltype(project<false, 64>) proje
 template [[host_name("split_proj128")]] kernel decltype(project<false, 128>) project<false, 128>;
 template [[host_name("matrix_proj")]] kernel decltype(project<true>) project<true>;
 
+template [[host_name("vector_f32")]] kernel decltype(project<false, 0, float>) project<false, 0, float>;
+template [[host_name("split_f32_64")]] kernel decltype(project<false, 64, float>) project<false, 64, float>;
+template [[host_name("split_f32_128")]] kernel decltype(project<false, 128, float>) project<false, 128, float>;
+template [[host_name("matrix_f32")]] kernel decltype(project<true, 0, float>) project<true, 0, float>;
+
 #else
 
 #include "common.h"
@@ -148,15 +165,16 @@ static RedwoodStatus requirements(
 ) {
     const Projections *p = parameters;
     const size_t columns[] = {p->a, p->b, p->c};
-    if (p->biased > 1 || !p->width || p->width % 16 || p->width > UINT32_MAX - 512 ||
+    size_t bytes = p->fp32 ? 4 : 2;
+    if (p->biases > 3 || p->fp32 > 1 || !p->width || p->width % 16 || p->width > UINT32_MAX - 512 ||
         columns[0] + columns[1] + columns[2] > UINT32_MAX / 128 ||
-        p->rows > SIZE_MAX / 2 / p->width) return REDWOOD_ERROR;
-    inputs[0] = (size_t)p->rows * p->width * 2;
+        p->rows > SIZE_MAX / bytes / p->width) return REDWOOD_ERROR;
+    inputs[0] = (size_t)p->rows * p->width * bytes;
     for (size_t i = 0; i < 3; ++i) {
         if (!columns[i] || columns[i] % 32) return REDWOOD_ERROR;
-        inputs[i + 1] = columns[i] * p->width * 2;
-        inputs[i + 4] = p->biased ? columns[i] * 2 : inputs[0];
-        outputs[i] = columns[i] * p->rows * 2;
+        inputs[i + 1] = columns[i] * p->width * bytes;
+        inputs[i + 4] = i < p->biases ? columns[i] * bytes : inputs[0];
+        outputs[i] = columns[i] * p->rows * bytes;
     }
     *scratch = 0;
     return REDWOOD_OK;
@@ -168,6 +186,7 @@ REDWOOD_KERNEL RedwoodStatus redwood_metal_parallel_linear(
 ) {
     (void)scratch;
     const Projections *p = parameters;
+    if (!p->rows) return REDWOOD_OK;
     const RedwoodMetalBinding bindings[] = {
         {inputs[0], 0}, {inputs[1], 0}, {inputs[2], 0}, {inputs[3], 0},
         {outputs[0], 0}, {outputs[1], 0}, {outputs[2], 0}, {p, sizeof(*p)},
@@ -176,16 +195,17 @@ REDWOOD_KERNEL RedwoodStatus redwood_metal_parallel_linear(
     size_t columns = p->a + p->b + p->c;
     if (p->rows > 4) {
         const RedwoodMetalGrid grid = {{columns * 4, ((size_t)p->rows + 63) / 64, 1}, {128, 1, 1}};
-        return REDWOOD_METAL_DISPATCH(context, redwood_metal_parallel_linear, "matrix_proj", bindings, grid);
+        return REDWOOD_METAL_DISPATCH(context, redwood_metal_parallel_linear, p->fp32 ? "matrix_f32" : "matrix_proj", bindings, grid);
     }
     if (p->width >= 2048) {
         size_t threads = p->width >= 4096 ? 128 : 64;
         const RedwoodMetalGrid grid = {{columns * threads, p->rows, 1}, {threads, 1, 1}};
         const char *name = threads == 128 ? "split_proj128" : "split_proj64";
+        if (p->fp32) name = threads == 128 ? "split_f32_128" : "split_f32_64";
         return REDWOOD_METAL_DISPATCH(context, redwood_metal_parallel_linear, name, bindings, grid);
     }
     const RedwoodMetalGrid grid = {{columns * 32, p->rows, 1}, {128, 1, 1}};
-    return REDWOOD_METAL_DISPATCH(context, redwood_metal_parallel_linear, "vector_proj", bindings, grid);
+    return REDWOOD_METAL_DISPATCH(context, redwood_metal_parallel_linear, p->fp32 ? "vector_f32" : "vector_proj", bindings, grid);
 }
 
 REDWOOD_KERNEL const char *redwood_metal_parallel_linear_rdl(void) {
@@ -193,26 +213,33 @@ REDWOOD_KERNEL const char *redwood_metal_parallel_linear_rdl(void) {
            "from redwood.compiler.kernels.bindings import _contiguous_strides, _product\n"
            "def pattern(x: Tensor, a: Tensor, b: Tensor, c: Tensor) -> tuple[Tensor, ...]:\n"
            "    return Linear(x, a), Linear(x, b), Linear(x, c)\n"
+           "def one_bias(x: Tensor, a: Tensor, b: Tensor, c: Tensor, ba: Tensor) -> tuple[Tensor, ...]:\n"
+           "    return Linear(x, a, bias=ba), Linear(x, b), Linear(x, c)\n"
+           "def two_biases(x: Tensor, a: Tensor, b: Tensor, c: Tensor, ba: Tensor, bb: Tensor) -> tuple[Tensor, ...]:\n"
+           "    return Linear(x, a, bias=ba), Linear(x, b, bias=bb), Linear(x, c)\n"
            "def biased(x: Tensor, a: Tensor, b: Tensor, c: Tensor, ba: Tensor, bb: Tensor, bc: Tensor) -> tuple[Tensor, ...]:\n"
            "    return Linear(x, a, bias=ba), Linear(x, b, bias=bb), Linear(x, c, bias=bc)\n"
            "operands = ('x', 'a', 'b', 'c')\n"
            "physical_inputs = (*operands, 'x', 'x', 'x')\n"
-           "pattern_variants = {biased: (*operands, 'ba', 'bb', 'bc')}\n"
+           "# The matcher permutes sibling projections, so biased outputs can come first.\n"
+           "pattern_variants = {one_bias: (*operands, 'ba', 'x', 'x'),\n"
+           "                    two_biases: (*operands, 'ba', 'bb', 'x'),\n"
+           "                    biased: (*operands, 'ba', 'bb', 'bc')}\n"
            "def bind(ctx):\n"
            "    x = ctx.inputs['x']\n"
            "    if not x.shape or not x.shape[-1].value or x.shape[-1].value % 16:\n"
            "        raise ValueError('requires aligned input depth')\n"
            "    for v in (*ctx.inputs.values(), *ctx.outputs):\n"
-           "        if v.dtype != 'bf16' or (v.strides and v.strides != _contiguous_strides(v.shape)):\n"
-           "            raise ValueError('requires contiguous BF16 operands')\n"
-           "    params = dict(rows=_product(x.shape[:-1]), width=x.shape[-1], biased=int('ba' in ctx.inputs))\n"
+           "        if x.dtype not in ('bf16', 'fp32') or v.dtype != x.dtype or (v.strides and v.strides != _contiguous_strides(v.shape)):\n"
+           "            raise ValueError('requires matching contiguous BF16 or FP32 operands')\n"
+           "    params = dict(rows=_product(x.shape[:-1]), width=x.shape[-1], biases=len(ctx.inputs) - 4, fp32=int(x.dtype == 'fp32'))\n"
            "    for name, out in zip(('a', 'b', 'c'), ctx.outputs, strict=True):\n"
            "        w = ctx.inputs[name]\n"
            "        if len(w.shape) != 2 or w.shape[1] != x.shape[-1] or not w.shape[0].value or w.shape[0].value % 32:\n"
            "            raise ValueError('requires aligned weights')\n"
            "        if out.shape != x.shape[:-1] + w.shape[:1]:\n"
            "            raise ValueError('invalid projection output')\n"
-           "        if params['biased'] and ctx.inputs['b' + name].shape != w.shape[:1]:\n"
+           "        if 'b' + name in ctx.inputs and ctx.inputs['b' + name].shape != w.shape[:1]:\n"
            "            raise ValueError('requires a bias vector per projection')\n"
            "        params[name] = w.shape[0]\n"
            "    return params\n";
@@ -225,7 +252,8 @@ REDWOOD_KERNEL const RedwoodParameterSchema *redwood_metal_parallel_linear_param
         {"a", "uint32_t", offsetof(Projections, a), NULL},
         {"b", "uint32_t", offsetof(Projections, b), NULL},
         {"c", "uint32_t", offsetof(Projections, c), NULL},
-        {"biased", "uint32_t", offsetof(Projections, biased), NULL}
+        {"biases", "uint32_t", offsetof(Projections, biases), NULL},
+        {"fp32", "uint32_t", offsetof(Projections, fp32), NULL}
     };
     static const size_t inputs[] = {2, 2, 2, 2, 2, 2, 2}, outputs[] = {2, 2, 2};
     static const RedwoodParameterSchema schema = {

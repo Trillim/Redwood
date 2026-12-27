@@ -136,6 +136,38 @@ kernel void depthwise(
     }
 }
 
+// Adjacent output windows form strided matrix rows when taps are contiguous.
+// Load those windows directly, keeping small output tiles for long reductions.
+kernel void windowed(
+    device const float *x [[buffer(0)]], device const uchar *w [[buffer(1)]],
+    device uchar *y [[buffer(2)]], constant Layout &p [[buffer(3)]],
+    uint3 group [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]],
+    uint simd [[simdgroup_index_in_threadgroup]]
+) {
+    uint row = group.z * p.out_group + group.y * 32 + simd * 8;
+    uint col = min(group.x * 8, p.positions - 8);
+    uint fr = ((lane & 16) >> 2) + ((lane >> 1) & 3);
+    uint fc = ((lane & 8) >> 1) + (lane & 1) * 2;
+    uint width = p.in_group * p.taps;
+    uint base = (row + fr) * width + fc;
+    simdgroup_float8x8 sum(0);
+    for (uint c = 0; c < p.in_group; ++c) {
+        uint input = (group.z * p.in_group + c) * p.channel_stride + col * p.stride[0];
+        for (uint k = 0; k < p.taps; k += 8) {
+            simdgroup_float8x8 a, b;
+            uint offset = base + c * p.taps + k;
+            a.thread_elements()[0] = read_value(w, offset, p.w_type);
+            a.thread_elements()[1] = read_value(w, offset + 1, p.w_type);
+            simdgroup_load(b, x + input + k, p.stride[0], ulong2(0), true);
+            simdgroup_multiply_accumulate(sum, a, b, sum);
+        }
+    }
+    for (uint t = 0; t < 2; ++t) {
+        uint pos = col + fc + t;
+        if (pos >= group.x * 8) store(y, p, row + fr, pos, sum.thread_elements()[t]);
+    }
+}
+
 // Four SIMD groups compute a 32-channel by 32-position tile directly from the input.
 kernel void tiled(
     device const uchar *x [[buffer(0)]], device const uchar *w [[buffer(1)]],
@@ -276,6 +308,15 @@ REDWOOD_KERNEL RedwoodStatus redwood_metal_conv_nd(
     const RedwoodMetalBinding bindings[] = {
         {inputs[0], 0}, {inputs[1], 0}, {outputs[0], 0}, {&layout, sizeof(layout)}
     };
+    if (layout.rank == 1 && layout.dilation[0] == 1 && !layout.padding[0] &&
+        layout.spacing[0] == 1 && layout.stride[0] >= 8 && layout.taps % 8 == 0 &&
+        layout.out_group % 32 == 0 && layout.positions >= 8 && p->input_dtype == REDWOOD_FP32) {
+        const RedwoodMetalGrid grid = {
+            {((layout.positions + 7ULL) / 8) * 128, layout.out_group / 32, p->groups},
+            {128, 1, 1}
+        };
+        return REDWOOD_METAL_DISPATCH(context, redwood_metal_conv_nd, "windowed", bindings, grid);
+    }
     bool depthwise = layout.rank == 1 && layout.in_group == 1 && layout.out_group == 1 &&
         !layout.channels_last;
     if (depthwise && layout.spacing[0] == 1 && layout.stride[0] == 1 && !layout.padding[0] &&

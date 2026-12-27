@@ -869,6 +869,7 @@ typedef struct {
     void *output;
     const void *a;
     const void *b;
+    const void *bias;
     const DenseParameters *p;
     const RedwoodKernelContext *context;
 } DenseTask;
@@ -1019,6 +1020,9 @@ static inline float32x4_t dense_load4(const void *data, size_t index, uint32_t d
 
 static inline void dense_store(const DenseTask *t, size_t index, float value) {
     RedwoodValue result = {.f = value};
+    if (t->bias) {
+        result.f += redwood_load(t->bias, index % t->p->n, REDWOOD_FP32).f;
+    }
     redwood_store(t->output, index, t->p->out_dtype, result);
 }
 
@@ -2073,6 +2077,19 @@ typedef struct {
     size_t height, width, depth;
 } DenseBlasTask;
 
+static void add_bias(float *output, const float *bias, size_t rows, size_t columns, size_t stride) {
+    for (size_t r = 0; r < rows; ++r) {
+        float *c = output + r * stride;
+        size_t j = 0;
+        for (; j + 4 <= columns; j += 4) {
+            vst1q_f32(c + j, vaddq_f32(vld1q_f32(c + j), vld1q_f32(bias + j)));
+        }
+        for (; j < columns; ++j) {
+            c[j] += bias[j];
+        }
+    }
+}
+
 static RedwoodStatus ungrouped_project_impl(void *opaque, size_t index, size_t worker) {
     (void)worker;
     const DenseBlasTask *job = opaque;
@@ -2151,6 +2168,9 @@ static RedwoodStatus ungrouped_project_impl(void *opaque, size_t index, size_t w
             }
             blas->sgemm(101, a_trans, b_trans, (int)m, (int)n, (int)k, 1.0f,
                   a, lda, b, ldb, first == 0 ? 0.0f : 1.0f, c, ldc);
+        }
+        if (t->bias) {
+            add_bias(c, (const float *)t->bias + column, m, n, (size_t)ldc);
         }
         if (p->out_dtype != REDWOOD_FP32) {
             for (size_t r = 0; r < m; ++r) {
@@ -2233,6 +2253,9 @@ static RedwoodStatus grouped_project_impl(void *opaque, size_t index, size_t wor
                 float *c = (float *)t->output + output;
                 blas->sgemm(101, a_trans, b_trans, (int)m, (int)n, (int)k, 1.0f,
                       a, lda, b_pack, ldb, first == 0 ? 0.0f : 1.0f, c, (int)p->n);
+                if (t->bias && first + k == p->k) {
+                    add_bias(c, (const float *)t->bias + column, m, n, p->n);
+                }
             }
         }
     }
@@ -2255,7 +2278,7 @@ static RedwoodStatus dense_run(void *const *outputs, const void *const *inputs,
     if (p->batches == 0 || p->m == 0 || p->n == 0) {
         return REDWOOD_OK;
     }
-    DenseTask task = {outputs[0], inputs[0], inputs[1], p, context};
+    DenseTask task = {outputs[0], inputs[0], inputs[1], inputs[2], p, context};
     if (dense_blas_shape(p, context->thread_pool->worker_count)) {
         size_t height = block_m(p), width = dense_block_n(p), depth = dense_block_k(p);
         bool single = context->thread_pool->worker_count == 1 && p->out_dtype == REDWOOD_FP32;
@@ -2310,10 +2333,11 @@ typedef struct {
     uint32_t x_dtype;
     uint32_t gate_dtype;
     uint32_t down_dtype;
+    uint32_t biased;
 } Parameters;
 
 typedef struct {
-    size_t inputs[4];
+    size_t inputs[5];
     size_t output;
     size_t hidden_span;
     size_t scratch;
@@ -2362,13 +2386,17 @@ static RedwoodStatus prepare(const Parameters *p, DenseGluParameters *glu, Dense
         layout->inputs[i] = glu_inputs[i];
     }
     layout->inputs[3] = dense_inputs[1];
+    layout->inputs[4] = dense_inputs[1];
+    if (p->biased && !redwood_packed_payload_size(1, p->output_width, REDWOOD_FP32, layout->inputs + 4)) {
+        return REDWOOD_ERROR;
+    }
     layout->output = dense_outputs[0];
     layout->scratch = layout->hidden_span + workspace;
     return REDWOOD_OK;
 }
 
 static RedwoodStatus requirements(const void *parameters, size_t *inputs, size_t *outputs, size_t *scratch) {
-    for (size_t i = 0; i < 4; ++i) {
+    for (size_t i = 0; i < 5; ++i) {
         inputs[i] = 0;
     }
     outputs[0] = *scratch = 0;
@@ -2418,7 +2446,7 @@ REDWOOD_KERNEL RedwoodStatus redwood_neon_dense_ffn_blas(void *const *outputs, c
     if (context->is_cancelled(context->cancellation_context)) {
         return REDWOOD_CANCELLED;
     }
-    const void *dense_inputs[] = {hidden, inputs[3]};
+    const void *dense_inputs[] = {hidden, inputs[3], p->biased ? inputs[4] : NULL};
     return dense_run(outputs, dense_inputs, workspace, &dense, context);
 }
 
@@ -2434,18 +2462,27 @@ REDWOOD_KERNEL const char *redwood_neon_dense_ffn_blas_rdl(void) {
            "    for weight in (gate, up, down):\n"
            "        if weight.dtype not in {'fp16', 'bf16', 'fp32'} or (weight.strides or _contiguous_strides(weight.shape)) != _contiguous_strides(weight.shape):\n"
            "            raise ValueError('fused FFN requires canonical floating weights')\n"
+           "    bias = c.inputs.get('down_bias')\n"
+           "    if bias is not None and (bias.dtype != 'fp32' or bias.shape != down.shape[:1] or\n"
+           "                             bias.strides and bias.strides != _contiguous_strides(bias.shape)):\n"
+           "        raise ValueError('expected contiguous output bias')\n"
            "    base = _linear(_KernelBindingContext({'x': x, 'weight': gate}, c.outputs, c.attrs))\n"
            "    if base['a_col_stride'] != _constant_expression(1):\n"
            "        raise ValueError('fused FFN requires contiguous input channels')\n"
-           "    return {'rows': base['m'], 'input_width': base['k'], 'hidden_width': base['n'], 'output_width': down.shape[0], 'x_row_stride': base['a_row_stride'], 'x_storage_rows': base['a_storage_rows'], 'x_storage_columns': base['a_storage_columns'], 'x_dtype': base['a_dtype'], 'gate_dtype': base['b_dtype'], 'down_dtype': _DTYPE_IDS[down.dtype]}\n"
+           "    return {'rows': base['m'], 'input_width': base['k'], 'hidden_width': base['n'], 'output_width': down.shape[0], 'x_row_stride': base['a_row_stride'], 'x_storage_rows': base['a_storage_rows'], 'x_storage_columns': base['a_storage_columns'], 'x_dtype': base['a_dtype'], 'gate_dtype': base['b_dtype'], 'down_dtype': _DTYPE_IDS[down.dtype], 'biased': int(bias is not None)}\n"
            "def pattern(x: Tensor, gate: Tensor, up: Tensor, down: Tensor, *, up_bias=None, down_bias=None, gate_bias=None, activation=Silu) -> tuple[Tensor, ...]:\n"
            "    if gate is None or up_bias is not None or down_bias is not None or gate_bias is not None or activation is not Silu:\n"
            "        raise ValueError('fused FFN requires an unbiased SiLU gate')\n"
-           "    return (FFN(x, up=up, down=down, gate=gate, activation=activation),)\n";
+           "    return (FFN(x, up=up, down=down, gate=gate, activation=activation),)\n"
+           "def biased(x: Tensor, gate: Tensor, up: Tensor, down: Tensor, down_bias: Tensor):\n"
+           "    return (FFN(x, up=up, down=down, gate=gate, down_bias=down_bias),)\n"
+           "names = ('x', 'gate', 'up', 'down')\n"
+           "physical_inputs = (*names, 'down')\n"
+           "pattern_variants = {biased: (*names, 'down_bias')}\n";
 }
 
 REDWOOD_KERNEL const RedwoodParameterSchema *redwood_neon_dense_ffn_blas_parameters(void) {
-    static const size_t input_alignments[] = {1, 1, 1, 1};
+    static const size_t input_alignments[] = {1, 1, 1, 1, 1};
     static const size_t output_alignments[] = {1};
     static const RedwoodParameter fields[] = {
         {"rows", "size_t", offsetof(Parameters, rows), NULL},
@@ -2458,10 +2495,11 @@ REDWOOD_KERNEL const RedwoodParameterSchema *redwood_neon_dense_ffn_blas_paramet
         {"x_dtype", "uint32_t", offsetof(Parameters, x_dtype), NULL},
         {"gate_dtype", "uint32_t", offsetof(Parameters, gate_dtype), NULL},
         {"down_dtype", "uint32_t", offsetof(Parameters, down_dtype), NULL},
+        {"biased", "uint32_t", offsetof(Parameters, biased), NULL},
     };
     static const RedwoodParameterSchema schema = {
         sizeof(Parameters), REDWOOD_ALIGNOF(Parameters), sizeof(fields) / sizeof(fields[0]),
-        fields, 4, 1, requirements, can_alias, input_alignments, output_alignments, 64
+        fields, 5, 1, requirements, can_alias, input_alignments, output_alignments, 64
     };
     return &schema;
 }
