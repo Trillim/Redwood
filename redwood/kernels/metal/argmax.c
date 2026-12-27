@@ -9,7 +9,7 @@ enum { BLOCK = 512 };
 #include <metal_stdlib>
 using namespace metal;
 
-enum { INT32 = 5, BF16 = 10, FP32 = 11 };
+enum { INT32 = 5, INT64 = 7, BF16 = 10, FP32 = 11 };
 
 static float score(device const uchar *input, ulong index, uint dtype) {
     if (dtype == FP32) return ((device const float *)input)[index];
@@ -65,7 +65,24 @@ kernel void select_maximum(
     uint lane [[thread_index_in_simdgroup]]
 ) {
     uint selected;
-    if (p.blocks <= 1) {
+    if (p.input_dtype == INT32 || p.input_dtype == INT64) {
+        ulong base = ulong(row) * p.width;
+        long best = LONG_MIN;
+        selected = UINT_MAX;
+        for (uint i = lane; i < p.width; i += 32) {
+            long value = p.input_dtype == INT32 ? ((device const int *)source)[base + i]
+                                                 : ((device const long *)source)[base + i];
+            if (value > best || selected == UINT_MAX) {
+                best = value;
+                selected = i;
+            }
+        }
+        // Metal SIMD reductions operate on 32-bit values. Compare the signed high word first.
+        int high = int(best >> 32);
+        bool leading = high == simd_max(high);
+        uint low = simd_max(leading ? uint(best) : 0u);
+        selected = simd_min(leading && uint(best) == low ? selected : UINT_MAX);
+    } else if (p.blocks <= 1) {
         selected = best_block(source, row, 0, lane, p).y & 0x7fffffffu;
     } else {
         device const uint2 *partials = ((device const uint2 *)source) + ulong(row) * p.blocks;
@@ -110,10 +127,15 @@ typedef struct {
     uint32_t input_dtype, output_dtype;
 } Parameters;
 
+static size_t blocks(const Parameters *p) {
+    return redwood_float(p->input_dtype) ? (p->width + BLOCK - 1) / BLOCK : 1;
+}
+
 static RedwoodStatus requirements(const void *parameters, size_t *inputs,
                                   size_t *outputs, size_t *scratch) {
     const Parameters *p = parameters;
-    if (!redwood_float(p->input_dtype) || (p->output_dtype != REDWOOD_INT32 &&
+    if ((!redwood_float(p->input_dtype) && p->input_dtype != REDWOOD_INT32 &&
+         p->input_dtype != REDWOOD_INT64) || (p->output_dtype != REDWOOD_INT32 &&
         p->output_dtype != REDWOOD_INT64) || p->width > INT32_MAX ||
         p->rows > UINT32_MAX / 32 ||
         (p->width && p->rows > SIZE_MAX / p->width / redwood_itemsize(p->input_dtype))) {
@@ -121,7 +143,7 @@ static RedwoodStatus requirements(const void *parameters, size_t *inputs,
     }
     inputs[0] = p->rows * p->width * redwood_itemsize(p->input_dtype);
     outputs[0] = p->rows * redwood_itemsize(p->output_dtype);
-    *scratch = p->width > BLOCK ? p->rows * ((p->width + BLOCK - 1) / BLOCK) * 8 : 0;
+    *scratch = blocks(p) > 1 ? p->rows * blocks(p) * 8 : 0;
     return REDWOOD_OK;
 }
 
@@ -131,7 +153,7 @@ REDWOOD_KERNEL RedwoodStatus redwood_metal_argmax(
 ) {
     const Parameters *p = parameters;
     const ArgmaxLayout layout = {
-        p->width, (p->width + BLOCK - 1) / BLOCK, p->input_dtype, p->output_dtype
+        p->width, blocks(p), p->input_dtype, p->output_dtype
     };
     const void *source = p->width ? inputs[0] : outputs[0];
     if (layout.blocks > 1) {
@@ -161,8 +183,8 @@ REDWOOD_KERNEL const char *redwood_metal_argmax_rdl(void) {
            "    x, out = context.inputs['x'], context.outputs[0]\n"
            "    if not x.shape or context.attrs.get('axis', -1) not in (-1, len(x.shape) - 1):\n"
            "        raise ValueError('Argmax requires the final axis')\n"
-           "    if x.dtype not in ('fp16','bf16','fp32') or out.dtype not in ('int32','int64'):\n"
-           "        raise ValueError('Argmax requires floating scores and integer indices')\n"
+           "    if x.dtype not in ('fp16','bf16','fp32','int32','int64') or out.dtype not in ('int32','int64'):\n"
+           "        raise ValueError('Argmax requires floating or signed INT32/INT64 scores and integer indices')\n"
            "    if x.strides and x.strides != _contiguous_strides(x.shape):\n"
            "        raise ValueError('Argmax requires contiguous rows')\n"
            "    return dict(rows=_product(x.shape[:-1]), width=x.shape[-1],\n"

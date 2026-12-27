@@ -3,7 +3,7 @@
 #include <math.h>
 
 typedef struct {
-    size_t rows, width, k;
+    size_t rows, width, k, normalize;
 } Parameters;
 
 typedef struct {
@@ -65,6 +65,28 @@ static RedwoodStatus compute(void *opaque, size_t row, size_t worker) {
     return REDWOOD_OK;
 }
 
+static RedwoodStatus route(void *opaque, size_t row, size_t worker) {
+    RedwoodStatus status = compute(opaque, row, worker);
+    if (status != REDWOOD_OK) return status;
+    const Task *t = opaque;
+    size_t k = t->p->k;
+    float *scores = (float *)t->out[0] + row * k;
+    float maximum = scores[0];
+    for (size_t j = 1; j < k; ++j) {
+        maximum = maximum >= scores[j] ? maximum : scores[j];
+    }
+    if (maximum == -INFINITY) maximum = 0;
+    float sum = 0;
+    for (size_t j = 0; j < k; ++j) {
+        scores[j] = expf(scores[j] - maximum);
+        sum += scores[j];
+    }
+    if (sum > 0) {
+        for (size_t j = 0; j < k; ++j) scores[j] /= sum;
+    }
+    return REDWOOD_OK;
+}
+
 REDWOOD_KERNEL RedwoodStatus redwood_neon_topk_rows_fp32(void *const *outputs, const void *const *inputs,
                                                          void *scratch, const void *parameters,
                                                          const RedwoodKernelContext *context) {
@@ -74,11 +96,11 @@ REDWOOD_KERNEL RedwoodStatus redwood_neon_topk_rows_fp32(void *const *outputs, c
     }
     Task task = {outputs, inputs, parameters, context};
     const RedwoodThreadPool *pool = context->thread_pool;
-    return pool->run(pool->context, task.p->rows, compute, &task);
+    return pool->run(pool->context, task.p->rows, task.p->normalize ? route : compute, &task);
 }
 
 REDWOOD_KERNEL const char *redwood_neon_topk_rows_fp32_rdl(void) {
-    return "from redwood.rdl import Tensor, TopK\n"
+    return "from redwood.rdl import Construct, Softmax, Tensor, TopK\n"
            "from redwood.compiler.kernels.bindings import _contiguous_strides\n"
            "\n"
            "\n"
@@ -86,8 +108,16 @@ REDWOOD_KERNEL const char *redwood_neon_topk_rows_fp32_rdl(void) {
            "    return TopK(x, k=k, rank=rank)\n"
            "\n"
            "\n"
+           "@Construct\n"
+           "def route(logits: Tensor, *, k: int, rank: int) -> tuple[Tensor, ...]:\n"
+           "    scores, indices = TopK(logits, k=k, rank=rank)\n"
+           "    return Softmax(scores), indices\n"
+           "def routing(logits: Tensor, *, k: int, rank: int) -> tuple[Tensor, ...]:\n"
+           "    return route(logits, k=k, rank=rank)\n"
+           "pattern_variants = {routing: ('logits',)}\n"
            "def bind(ctx):\n"
-           "    x = ctx.inputs['x']\n"
+           "    normalize = 'logits' in ctx.inputs\n"
+           "    x = ctx.inputs['logits' if normalize else 'x']\n"
            "    if (\n"
            "        len(x.shape) != 2\n"
            "        or x.dtype != 'fp32'\n"
@@ -104,7 +134,10 @@ REDWOOD_KERNEL const char *redwood_neon_topk_rows_fp32_rdl(void) {
            "        raise ValueError('row too long or invalid indices')\n"
            "    if ctx.outputs[0].shape[-1].value not in range(1, 129):\n"
            "        raise ValueError('supports k from 1 to 128')\n"
-           "    return dict(rows=x.shape[0], width=x.shape[1], k=ctx.outputs[0].shape[-1])\n";
+           "    k = ctx.outputs[0].shape[-1]\n"
+           "    if normalize and (x.maximum_shape[1] > 512 or k.value > 32):\n"
+           "        raise ValueError('routing requires up to 512 candidates and 32 winners')\n"
+           "    return dict(rows=x.shape[0], width=x.shape[1], k=k, normalize=int(normalize))\n";
 }
 
 REDWOOD_KERNEL const RedwoodParameterSchema *redwood_neon_topk_rows_fp32_parameters(void) {
@@ -112,10 +145,11 @@ REDWOOD_KERNEL const RedwoodParameterSchema *redwood_neon_topk_rows_fp32_paramet
         {"rows", "size_t", offsetof(Parameters, rows), NULL},
         {"width", "size_t", offsetof(Parameters, width), NULL},
         {"k", "size_t", offsetof(Parameters, k), NULL},
+        {"normalize", "size_t", offsetof(Parameters, normalize), NULL},
     };
     static const size_t inputs[] = {4}, outputs[] = {4, 8};
     static const RedwoodParameterSchema schema = {
-        sizeof(Parameters), REDWOOD_ALIGNOF(Parameters), 3, fields, 1, 2, requirements, NULL, inputs, outputs, 1};
+        sizeof(Parameters), REDWOOD_ALIGNOF(Parameters), 4, fields, 1, 2, requirements, NULL, inputs, outputs, 1};
     return &schema;
 }
 

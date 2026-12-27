@@ -204,6 +204,8 @@ kernel void project_matrix(
 
 template [[host_name("project_matrix")]] kernel decltype(project_matrix<false>) project_matrix<false>;
 template [[host_name("project_aligned")]] kernel decltype(project_matrix<true>) project_matrix<true>;
+template [[host_name("project_fp16")]] kernel decltype(project_matrix<false, half, half>) project_matrix<false, half, half>;
+template [[host_name("project_fp16_small")]] kernel decltype(project_matrix<false, half, half, 32>) project_matrix<false, half, half, 32>;
 template [[host_name("project_bf16")]] kernel decltype(project_matrix<true, bfloat, bfloat>) project_matrix<true, bfloat, bfloat>;
 template [[host_name("project_wide")]]
 kernel decltype(project_matrix<true, bfloat, bfloat, 64, 64>) project_matrix<true, bfloat, bfloat, 64, 64>;
@@ -328,6 +330,12 @@ REDWOOD_KERNEL RedwoodStatus redwood_metal_linear_bias_bf16(
             entry = small ? "project_half_small" : "project_half_weight";
             if (p->gelu) entry = small ? "project_half_gelu_small" : "project_half_gelu";
         }
+        return REDWOOD_METAL_DISPATCH(context, redwood_metal_linear_bias_bf16, entry, bindings, grid);
+    }
+    if (contiguous_k && p->a_dtype == REDWOOD_FP16 && p->b_dtype == REDWOOD_FP16 && p->k % 32 == 0) {
+        bool small = grid.threads[0] * grid.threads[1] <= 1024 * 128;
+        if (small) grid.threads[1] = (p->m + 31) / 32;
+        const char *entry = small ? "project_fp16_small" : "project_fp16";
         return REDWOOD_METAL_DISPATCH(context, redwood_metal_linear_bias_bf16, entry, bindings, grid);
     }
     if (contiguous_k && p->a_dtype != REDWOOD_FP16 && p->b_dtype == REDWOOD_BF16 && p->k % 32 == 0) {

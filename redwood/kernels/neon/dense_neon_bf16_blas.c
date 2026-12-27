@@ -1936,7 +1936,7 @@ static RedwoodStatus try_wide_bf16(const Task *task, float *scratch, bool *handl
     const RedwoodBlas *blas = redwood_blas(task->context);
     if (compact_bf16(p) && blas->matmul && blas->matmul_workspace) {
         /* The unused FP32 weight buffer provides workspace for a direct BF16 product. */
-        size_t lanes = p->n / (p->n >= 2048 ? 128 : 256);
+        size_t lanes = p->n / (p->n >= 2048 ? 128 : 64);
         if (lanes > pool->worker_count) {
             lanes = pool->worker_count;
         }

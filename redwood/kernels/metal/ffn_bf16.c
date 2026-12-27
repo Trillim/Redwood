@@ -1,6 +1,6 @@
 typedef struct {
     unsigned int rows, width, columns;
-    unsigned int bf16, gated, gelu, output_bf16, residual;
+    unsigned int bf16, gated, gelu, output_bf16, residual, biased;
 } Projection;
 
 #if defined(__METAL_VERSION__)
@@ -22,7 +22,7 @@ static inline float rounded(float x) {
 }
 
 template<bool bf16>
-static inline float activate(float up, float gate, uint gelu) {
+static inline float activate(float up, float gate, uint gelu, uint biased) {
     // The activation rounds in the projection dtype up to the mixed-precision sigmoid.
     up = rounded<bf16>(up);
     gate = rounded<bf16>(gate);
@@ -34,6 +34,11 @@ static inline float activate(float up, float gate, uint gelu) {
     }
     float e = rounded<bf16>(exp(-abs(t)));
     float denom = rounded<bf16>(1 + e);
+    // Match the separate SiLU kernel when folding the biased projection.
+    if (biased) {
+        float quotient = precise::divide(t >= 0 ? 1.0f : e, denom);
+        return (gate * (t >= 0 ? quotient : rounded<bf16>(quotient))) * up;
+    }
     float sigmoid = t >= 0 ? 1 / denom : rounded<bf16>(e / denom);
     float value = gelu ? rounded<bf16>(gate * 0.5f) * ((sigmoid * 2 - 1) + 1) : gate * sigmoid;
     return up * value;
@@ -47,8 +52,13 @@ static inline float4 read4(device const uchar *data, size_t i) {
 }
 
 static inline void write_value(
-    device uchar *out, size_t i, float value, device const uchar *gate, constant Projection &p
+    device uchar *out, size_t i, uint col, float value, device const uchar *gate,
+    device const uchar *bias, constant Projection &p
 ) {
+    if (p.biased && !p.gated) {
+        value += p.bf16 ? float(reinterpret_cast<device const bfloat *>(bias)[col])
+                        : reinterpret_cast<device const float *>(bias)[col];
+    }
     if (p.residual) {
         // The down projection reuses the gate binding and rounds before the residual add.
         float residual = p.output_bf16
@@ -63,7 +73,7 @@ static inline void write_value(
 template<uint rows, bool bf16, bool gated>
 static inline void vector_projection(
     device const uchar *x, device const uchar *weight, device const uchar *gate,
-    device uchar *out, constant Projection &p, uint col, uint tid,
+    device const uchar *bias, device uchar *out, constant Projection &p, uint col, uint tid,
     uint threads, threadgroup float2 *partial
 ) {
     uint vectors = p.width / 4;
@@ -93,8 +103,8 @@ static inline void vector_projection(
         float up = simd_sum(sub.x);
         float gate_sum = gated ? simd_sum(sub.y) : 0;
         if (tid == 0) {
-            float value = gated ? activate<bf16>(up, gate_sum, p.gelu) : up;
-            write_value(out, size_t(r) * p.columns + col, value, gate, p);
+            float value = gated ? activate<bf16>(up, gate_sum, p.gelu, p.biased) : up;
+            write_value(out, size_t(r) * p.columns + col, col, value, gate, bias, p);
         }
     }
 }
@@ -103,16 +113,16 @@ template<uint rows>
 kernel void ffn_vector(
     device const uchar *x [[buffer(0)]], device const uchar *weight [[buffer(1)]],
     device const uchar *gate [[buffer(2)]], device uchar *out [[buffer(3)]],
-    constant Projection &p [[buffer(4)]], uint col [[threadgroup_position_in_grid]],
+    device const uchar *bias [[buffer(4)]], constant Projection &p [[buffer(5)]], uint col [[threadgroup_position_in_grid]],
     uint tid [[thread_index_in_threadgroup]], uint threads [[threads_per_threadgroup]]
 ) {
     threadgroup float2 partial[16 * rows];
     if (p.bf16) {
-        if (p.gated) vector_projection<rows, true, true>(x, weight, gate, out, p, col, tid, threads, partial);
-        else vector_projection<rows, true, false>(x, weight, gate, out, p, col, tid, threads, partial);
+        if (p.gated) vector_projection<rows, true, true>(x, weight, gate, bias, out, p, col, tid, threads, partial);
+        else vector_projection<rows, true, false>(x, weight, gate, bias, out, p, col, tid, threads, partial);
     } else {
-        if (p.gated) vector_projection<rows, false, true>(x, weight, gate, out, p, col, tid, threads, partial);
-        else vector_projection<rows, false, false>(x, weight, gate, out, p, col, tid, threads, partial);
+        if (p.gated) vector_projection<rows, false, true>(x, weight, gate, bias, out, p, col, tid, threads, partial);
+        else vector_projection<rows, false, false>(x, weight, gate, bias, out, p, col, tid, threads, partial);
     }
 }
 
@@ -140,7 +150,7 @@ template<bool bf16, bool gated, bool full = false, uint tile = 64>
 kernel void ffn_matrix(
     device const uchar *x [[buffer(0)]], device const uchar *weight [[buffer(1)]],
     device const uchar *gate [[buffer(2)]], device uchar *out [[buffer(3)]],
-    constant Projection &p [[buffer(4)]], uint2 group [[threadgroup_position_in_grid]],
+    device const uchar *bias [[buffer(4)]], constant Projection &p [[buffer(5)]], uint2 group [[threadgroup_position_in_grid]],
     uint tid [[thread_index_in_threadgroup]], uint simd [[simdgroup_index_in_threadgroup]],
     uint lane [[thread_index_in_simdgroup]]
 ) {
@@ -214,9 +224,9 @@ kernel void ffn_matrix(
                 size_t index = size_t(y) * p.columns + z + l;
                 if (gated) {
                     reinterpret_cast<device float *>(out)[index] =
-                        activate<bf16>(value, sum[i][j + fragments / 2].thread_elements()[l], p.gelu);
+                        activate<bf16>(value, sum[i][j + fragments / 2].thread_elements()[l], p.gelu, p.biased);
                 } else {
-                    write_value(out, index, value, gate, p);
+                    write_value(out, index, z + l, value, gate, bias, p);
                 }
             }
         }
@@ -241,7 +251,7 @@ REDWOOD_METAL_LIBRARY(redwood_metal_ffn_bf16);
 
 typedef struct {
     size_t rows, width, hidden, columns;
-    uint32_t dtype, output_dtype, gelu, residual;
+    uint32_t dtype, output_dtype, gelu, residual, biased;
 } Parameters;
 
 static RedwoodStatus requirements(
@@ -262,15 +272,17 @@ static RedwoodStatus requirements(
     }
     inputs[2] = inputs[1];
     inputs[4] = p->residual ? outputs[0] : inputs[0];
+    inputs[5] = inputs[0];
+    if (p->biased && !redwood_packed_payload_size(1, p->columns, p->dtype, inputs + 5)) return REDWOOD_ERROR;
     return REDWOOD_OK;
 }
 
 static RedwoodStatus project(
     const RedwoodKernelContext *context, const void *x, const void *weight,
-    const void *gate, void *out, Projection p
+    const void *gate, const void *bias, void *out, Projection p
 ) {
     const RedwoodMetalBinding bindings[] = {
-        {x, 0}, {weight, 0}, {gate, 0}, {out, 0}, {&p, sizeof(p)}
+        {x, 0}, {weight, 0}, {gate, 0}, {out, 0}, {bias, 0}, {&p, sizeof(p)}
     };
     if (p.rows <= 4) {
         size_t threads = p.width < 2048 ? 64 : p.width < 4096 ? 128 : 256;
@@ -303,20 +315,20 @@ REDWOOD_KERNEL RedwoodStatus redwood_metal_ffn_bf16(
 ) {
     const Parameters *p = parameters;
     if (!p->rows) return REDWOOD_OK;
-    Projection up = {p->rows, p->width, p->hidden, p->dtype == REDWOOD_BF16, 1, p->gelu, 0, 0};
-    RedwoodStatus status = project(context, inputs[0], inputs[1], inputs[2], scratch, up);
+    Projection up = {p->rows, p->width, p->hidden, p->dtype == REDWOOD_BF16, 1, p->gelu, 0, 0, p->biased};
+    RedwoodStatus status = project(context, inputs[0], inputs[1], inputs[2], inputs[0], scratch, up);
     if (status != REDWOOD_OK) return status;
     Projection down = {
-        p->rows, p->hidden, p->columns, up.bf16, 0, 0, p->output_dtype == REDWOOD_BF16, p->residual
+        p->rows, p->hidden, p->columns, up.bf16, 0, 0, p->output_dtype == REDWOOD_BF16, p->residual, p->biased
     };
-    return project(context, scratch, inputs[3], inputs[4], outputs[0], down);
+    return project(context, scratch, inputs[3], inputs[4], inputs[5], outputs[0], down);
 }
 
 REDWOOD_KERNEL const char *redwood_metal_ffn_bf16_rdl(void) {
     return "from redwood.rdl import Add, Cast, FFN, Gelu, Silu, Tensor\n"
            "from redwood.compiler.kernels.bindings import _contiguous_strides, _product, _DTYPE_IDS\n"
            "operands = ('x', 'up', 'gate', 'down')\n"
-           "physical_inputs = (*operands, 'x')\n"
+           "physical_inputs = (*operands, 'x', 'x')\n"
            "def pattern(x: Tensor, up: Tensor, gate: Tensor, down: Tensor, *, activation,\n"
            "            gate_bias=None, up_bias=None, down_bias=None, dtype=None) -> tuple[Tensor, ...]:\n"
            "    if gate is None or any(b is not None for b in (gate_bias, up_bias, down_bias)):\n"
@@ -328,9 +340,19 @@ REDWOOD_KERNEL const char *redwood_metal_ffn_bf16_rdl(void) {
            "                  *, activation) -> tuple[Tensor, ...]:\n"
            "    y, = pattern(x, up, gate, down, activation=activation, dtype='bf16')\n"
            "    return (Add(residual, y),)\n"
-           "pattern_variants = {with_residual: (*operands, 'residual')}\n"
+           "def biased(x: Tensor, up: Tensor, gate: Tensor, down: Tensor, down_bias: Tensor, *, dtype=None):\n"
+           "    y = FFN(x, up=up, gate=gate, down=down, down_bias=down_bias)\n"
+           "    return (Cast(y, dtype) if dtype else y,)\n"
+           "def biased_residual(x: Tensor, up: Tensor, gate: Tensor, down: Tensor, down_bias: Tensor, residual: Tensor):\n"
+           "    return (Add(residual, biased(x, up, gate, down, down_bias, dtype='bf16')[0]),)\n"
+           "pattern_variants = {with_residual: (*operands, 'residual', 'x'),\n"
+           "                    biased: (*operands, 'x', 'down_bias'),\n"
+           "                    biased_residual: (*operands, 'residual', 'down_bias')}\n"
            "def bind(c):\n"
            "    x, up, gate, down = (c.inputs[name] for name in operands)\n"
+           "    bias = c.inputs.get('down_bias')\n"
+           "    if bias is not None and (bias.dtype != x.dtype or bias.shape != down.shape[:1]):\n"
+           "        raise ValueError('requires a dense channel bias')\n"
            "    residual = c.inputs.get('residual')\n"
            "    y = c.outputs[0]\n"
            "    if residual is not None and (residual.dtype != y.dtype or residual.shape != x.shape[:-1] + down.shape[:1]):\n"
@@ -349,7 +371,8 @@ REDWOOD_KERNEL const char *redwood_metal_ffn_bf16_rdl(void) {
            "        raise ValueError('requires vector-aligned projection widths')\n"
            "    return dict(rows=_product(x.shape[:-1]), width=width, hidden=hidden, columns=down.shape[0],\n"
            "                dtype=_DTYPE_IDS[x.dtype], output_dtype=_DTYPE_IDS[y.dtype],\n"
-           "                gelu=int(c.attrs['activation'] is not Silu), residual=int(residual is not None))\n";
+           "                gelu=int(c.attrs.get('activation', Silu) is not Silu),\n"
+           "                residual=int(residual is not None), biased=int(bias is not None))\n";
 }
 
 REDWOOD_KERNEL const RedwoodParameterSchema *redwood_metal_ffn_bf16_parameters(void) {
@@ -361,12 +384,13 @@ REDWOOD_KERNEL const RedwoodParameterSchema *redwood_metal_ffn_bf16_parameters(v
         {"dtype", "uint32_t", offsetof(Parameters, dtype), NULL},
         {"output_dtype", "uint32_t", offsetof(Parameters, output_dtype), NULL},
         {"gelu", "uint32_t", offsetof(Parameters, gelu), NULL},
-        {"residual", "uint32_t", offsetof(Parameters, residual), NULL}
+        {"residual", "uint32_t", offsetof(Parameters, residual), NULL},
+        {"biased", "uint32_t", offsetof(Parameters, biased), NULL}
     };
-    static const size_t inputs[] = {2, 2, 2, 2, 2}, outputs[] = {2};
+    static const size_t inputs[] = {2, 2, 2, 2, 2, 2}, outputs[] = {2};
     static const RedwoodParameterSchema schema = {
         sizeof(Parameters), REDWOOD_ALIGNOF(Parameters), sizeof(fields) / sizeof(fields[0]),
-        fields, 5, 1, requirements, NULL, inputs, outputs, 4
+        fields, 6, 1, requirements, NULL, inputs, outputs, 4
     };
     return &schema;
 }

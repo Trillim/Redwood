@@ -13,6 +13,7 @@ typedef struct {
     unsigned int norm_dtype;
     unsigned int gate_dtype;
     unsigned int cast_dtype;
+    unsigned int sigmoid;
     float eps;
     float weight_offset;
 } Parameters;
@@ -36,13 +37,13 @@ static inline float rounded(float x, uint dtype) {
     return as_type<float>(result & 0xffff0000u);
 }
 
-static inline float silu(float x, uint dtype) {
+static inline float sigmoid(float x, uint dtype) {
     float e = rounded(exp(-abs(x)), dtype);
     float denominator = rounded(e + 1.0f, dtype);
-    return x * (x >= 0.0f ? 1.0f / denominator : rounded(e / denominator, dtype));
+    return x >= 0.0f ? 1.0f / denominator : rounded(e / denominator, dtype);
 }
 
-template<bool mixed = false, typename Index = size_t>
+template<uint norm = 0, typename Index = size_t>
 kernel void normalize_and_gate(
     device const ushort *input [[buffer(0)]],
     device const ushort *weight [[buffer(1)]],
@@ -55,7 +56,7 @@ kernel void normalize_and_gate(
     Index start = pos.y * Index(p.width);
     float sum = 0.0f;
     for (Index i = pos.x; i < p.width; i += group_size.x) {
-        float x = rounded(load(input, start + i, mixed ? FP32 : p.input_dtype), mixed ? BF16 : p.cast_dtype);
+        float x = rounded(load(input, start + i, norm ? FP32 : p.input_dtype), norm ? norm : p.cast_dtype);
         sum += x * x;
     }
     sum = simd_sum(sum);
@@ -69,16 +70,18 @@ kernel void normalize_and_gate(
     }
     float denominator = sqrt(sum / float(p.width) + p.eps);
     for (Index i = pos.x; i < p.width; i += group_size.x) {
-        float x = rounded(load(input, start + i, mixed ? FP32 : p.input_dtype), mixed ? BF16 : p.cast_dtype);
-        float w = load(weight, i, mixed ? FP32 : p.weight_dtype) + p.weight_offset;
-        float normalized = rounded((x / denominator) * w, mixed ? BF16 : p.norm_dtype);
-        float g = load(gate, start + i, mixed ? BF16 : p.gate_dtype);
-        output[start + i] = normalized * silu(g, mixed ? BF16 : p.gate_dtype);
+        float x = rounded(load(input, start + i, norm ? FP32 : p.input_dtype), norm ? norm : p.cast_dtype);
+        float w = load(weight, i, norm ? FP32 : p.weight_dtype) + p.weight_offset;
+        float normalized = rounded((x / denominator) * w, norm ? norm : p.norm_dtype);
+        float g = load(gate, start + i, norm ? norm : p.gate_dtype);
+        float scale = sigmoid(g, norm ? norm : p.gate_dtype);
+        output[start + i] = normalized * (p.sigmoid ? scale : g * scale);
     }
 }
 
 template [[host_name("normalize_and_gate")]] kernel decltype(normalize_and_gate<>) normalize_and_gate<>;
-template [[host_name("mixed_gate")]] kernel decltype(normalize_and_gate<true, uint>) normalize_and_gate<true, uint>;
+template [[host_name("float_gate")]] kernel decltype(normalize_and_gate<FP32, uint>) normalize_and_gate<FP32, uint>;
+template [[host_name("mixed_gate")]] kernel decltype(normalize_and_gate<BF16, uint>) normalize_and_gate<BF16, uint>;
 
 #else
 
@@ -92,7 +95,7 @@ static RedwoodStatus requirements(
         p->rows > SIZE_MAX / sizeof(float) / p->width ||
         !isfinite(p->eps) || p->eps < 0.0f ||
         !redwood_float(p->input_dtype) || !redwood_float(p->weight_dtype) ||
-        !redwood_float(p->cast_dtype) ||
+        !redwood_float(p->cast_dtype) || p->sigmoid > 1 ||
         !redwood_float(p->norm_dtype) || !redwood_float(p->gate_dtype)) {
         return REDWOOD_ERROR;
     }
@@ -122,25 +125,33 @@ REDWOOD_KERNEL RedwoodStatus redwood_metal_rmsnorm_silu(
     };
     size_t threads = p->width <= 256 ? 32 : p->width <= 1024 ? 128 : 256;
     const RedwoodMetalGrid grid = {{threads, p->rows, 1}, {threads, threads == 32 ? 4 : 1, 1}};
-    bool mixed = p->input_dtype == REDWOOD_FP32 && p->weight_dtype == REDWOOD_FP32 &&
-        p->cast_dtype == REDWOOD_BF16 && p->norm_dtype == REDWOOD_BF16 && p->gate_dtype == REDWOOD_BF16 &&
-        p->width <= UINT32_MAX - threads && p->rows <= UINT32_MAX / p->width;
-    const char *entry = mixed ? "mixed_gate" : "normalize_and_gate";
+    const char *entry = "normalize_and_gate";
+    if (p->input_dtype == REDWOOD_FP32 && p->weight_dtype == REDWOOD_FP32 &&
+        p->cast_dtype == p->norm_dtype && p->gate_dtype == p->norm_dtype &&
+        p->width <= UINT32_MAX - threads && p->rows <= UINT32_MAX / p->width) {
+        if (p->norm_dtype == REDWOOD_BF16) entry = "mixed_gate";
+        if (p->norm_dtype == REDWOOD_FP32) entry = "float_gate";
+    }
     return REDWOOD_METAL_DISPATCH(context, redwood_metal_rmsnorm_silu, entry, bindings, grid);
 }
 
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Woverlength-strings"
 REDWOOD_KERNEL const char *redwood_metal_rmsnorm_silu_rdl(void) {
-    return "from redwood.rdl import Add, Cast, Div, DType, Mean, Mul, RMSNorm, Silu, Sqrt, Tensor\n"
+    return "from redwood.rdl import Add, Cast, Div, DType, Mean, Mul, Reshape, RMSNorm, Sigmoid, Silu, Sqrt, Tensor\n"
            "from redwood.compiler.kernels.bindings import _contiguous_strides, _DTYPE_IDS, _product\n"
            "physical_inputs = ('x', 'weight', 'gate')\n"
            "def bind(c):\n"
            "    cast = 'source' in c.inputs\n"
            "    x = c.inputs['source' if cast else 'x']\n"
-           "    w, g = c.inputs['weight'], c.inputs['gate']\n"
-           "    dtype = c.attrs['dtype'] or 'fp32'\n"
+           "    sigmoid = 'sigmoid_gate' in c.inputs\n"
+           "    w, g = c.inputs['weight'], c.inputs['sigmoid_gate' if sigmoid else 'gate']\n"
+           "    dtype = c.attrs.get('dtype') or 'fp32'\n"
            "    if cast and (x.dtype != 'fp32' or dtype not in ('bf16', 'fp16')):\n"
            "        raise ValueError('gated RMSNorm fuses FP32 input casts to BF16 or FP16')\n"
-           "    if not x.shape or w.shape != x.shape[-1:] or g.shape != x.shape or c.outputs[0].shape != x.shape:\n"
+           "    if not x.shape or w.shape != x.shape[-1:] or g.shape != c.outputs[0].shape:\n"
+           "        raise ValueError('gated RMSNorm requires channel weights and an unbroadcast gate')\n"
+           "    if g.shape != x.shape and (not sigmoid or _product(x.shape) != _product(g.shape)):\n"
            "        raise ValueError('gated RMSNorm requires matching rows and a channel vector')\n"
            "    if dtype not in ('fp16', 'bf16', 'fp32') or c.outputs[0].dtype != 'fp32':\n"
            "        raise ValueError('gated RMSNorm requires a floating norm and FP32 output')\n"
@@ -150,7 +161,7 @@ REDWOOD_KERNEL const char *redwood_metal_rmsnorm_silu_rdl(void) {
            "    return dict(rows=_product(x.shape[:-1]), width=x.shape[-1], input_dtype=_DTYPE_IDS[x.dtype],\n"
            "                cast_dtype=_DTYPE_IDS[dtype if cast else 'fp32'],\n"
            "                weight_dtype=_DTYPE_IDS[w.dtype], norm_dtype=_DTYPE_IDS[dtype], gate_dtype=_DTYPE_IDS[g.dtype],\n"
-           "                eps=float(c.attrs['eps']), weight_offset=float(c.attrs['weight_offset']))\n"
+           "                sigmoid=int(sigmoid), eps=float(c.attrs.get('eps', 1e-6)), weight_offset=float(c.attrs.get('weight_offset', 0.0)))\n"
            "def pattern(x: Tensor, weight: Tensor, gate: Tensor, *, eps: float, weight_offset: float = 0.0,\n"
            "            dtype: DType | None = None) -> tuple[Tensor, ...]:\n"
            "    y = RMSNorm(x, weight=weight, eps=eps, weight_offset=weight_offset, dtype=dtype)\n"
@@ -163,8 +174,18 @@ REDWOOD_KERNEL const char *redwood_metal_rmsnorm_silu_rdl(void) {
            "    norm = Div(Cast(x, 'fp32'), Sqrt(Add(ms, eps)))\n"
            "    y = Cast(Mul(norm, Add(weight, weight_offset)), dtype)\n"
            "    return (Mul(Cast(y, 'fp32'), Silu(gate)),)\n"
-           "pattern_variants = {with_cast: ('source', 'weight', 'gate')}\n";
+           "def gated(x: Tensor, weight: Tensor, sigmoid_gate: Tensor, *, eps: float, weight_offset: float = 0.0,\n"
+           "          dtype: DType | None = None) -> tuple[Tensor, ...]:\n"
+           "    y = RMSNorm(x, weight=weight, eps=eps, weight_offset=weight_offset, dtype=dtype)\n"
+           "    return (Mul(y, Sigmoid(sigmoid_gate)),)\n"
+           "def merged(x: Tensor, weight: Tensor, sigmoid_gate: Tensor, *, shape: tuple) -> tuple[Tensor, ...]:\n"
+           "    y = Reshape(RMSNorm(x, weight=weight), shape)\n"
+           "    return (Mul(y, Sigmoid(sigmoid_gate)),)\n"
+           "operands = ('x', 'weight', 'sigmoid_gate')\n"
+           "pattern_variants = {with_cast: ('source', 'weight', 'gate'), gated: operands, merged: operands}\n";
 }
+
+#pragma clang diagnostic pop
 
 REDWOOD_KERNEL const RedwoodParameterSchema *redwood_metal_rmsnorm_silu_parameters(void) {
     static const RedwoodParameter fields[] = {
@@ -175,6 +196,7 @@ REDWOOD_KERNEL const RedwoodParameterSchema *redwood_metal_rmsnorm_silu_paramete
         {"norm_dtype", "uint32_t", offsetof(Parameters, norm_dtype), NULL},
         {"gate_dtype", "uint32_t", offsetof(Parameters, gate_dtype), NULL},
         {"cast_dtype", "uint32_t", offsetof(Parameters, cast_dtype), NULL},
+        {"sigmoid", "uint32_t", offsetof(Parameters, sigmoid), NULL},
         {"eps", "float", offsetof(Parameters, eps), NULL},
         {"weight_offset", "float", offsetof(Parameters, weight_offset), NULL}
     };

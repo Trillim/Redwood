@@ -104,11 +104,15 @@ static inline void decode(
     uint first_head = kv * ratio + first;
     size_t query = size_t(group.z) * p.q_token + size_t(first_head) * p.q_head;
     uint2 limits = bounds(p, group.z);
-    // Interleave four-key tiles so neighboring groups read adjacent cache entries.
-    constexpr uint batch = 4;
-    uint begin = limits.x + group.y * batch, end = limits.y;
-    constexpr uint vectors = (width + 127) / 128;
-    uint channel = lane * 4 % width;
+    // On 64-wide BF16 heads each eight-lane group reduces a different
+    // key tile. Merge their online softmax states once after the loop.
+    constexpr bool quartered = width == 64 && dtype == BF16;
+    constexpr uint slices = quartered ? 4 : 1, batch = quartered ? 2 : 4;
+    constexpr uint stride = quartered ? 32 : 128;
+    constexpr uint vectors = (width + stride - 1) / stride;
+    uint slice = quartered ? lane / 8 : 0;
+    uint channel = lane * 4 % min(width, stride);
+    uint begin = limits.x + (group.y * slices + slice) * batch, end = limits.y;
     float4 queries[rows][vectors], acc[rows][vectors] = {};
     float high[rows], mass[rows] = {};
     #pragma unroll
@@ -116,12 +120,12 @@ static inline void decode(
         high[h] = -INFINITY;
         #pragma unroll
         for (uint i = 0; i < vectors; ++i) {
-            size_t index = query + size_t(h) * p.q_head + channel + i * 128;
-            queries[h][i] = lane * 4 < width && first + h < ratio ? read_four(q, index, p.q_dtype) : float4(0);
+            size_t index = query + size_t(h) * p.q_head + channel + i * stride;
+            queries[h][i] = (quartered || lane * 4 < width) && first + h < ratio ? read_four(q, index, p.q_dtype) : float4(0);
         }
     }
-    // Renormalize once per four keys, excluding the tail from the softmax.
-    for (uint token = begin; token < end; token += batch * blocks) {
+    // Renormalize once per tile, excluding the tail from the softmax.
+    for (uint token = begin; token < end; token += batch * blocks * slices) {
         float scores[rows][batch], next[rows], pivot[rows];
         #pragma unroll
         for (uint h = 0; h < rows; ++h) next[h] = high[h];
@@ -131,14 +135,21 @@ static inline void decode(
             float4 keys[vectors];
             #pragma unroll
             for (uint i = 0; i < vectors; ++i) {
-                keys[i] = read_four(k, key + i * 128, dtype ? dtype : p.k_dtype);
+                keys[i] = read_four(k, key + i * stride, dtype ? dtype : p.k_dtype);
             }
             #pragma unroll
             for (uint h = 0; h < rows; ++h) {
                 float score = 0;
                 #pragma unroll
                 for (uint i = 0; i < vectors; ++i) score += dot(queries[h][i], keys[i]);
-                score = simd_sum(score) * p.scale;
+                if (quartered) {
+                    score += simd_shuffle_xor(score, ushort(4));
+                    score += simd_shuffle_xor(score, ushort(2));
+                    score += simd_shuffle_xor(score, ushort(1));
+                } else {
+                    score = simd_sum(score);
+                }
+                score *= p.scale;
                 scores[h][j] = token + j < end ? score : -INFINITY;
                 next[h] = max(next[h], scores[h][j]);
             }
@@ -157,7 +168,7 @@ static inline void decode(
             size_t value = size_t(min(token + j, end - 1)) * p.v_token + size_t(kv) * p.v_head + channel;
             float4 values[vectors];
             #pragma unroll
-            for (uint i = 0; i < vectors; ++i) values[i] = read_four(v, value + i * 128, dtype ? dtype : p.v_dtype);
+            for (uint i = 0; i < vectors; ++i) values[i] = read_four(v, value + i * stride, dtype ? dtype : p.v_dtype);
             #pragma unroll
             for (uint h = 0; h < rows; ++h) {
                 float weight = fast::exp2(scores[h][j] - pivot[h]);
@@ -167,7 +178,25 @@ static inline void decode(
             }
         }
     }
-    if (lane * 4 >= width) return;
+    if (quartered) {
+        #pragma unroll
+        for (uint h = 0; h < rows; ++h) {
+            float top = max(high[h], simd_shuffle_xor(high[h], ushort(16)));
+            top = max(top, simd_shuffle_xor(top, ushort(8)));
+            float weight = fast::exp2(high[h] - (top == -INFINITY ? 0 : top));
+            high[h] = top;
+            mass[h] *= weight;
+            mass[h] += simd_shuffle_xor(mass[h], ushort(16));
+            mass[h] += simd_shuffle_xor(mass[h], ushort(8));
+            #pragma unroll
+            for (uint i = 0; i < vectors; ++i) {
+                acc[h][i] *= weight;
+                acc[h][i] += simd_shuffle_xor(acc[h][i], ushort(16));
+                acc[h][i] += simd_shuffle_xor(acc[h][i], ushort(8));
+            }
+        }
+    }
+    if (lane * 4 >= min(width, stride)) return;
     #pragma unroll
     for (uint h = 0; h < rows; ++h) {
         if (first + h >= ratio) break;
@@ -179,7 +208,7 @@ static inline void decode(
         }
         #pragma unroll
         for (uint i = 0; i < vectors; ++i) {
-            *reinterpret_cast<device packed_float4 *>(dest + channel + i * 128) = acc[h][i];
+            *reinterpret_cast<device packed_float4 *>(dest + channel + i * stride) = acc[h][i];
         }
     }
 }
@@ -275,11 +304,12 @@ static inline void tiled(
     threadgroup Quad *queries, threadgroup Quad *keys, threadgroup Quad *values, threadgroup float2 *parts
 ) {
     constexpr uint columns = width / splits, threads = 4 * rows * splits;
-    constexpr uint quads = sizeof(T) == 2 && width == threads ? 2 : 1;
+    constexpr bool padded = bf16 && width == 64;
+    constexpr uint quads = sizeof(T) == 2 && (width == threads || padded) ? 2 : 1;
     // Pair two score fragments to halve the number of softmax updates.
-    constexpr bool paired = width * sizeof(T) == 256;
+    constexpr bool paired = width == 32 || padded || width * sizeof(T) == 256;
     constexpr uint tokens = paired ? 16 : 8;
-    constexpr uint stride = paired ? width : width + 4;
+    constexpr uint stride = padded ? width + 8 : paired ? width : width + 4;
     uint head = group.x, kv = head / (p.heads / p.kv_heads);
     // Schedule the longest causal tiles first.
     uint start = ((p.queries - 1) / rows - group.y) * rows;
@@ -325,7 +355,7 @@ static inline void tiled(
             uint index = min(token + row_in_tile, last - 1);
             size_t a = size_t(index) * p.k_token + size_t(kv) * p.k_head + channel;
             size_t b = size_t(index) * p.v_token + size_t(kv) * p.v_head + channel;
-            uint tile = paired ? chunk : chunk + row_in_tile;
+            uint tile = chunk + row_in_tile * ((stride - width) / 4);
             #pragma unroll
             for (uint i = 0; i < quads; ++i) {
                 keys[tile + i] = read_tile<Quad>(k, a + 4 * i, p.k_dtype);
@@ -428,18 +458,21 @@ static inline void tiled(
         uint tid [[thread_index_in_threadgroup]], uint simd [[simdgroup_index_in_threadgroup]], \
         uint lane [[thread_index_in_simdgroup]] \
     ) { \
-        threadgroup T##4 queries[rows / 4 * width], keys[2 * (width + 4)], values[2 * (width + 4)]; \
+        threadgroup T##4 queries[rows / 4 * (width + ((bf16 && width == 64) ? 8 : 0))], keys[2 * (width + 4)], values[2 * (width + 4)]; \
         threadgroup float2 parts[4 * rows * splits]; \
         tiled<width, splits, rows, bf16, T>(q, k, v, out, p, group, tid, simd, lane, \
             queries, keys, values, parts); \
     }
 
+PREFILL(32, 1, 32, true, bf16, half)
 PREFILL(64, 1, 32, true, bf16, half)
 PREFILL(128, 1, 32, true, bf16, half)
 PREFILL(256, 2, 32, true, bf16, half)
+PREFILL(32, 1, 32, false, fp16, half)
 PREFILL(64, 1, 32, false, fp16, half)
 PREFILL(128, 1, 32, false, fp16, half)
 PREFILL(256, 2, 32, false, fp16, half)
+PREFILL(32, 1, 32, false, float, float)
 PREFILL(64, 1, 32, false, float, float)
 PREFILL(128, 1, 32, false, float, float)
 PREFILL(256, 2, 8, false, float, float)
@@ -514,13 +547,13 @@ REDWOOD_KERNEL RedwoodStatus redwood_metal_attention_bf16(
         {p.length ? inputs[2] : inputs[0], 0}, {outputs[0], 0}, {&p, sizeof(p)}
     };
     uint32_t width = p.key_dim;
-    if (width == p.value_dim && (width == 64 || width == 128 || width == 256)
+    if (width == p.value_dim && (width == 32 || width == 64 || width == 128 || width == 256)
         && p.q_channel == 1 && p.k_channel == 1 && p.v_channel == 1) {
-        unsigned size = width == 64 ? 0 : width == 128 ? 1 : 2;
         uint32_t dtype = p.k_dtype == p.v_dtype ? p.k_dtype : REDWOOD_FP32;
         unsigned format = dtype == REDWOOD_BF16 ? 1 : dtype == REDWOOD_FP16 ? 2 : 0;
         uint32_t blocks = block_count(&p);
-        if (p.queries < 8 && p.queries <= p.length && blocks) {
+        if (width >= 64 && p.queries < 8 && p.queries <= p.length && blocks) {
+            unsigned size = width == 64 ? 0 : width == 128 ? 1 : 2;
             // Share the split budget across query rows without growing scratch.
             blocks /= p.queries;
             const RedwoodMetalBinding split[] = {
@@ -532,8 +565,8 @@ REDWOOD_KERNEL RedwoodStatus redwood_metal_attention_bf16(
             size_t groups = (size_t)p.kv_heads * pairs;
             uint32_t simds = 1;
             // Keep pairs sharing a KV head together and limit partial-result traffic.
-            if (width == 256 && dtype == REDWOOD_BF16 && p.queries == 1) {
-                if (pairs <= 4) simds = pairs;
+            if (dtype == REDWOOD_BF16 && p.queries == 1 && (width == 64 || width == 256)) {
+                if (width == 256 && pairs <= 4) simds = pairs;
                 uint32_t limit = (simds > 1 ? 512 : 1024) / groups;
                 if (limit < 64) limit = 64;
                 if (blocks > limit) blocks = limit;
@@ -547,10 +580,11 @@ REDWOOD_KERNEL RedwoodStatus redwood_metal_attention_bf16(
             return REDWOOD_METAL_DISPATCH(context, redwood_metal_attention_bf16, "merge", merge, reduce);
         }
         if (p.queries >= 8) {
-            static const char *const entries[][3] = {
-                {"prefill_float_64", "prefill_float_128", "prefill_float_256"},
-                {"prefill_bf16_64", "prefill_bf16_128", "prefill_bf16_256"},
-                {"prefill_fp16_64", "prefill_fp16_128", "prefill_fp16_256"}
+            unsigned size = width == 32 ? 0 : width == 64 ? 1 : width == 128 ? 2 : 3;
+            static const char *const entries[][4] = {
+                {"prefill_float_32", "prefill_float_64", "prefill_float_128", "prefill_float_256"},
+                {"prefill_bf16_32", "prefill_bf16_64", "prefill_bf16_128", "prefill_bf16_256"},
+                {"prefill_fp16_32", "prefill_fp16_64", "prefill_fp16_128", "prefill_fp16_256"}
             };
             if (p.q_dtype != dtype) format = 0;
             uint32_t rows = width == 256 && !format ? 8 : 32;

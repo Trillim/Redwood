@@ -343,6 +343,90 @@ template [[host_name("project_ternary_1")]] kernel decltype(project_ternary<1, i
 template [[host_name("project_ternary_2")]] kernel decltype(project_ternary<2, short4>) project_ternary<2, short4>;
 template [[host_name("project_ternary_4")]] kernel decltype(project_ternary<4, short4>) project_ternary<4, short4>;
 
+// INT8 activations and ternary symbols convert exactly to half. Even the
+// largest accepted dot product (131071 terms) remains an exact FP32 integer.
+template<uint side>
+kernel void ternary_matrix(
+    device const char *x [[buffer(0)]],
+    device const uchar *weight [[buffer(1)]],
+    device const float *scales [[buffer(2)]],
+    device uchar *out [[buffer(3)]],
+    constant ProjectionLayout &p [[buffer(4)]],
+    device atomic_uint *error [[buffer(5)]],
+    device const uchar *extra [[buffer(6)]],
+    uint2 tile [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint simd [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]
+) {
+    constexpr uint depth = 32, pitch = depth + 4, fragments = side / 16;
+    alignas(8) threadgroup half a[side * pitch], b[side * pitch];
+    uint row = tile.y * side, column = tile.x * side;
+    uint y = (simd / 2) * (side / 2), z = (simd % 2) * (side / 2);
+    uint stride = (p.width + 127) / 128 * 32;
+    simdgroup_float8x8 sums[fragments][fragments];
+    for (uint i = 0; i < fragments; ++i) {
+        for (uint j = 0; j < fragments; ++j) sums[i][j] = simdgroup_float8x8(0);
+    }
+    uint invalid = 0;
+    for (uint base = 0; base < p.width; base += depth) {
+        #pragma clang loop unroll(full)
+        for (uint pos = tid * 4; pos < side * depth; pos += 128 * 4) {
+            uint line = pos / depth, k = pos % depth;
+            uint m = min(row + line, p.tokens - 1), n = min(column + line, p.outputs - 1);
+            auto ptr = weight + size_t(n) * stride + base / 128 * 32 + k;
+            uint bits = as_type<uint>(*reinterpret_cast<device const packed_uchar4 *>(ptr));
+            uint codes = (bits >> (6 - (base / 32 % 4) * 2)) & 0x03030303u;
+            invalid |= codes & (codes >> 1);  // Only the reserved 0b11 symbol sets both bits.
+            *reinterpret_cast<threadgroup half4 *>(a + line * pitch + k) =
+                half4(load_codes(x + size_t(m) * p.width + base + k));
+            *reinterpret_cast<threadgroup half4 *>(b + line * pitch + k) = half4(as_type<uchar4>(codes)) - 1.0h;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        #pragma clang loop unroll(full)
+        for (uint k = 0; k < depth; k += 8) {
+            simdgroup_half8x8 bx[fragments];
+            #pragma clang loop unroll(full)
+            for (uint j = 0; j < fragments; ++j) {
+                simdgroup_load(bx[j], b + (z + j * 8) * pitch + k, pitch, ulong2(0), true);
+            }
+            #pragma clang loop unroll(full)
+            for (uint i = 0; i < fragments; ++i) {
+                simdgroup_half8x8 ax;
+                simdgroup_load(ax, a + (y + i * 8) * pitch + k, pitch);
+                #pragma clang loop unroll(full)
+                for (uint j = 0; j < fragments; ++j) {
+                    simdgroup_multiply_accumulate(sums[i][j], ax, bx[j], sums[i][j]);
+                }
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    if (invalid) atomic_store_explicit(error, 1, memory_order_relaxed);
+    float gamma = matrix_scale(weight, p);
+    row += y + ((lane & 16) >> 2) + ((lane >> 1) & 3);
+    column += z + ((lane & 8) >> 1) + ((lane & 1) << 1);
+    #pragma clang loop unroll(full)
+    for (uint i = 0; i < fragments; ++i) {
+        uint m = row + i * 8;
+        if (m >= p.tokens) continue;
+        #pragma clang loop unroll(full)
+        for (uint j = 0; j < fragments; ++j) {
+            auto pair = sums[i][j].thread_elements();
+            for (uint k = 0; k < 2; ++k) {
+                uint n = column + j * 8 + k;
+                if (n < p.outputs) {
+                    float value = precise::divide(pair[k] * gamma, scales[m]);
+                    store_value(out, extra, size_t(m) * p.outputs + n, p, value);
+                }
+            }
+        }
+    }
+}
+
+template [[host_name("ternary_matrix_32")]] kernel decltype(ternary_matrix<32>) ternary_matrix<32>;
+template [[host_name("ternary_matrix_64")]] kernel decltype(ternary_matrix<64>) ternary_matrix<64>;
+
 template<uint type, bool gated = false>
 kernel void project_matrix(
     device const char *x [[buffer(0)]],
@@ -478,8 +562,6 @@ kernel void project_matrix(
 SPECIALIZE(ROW_INT8);
 template [[host_name("project_vector_row_pair")]]
 kernel decltype(project_vector<ROW_INT8, 16>) project_vector<ROW_INT8, 16>;
-template [[host_name("project_matrix_MAT_TERNARY")]]
-kernel decltype(project_matrix<MAT_TERNARY>) project_matrix<MAT_TERNARY>;
 SPECIALIZE(GRP_INT8);
 SPECIALIZE(GRP_INT4);
 SPECIALIZE(GRP_INT5);
@@ -579,16 +661,19 @@ REDWOOD_KERNEL RedwoodStatus redwood_metal_quantized_linear(
     }
     #define ENTRY(type) [REDWOOD_##type] = {"project_vector_" #type, "project_matrix_" #type}
     static const char *const entry[][2] = {
-        ENTRY(ROW_INT8), [REDWOOD_MAT_TERNARY] = {"project_ternary_1", "project_matrix_MAT_TERNARY"},
+        ENTRY(ROW_INT8), [REDWOOD_MAT_TERNARY] = {"project_ternary_1", "ternary_matrix_32"},
         ENTRY(GRP_INT8), ENTRY(GRP_INT4), ENTRY(GRP_INT5),
         ENTRY(DUBGRP_INT6), ENTRY(GRP_BINARY), ENTRY(GRP_TERNARY), ENTRY(MXFP4)
     };
     #undef ENTRY
     if (p->tokens >= 8 && p->width % 32 == 0) {
+        const bool wide = type == REDWOOD_MAT_TERNARY && p->tokens >= 192;
+        const size_t side = wide ? 64 : 32;
         const RedwoodMetalGrid grid = {
-            {((p->outputs + 31) / 32) * 128, (p->tokens + 31) / 32, 1}, {128, 1, 1}
+            {((p->outputs + side - 1) / side) * 128, (p->tokens + side - 1) / side, 1}, {128, 1, 1}
         };
-        return REDWOOD_METAL_DISPATCH(context, redwood_metal_quantized_linear, entry[type][1], bindings, grid);
+        const char *name = wide ? "ternary_matrix_64" : entry[type][1];
+        return REDWOOD_METAL_DISPATCH(context, redwood_metal_quantized_linear, name, bindings, grid);
     }
     if (type == REDWOOD_ROW_INT8 && p->width <= 2048 && p->outputs >= 4096) {
         const RedwoodMetalGrid grid = {

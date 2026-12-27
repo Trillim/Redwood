@@ -51,6 +51,40 @@ static inline float row_sum(float value, uint tid, uint threads, threadgroup flo
     return simd_sum(lane < threads / 32 ? totals[lane] : 0.0f);
 }
 
+static inline float4 read_bf16(device const ushort *x, uint i) {
+    ushort4 value = reinterpret_cast<device const packed_ushort4 *>(x)[i];
+    return as_type<float4>(uint4(value) << 16);
+}
+
+static inline ushort4 round_vector(float4 x) {
+    uint4 bits = as_type<uint4>(x);
+    uint4 rounded = bits + 0x7fffu + ((bits >> 16) & 1u);
+    return ushort4(select(rounded, bits | 0x400000u, (bits & 0x7fffffffu) > 0x7f800000u) >> 16);
+}
+
+// Keep the activations live across the reduction.
+kernel void vector_norm(
+    device const ushort *x [[buffer(0)]], device const ushort *weight [[buffer(1)]],
+    device ushort *output [[buffer(3)]], constant Parameters &p [[buffer(4)]],
+    uint2 row [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]], uint2 workers [[threads_per_threadgroup]]
+) {
+    x += size_t(row.y) * p.row_stride;
+    output += size_t(row.y) * p.width;
+    threadgroup float partials[32];
+    float4 v = 0, w = 0;
+    if (tid < p.width / 4) {
+        v = read_bf16(x, tid);
+        w = p.weight_dtype == FP32 ? float4(reinterpret_cast<device const packed_float4 *>(weight)[tid])
+                                   : read_bf16(weight, tid);
+    }
+    float sum = row_sum(dot(v, v), tid, workers.x, partials);
+    if (tid < p.width / 4) {
+        float4 y = v / sqrt(sum / float(p.width) + p.eps) * (w + p.weight_offset);
+        reinterpret_cast<device packed_ushort4 *>(output)[tid] = round_vector(y);
+    }
+}
+
 // Nonzero dtype selects contiguous rows with BF16 weights and output.
 template<uint dtype = 0, typename Index = size_t>
 kernel void normalize(
@@ -135,6 +169,14 @@ REDWOOD_KERNEL RedwoodStatus redwood_metal_rmsnorm(
     const RedwoodMetalBinding bindings[] = {
         {inputs[0], 0}, {inputs[1], 0}, {inputs[2], 0}, {outputs[0], 0}, {p, sizeof(*p)}
     };
+    if (p->width <= 4096 && p->width % 4 == 0 &&
+        !p->residual && p->column_stride == 1 && p->input_dtype == REDWOOD_BF16 &&
+        p->output_dtype == REDWOOD_BF16 &&
+        (p->weight_dtype == REDWOOD_BF16 || p->weight_dtype == REDWOOD_FP32)) {
+        size_t group = (p->width + 127) / 128 * 32;
+        const RedwoodMetalGrid grid = {{group, p->rows, 1}, {group, 1, 1}};
+        return REDWOOD_METAL_DISPATCH(context, redwood_metal_rmsnorm, "vector_norm", bindings, grid);
+    }
     size_t threads = p->width <= 256 ? 32 : p->width <= 1024 ? 128 : 256;
     const RedwoodMetalGrid grid = {{threads, p->rows, 1}, {threads, 1, 1}};
     const char *entry = "normalize";

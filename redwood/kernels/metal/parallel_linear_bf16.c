@@ -1,5 +1,5 @@
 typedef struct {
-    unsigned int rows, width, a, b, c, biased;
+    unsigned int rows, width, a, b, c, biases;
 } Projections;
 
 #if defined(__METAL_VERSION__)
@@ -48,7 +48,7 @@ kernel void project(
     bool first = col < p.a, last = col >= p.a + p.b;
     auto w = first ? a : last ? c : b;
     auto y = first ? ya : last ? yc : yb;
-    auto bias = p.biased ? (first ? ba : last ? bc : bb) : nullptr;
+    auto bias = p.biases > (first ? 0u : last ? 2u : 1u) ? (first ? ba : last ? bc : bb) : nullptr;
     uint n = first ? p.a : last ? p.c : p.b;
     col -= first ? 0 : last ? p.a + p.b : p.a;
     if (matrix) {
@@ -164,14 +164,14 @@ static RedwoodStatus requirements(
 ) {
     const Projections *p = parameters;
     const size_t columns[] = {p->a, p->b, p->c};
-    if (p->biased > 1 || !p->width || p->width % 16 || p->width > UINT32_MAX - 512 ||
+    if (p->biases > 3 || !p->width || p->width % 16 || p->width > UINT32_MAX - 512 ||
         columns[0] + columns[1] + columns[2] > UINT32_MAX / 128 ||
         p->rows > SIZE_MAX / 2 / p->width) return REDWOOD_ERROR;
     inputs[0] = (size_t)p->rows * p->width * 2;
     for (size_t i = 0; i < 3; ++i) {
         if (!columns[i] || columns[i] % 32) return REDWOOD_ERROR;
         inputs[i + 1] = columns[i] * p->width * 2;
-        inputs[i + 4] = p->biased ? columns[i] * 2 : inputs[0];
+        inputs[i + 4] = i < p->biases ? columns[i] * 2 : inputs[0];
         outputs[i] = columns[i] * p->rows * 2;
     }
     *scratch = 0;
@@ -224,11 +224,18 @@ REDWOOD_KERNEL const char *redwood_metal_parallel_linear_bf16_rdl(void) {
            "from redwood.compiler.kernels.bindings import _contiguous_strides, _product\n"
            "def pattern(x: Tensor, a: Tensor, b: Tensor, c: Tensor) -> tuple[Tensor, ...]:\n"
            "    return Linear(x, a), Linear(x, b), Linear(x, c)\n"
+           "def one_bias(x: Tensor, a: Tensor, b: Tensor, c: Tensor, ba: Tensor) -> tuple[Tensor, ...]:\n"
+           "    return Linear(x, a, bias=ba), Linear(x, b), Linear(x, c)\n"
+           "def two_biases(x: Tensor, a: Tensor, b: Tensor, c: Tensor, ba: Tensor, bb: Tensor) -> tuple[Tensor, ...]:\n"
+           "    return Linear(x, a, bias=ba), Linear(x, b, bias=bb), Linear(x, c)\n"
            "def biased(x: Tensor, a: Tensor, b: Tensor, c: Tensor, ba: Tensor, bb: Tensor, bc: Tensor) -> tuple[Tensor, ...]:\n"
            "    return Linear(x, a, bias=ba), Linear(x, b, bias=bb), Linear(x, c, bias=bc)\n"
            "operands = ('x', 'a', 'b', 'c')\n"
            "physical_inputs = (*operands, 'x', 'x', 'x')\n"
-           "pattern_variants = {biased: (*operands, 'ba', 'bb', 'bc')}\n"
+           "# The matcher permutes sibling projections, so biased outputs can come first.\n"
+           "pattern_variants = {one_bias: (*operands, 'ba', 'x', 'x'),\n"
+           "                    two_biases: (*operands, 'ba', 'bb', 'x'),\n"
+           "                    biased: (*operands, 'ba', 'bb', 'bc')}\n"
            "def bind(ctx):\n"
            "    x = ctx.inputs['x']\n"
            "    if not x.shape or not x.shape[-1].value or x.shape[-1].value % 16:\n"
@@ -236,14 +243,14 @@ REDWOOD_KERNEL const char *redwood_metal_parallel_linear_bf16_rdl(void) {
            "    for v in (*ctx.inputs.values(), *ctx.outputs):\n"
            "        if v.dtype != 'bf16' or (v.strides and v.strides != _contiguous_strides(v.shape)):\n"
            "            raise ValueError('requires contiguous BF16 operands')\n"
-           "    params = dict(rows=_product(x.shape[:-1]), width=x.shape[-1], biased=int('ba' in ctx.inputs))\n"
+           "    params = dict(rows=_product(x.shape[:-1]), width=x.shape[-1], biases=len(ctx.inputs) - 4)\n"
            "    for name, out in zip(('a', 'b', 'c'), ctx.outputs, strict=True):\n"
            "        w = ctx.inputs[name]\n"
            "        if len(w.shape) != 2 or w.shape[1] != x.shape[-1] or not w.shape[0].value or w.shape[0].value % 32:\n"
            "            raise ValueError('requires aligned weights')\n"
            "        if out.shape != x.shape[:-1] + w.shape[:1]:\n"
            "            raise ValueError('invalid projection output')\n"
-           "        if params['biased'] and ctx.inputs['b' + name].shape != w.shape[:1]:\n"
+           "        if 'b' + name in ctx.inputs and ctx.inputs['b' + name].shape != w.shape[:1]:\n"
            "            raise ValueError('requires a bias vector per projection')\n"
            "        params[name] = w.shape[0]\n"
            "    return params\n";
@@ -256,7 +263,7 @@ REDWOOD_KERNEL const RedwoodParameterSchema *redwood_metal_parallel_linear_bf16_
         {"a", "uint32_t", offsetof(Projections, a), NULL},
         {"b", "uint32_t", offsetof(Projections, b), NULL},
         {"c", "uint32_t", offsetof(Projections, c), NULL},
-        {"biased", "uint32_t", offsetof(Projections, biased), NULL}
+        {"biases", "uint32_t", offsetof(Projections, biases), NULL}
     };
     static const size_t inputs[] = {2, 2, 2, 2, 2, 2, 2}, outputs[] = {2, 2, 2};
     static const RedwoodParameterSchema schema = {

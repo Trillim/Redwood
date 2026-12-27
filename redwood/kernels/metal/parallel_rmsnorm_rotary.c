@@ -1,6 +1,6 @@
 typedef struct {
     unsigned int tokens, heads, k_heads, dim, rotary_dim;
-    unsigned int position_stride, weight_dtype, interleaved, scaled;
+    unsigned int position_stride, dtype, weight_dtype, interleaved, scaled;
     float eps, weight_offset, amplitude;
 } RotaryParameters;
 
@@ -12,39 +12,48 @@ static inline float unpack(ushort bits) {
     return as_type<float>(uint(bits) << 16);
 }
 
-static inline ushort pack(float value) {
+static inline float unpack(float value) { return value; }
+static inline float unpack(half value) { return float(value); }
+
+template<typename T>
+static inline T pack(float value) { return T(value); }
+
+template<>
+inline ushort pack<ushort>(float value) {
     uint bits = as_type<uint>(value);
     if ((bits & 0x7fffffffu) > 0x7f800000u) return ushort((bits >> 16) | 64u);
     return ushort((bits + 0x7fffu + ((bits >> 16) & 1u)) >> 16);
 }
 
-static inline ushort normalized(
-    device const ushort *x, device const ushort *weight, uint i,
+template<typename T>
+static inline T normalized(
+    device const T *x, device const ushort *weight, uint i,
     float denominator, constant RotaryParameters &p
 ) {
     float value = unpack(x[i]);
     if (p.scaled) {
         // The scalar query multiplier acts on the rounded RMSNorm output.
-        ushort y = pack(value / denominator);
-        return weight ? pack(unpack(y) * unpack(weight[0])) : y;
+        T y = pack<T>(value / denominator);
+        return weight ? pack<T>(unpack(y) * unpack(weight[0])) : y;
     }
     float w;
     if (p.weight_dtype == 11) w = reinterpret_cast<device const float *>(weight)[i];
     else if (p.weight_dtype == 10) w = unpack(weight[i]);
     else w = float(as_type<half>(weight[i]));
-    return pack(value / denominator * (w + p.weight_offset));
+    return pack<T>(value / denominator * (w + p.weight_offset));
 }
 
+template<typename T>
 kernel void parallel_rmsnorm_rotary(
-    device const ushort *q [[buffer(0)]],
+    device const T *q [[buffer(0)]],
     device const ushort *q_weight [[buffer(1)]],
-    device const ushort *k [[buffer(2)]],
+    device const T *k [[buffer(2)]],
     device const ushort *k_weight [[buffer(3)]],
     device const long *positions [[buffer(4)]],
     device const float *q_frequency [[buffer(5)]],
     device const float *k_frequency [[buffer(6)]],
-    device ushort *q_out [[buffer(7)]],
-    device ushort *k_out [[buffer(8)]],
+    device T *q_out [[buffer(7)]],
+    device T *k_out [[buffer(8)]],
     constant RotaryParameters &p [[buffer(9)]],
     uint3 gid [[thread_position_in_grid]]
 ) {
@@ -71,25 +80,26 @@ kernel void parallel_rmsnorm_rotary(
         float cosine, sine = precise::sincos(position * frequency[pair], cosine);
         cosine *= p.amplitude;
         sine *= p.amplitude;
-        // RMSNorm rounds to BF16 before the rotation.
+        // Preserve the rounding boundary between RMSNorm and rotation.
         float first = unpack(normalized(x, weight, a, denominator, p));
         float second = unpack(normalized(x, weight, b, denominator, p));
-        output[a] = pack(first * cosine - second * sine);
-        output[b] = pack(second * cosine + first * sine);
+        output[a] = pack<T>(first * cosine - second * sine);
+        output[b] = pack<T>(second * cosine + first * sine);
     }
     for (uint i = p.rotary_dim + lane; i < p.dim; i += 32) {
         output[i] = normalized(x, weight, i, denominator, p);
     }
 }
 
+template<typename T>
 kernel void parallel_rotary(
-    device const ushort *q [[buffer(0)]],
-    device const ushort *k [[buffer(1)]],
+    device const T *q [[buffer(0)]],
+    device const T *k [[buffer(1)]],
     device const long *positions [[buffer(2)]],
     device const float *q_frequency [[buffer(3)]],
     device const float *k_frequency [[buffer(4)]],
-    device ushort *q_out [[buffer(5)]],
-    device ushort *k_out [[buffer(6)]],
+    device T *q_out [[buffer(5)]],
+    device T *k_out [[buffer(6)]],
     constant RotaryParameters &p [[buffer(7)]],
     uint3 gid [[thread_position_in_grid]]
 ) {
@@ -113,9 +123,18 @@ kernel void parallel_rotary(
     cosine *= p.amplitude;
     sine *= p.amplitude;
     float first = unpack(x[a]), second = unpack(x[b]);
-    output[a] = pack(first * cosine - second * sine);
-    output[b] = pack(second * cosine + first * sine);
+    output[a] = pack<T>(first * cosine - second * sine);
+    output[b] = pack<T>(second * cosine + first * sine);
 }
+
+#define INSTANTIATE(function, type, suffix) \
+    template [[host_name(#function suffix)]] kernel decltype(function<type>) function<type>
+INSTANTIATE(parallel_rmsnorm_rotary, ushort, "");
+INSTANTIATE(parallel_rmsnorm_rotary, half, "_fp16");
+INSTANTIATE(parallel_rmsnorm_rotary, float, "_fp32");
+INSTANTIATE(parallel_rotary, ushort, "");
+INSTANTIATE(parallel_rotary, half, "_fp16");
+INSTANTIATE(parallel_rotary, float, "_fp32");
 
 #else
 #include "common.h"
@@ -126,17 +145,17 @@ static RedwoodStatus requirements(
     const void *parameters, size_t *inputs, size_t *outputs, size_t *scratch
 ) {
     const RotaryParameters *p = parameters;
-    if (!p->rotary_dim || p->rotary_dim % 2 || p->rotary_dim > p->dim ||
+    if (!redwood_float(p->dtype) || !p->rotary_dim || p->rotary_dim % 2 || p->rotary_dim > p->dim ||
         p->dim > UINT32_MAX - 32 || p->heads > UINT32_MAX - p->k_heads ||
         (size_t)p->tokens * p->heads > UINT32_MAX / p->dim ||
         (size_t)p->tokens * p->k_heads > UINT32_MAX / p->dim ||
         (p->weight_dtype && !redwood_float(p->weight_dtype)) ||
-        p->position_stride > 1 || p->interleaved > 1 || p->scaled > 1 || (p->scaled && p->weight_dtype) ||
+        p->position_stride > 1 || p->interleaved > 1 || p->scaled > 1 || (p->scaled && (p->weight_dtype || p->dtype != REDWOOD_BF16)) ||
         !isfinite(p->eps) || p->eps < 0 || !isfinite(p->weight_offset) || !isfinite(p->amplitude)) {
         return REDWOOD_ERROR;
     }
-    inputs[0] = outputs[0] = (size_t)p->tokens * p->heads * p->dim * sizeof(uint16_t);
-    inputs[2] = outputs[1] = (size_t)p->tokens * p->k_heads * p->dim * sizeof(uint16_t);
+    inputs[0] = outputs[0] = (size_t)p->tokens * p->heads * p->dim * redwood_itemsize(p->dtype);
+    inputs[2] = outputs[1] = (size_t)p->tokens * p->k_heads * p->dim * redwood_itemsize(p->dtype);
     inputs[4] = (p->position_stride ? p->tokens : 1) * sizeof(int64_t);
     inputs[5] = inputs[6] = (p->rotary_dim / 2) * sizeof(float);
     inputs[1] = inputs[3] = p->scaled ? sizeof(uint16_t) :
@@ -163,9 +182,10 @@ REDWOOD_KERNEL RedwoodStatus redwood_metal_parallel_rmsnorm_rotary(
         };
         bool in_place = outputs[0] == inputs[0] && outputs[1] == inputs[2];
         size_t width = in_place ? p->rotary_dim : p->dim;
-        const RedwoodMetalGrid grid = {{(width + 1) / 2, p->heads + p->k_heads, p->tokens}, {0, 1, 1}};
-        return REDWOOD_METAL_DISPATCH(context, redwood_metal_parallel_rmsnorm_rotary,
-                                      "parallel_rotary", bindings, grid);
+        const RedwoodMetalGrid grid = {{(width + 1) / 2, p->heads + p->k_heads, p->tokens}, {32, 4, 1}};
+        const char *shader = p->dtype == REDWOOD_FP32 ? "parallel_rotary_fp32" :
+            p->dtype == REDWOOD_FP16 ? "parallel_rotary_fp16" : "parallel_rotary";
+        return REDWOOD_METAL_DISPATCH(context, redwood_metal_parallel_rmsnorm_rotary, shader, bindings, grid);
     }
     const RedwoodMetalBinding bindings[] = {
         {inputs[0], 0}, {inputs[1], 0}, {inputs[2], 0}, {inputs[3], 0},
@@ -173,8 +193,9 @@ REDWOOD_KERNEL RedwoodStatus redwood_metal_parallel_rmsnorm_rotary(
         {p, sizeof(*p)}
     };
     const RedwoodMetalGrid grid = {{32, p->heads + p->k_heads, p->tokens}, {32, 4, 1}};
-    return REDWOOD_METAL_DISPATCH(context, redwood_metal_parallel_rmsnorm_rotary,
-                                  "parallel_rmsnorm_rotary", bindings, grid);
+    const char *shader = p->dtype == REDWOOD_FP32 ? "parallel_rmsnorm_rotary_fp32" :
+        p->dtype == REDWOOD_FP16 ? "parallel_rmsnorm_rotary_fp16" : "parallel_rmsnorm_rotary";
+    return REDWOOD_METAL_DISPATCH(context, redwood_metal_parallel_rmsnorm_rotary, shader, bindings, grid);
 }
 
 REDWOOD_KERNEL const char *redwood_metal_parallel_rmsnorm_rotary_rdl(void) {
@@ -209,26 +230,26 @@ REDWOOD_KERNEL const char *redwood_metal_parallel_rmsnorm_rotary_rdl(void) {
            "    names = physical_inputs if normalized else scaled_inputs if query_scaled else plain_inputs\n"
            "    x, w, k, kw, positions, freq, kfreq = (c.inputs[name] for name in names)\n"
            "    if len(x.shape) != 3 or len(k.shape) != 3 or x.shape[::2] != k.shape[::2]:\n"
-           "        raise ValueError('requires matching token counts and head dimensions')\n"
-           "    if any(t.dtype != 'bf16' for t in (x, k, *c.outputs)) or c.attrs['dtype'] != 'bf16':\n"
-           "        raise ValueError('requires BF16 activations')\n"
-           "    if query_scaled and (w.dtype != 'bf16' or w.shape):\n"
+           "        raise ValueError('token or head dimension mismatch')\n"
+           "    if x.dtype not in ('bf16', 'fp16', 'fp32') or any(t.dtype != x.dtype for t in (k, *c.outputs)):\n"
+           "        raise ValueError('unsupported rotary dtype')\n"
+           "    if query_scaled and (x.dtype != 'bf16' or w.dtype != 'bf16' or w.shape):\n"
            "        raise ValueError('requires a BF16 scalar query scale')\n"
            "    if normalized and (w.dtype not in ('fp16', 'bf16', 'fp32') or w.dtype != kw.dtype or\n"
            "                       w.shape != x.shape[-1:] or kw.shape != w.shape):\n"
-           "        raise ValueError('requires matching floating-point channel vectors')\n"
+           "        raise ValueError('incompatible normalization vectors')\n"
            "    if positions.dtype != 'int64' or len(positions.shape) != 1:\n"
-           "        raise ValueError('requires INT64 token positions')\n"
+           "        raise ValueError('expected INT64 positions')\n"
            "    dim = c.attrs['dim']\n"
            "    for f in (freq, kfreq):\n"
            "        if f.dtype != 'fp32' or len(f.shape) != 1 or f.shape[0].value != dim // 2:\n"
-           "            raise ValueError('requires one FP32 frequency per pair')\n"
-           "    for t in (*c.inputs.values(), *c.outputs):\n"
+           "            raise ValueError('invalid frequency vector')\n"
+           "    for t in c.inputs.values():\n"
            "        if t.strides and t.strides != _contiguous_strides(t.shape):\n"
            "            raise ValueError('requires contiguous operands')\n"
            "    stride = _broadcast_strides(positions.shape, x.shape[:1], positions.strides)[0]\n"
            "    return dict(tokens=x.shape[0], heads=x.shape[1], k_heads=k.shape[1], dim=x.shape[2],\n"
-           "                rotary_dim=dim, position_stride=stride, weight_dtype=_DTYPE_IDS[w.dtype] if normalized else 0,\n"
+           "                rotary_dim=dim, position_stride=stride, dtype=_DTYPE_IDS[x.dtype], weight_dtype=_DTYPE_IDS[w.dtype] if normalized else 0,\n"
            "                interleaved=int(c.attrs['interleaved']), scaled=int(query_scaled), eps=float(c.attrs.get('eps', 0.0)),\n"
            "                weight_offset=float(c.attrs.get('weight_offset', 0.0)), amplitude=float(c.attrs['amplitude']))\n";
 }
@@ -241,6 +262,7 @@ REDWOOD_KERNEL const RedwoodParameterSchema *redwood_metal_parallel_rmsnorm_rota
         {"dim", "uint32_t", offsetof(RotaryParameters, dim), NULL},
         {"rotary_dim", "uint32_t", offsetof(RotaryParameters, rotary_dim), NULL},
         {"position_stride", "uint32_t", offsetof(RotaryParameters, position_stride), NULL},
+        {"dtype", "uint32_t", offsetof(RotaryParameters, dtype), NULL},
         {"weight_dtype", "uint32_t", offsetof(RotaryParameters, weight_dtype), NULL},
         {"interleaved", "uint32_t", offsetof(RotaryParameters, interleaved), NULL},
         {"scaled", "uint32_t", offsetof(RotaryParameters, scaled), NULL},

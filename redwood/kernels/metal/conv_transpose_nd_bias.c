@@ -87,6 +87,60 @@ kernel void direct(
     store(y, bias, p, channel, pos, result);
 }
 
+// A two-stride filter projects each sample into two adjacent output blocks.
+// Flatten output channels and stride phases together to read the filters in order.
+kernel void upsample(
+    device const float *x [[buffer(0)]], device const uchar *w [[buffer(1)]],
+    device uchar *y [[buffer(2)]], constant Layout &p [[buffer(3)]],
+    device const uchar *bias [[buffer(4)]], uint3 group [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]], uint simd [[simdgroup_index_in_threadgroup]]
+) {
+    uint step = p.stride[0];
+    uint fr = ((lane & 16) >> 2) + ((lane >> 1) & 3);
+    uint fc = ((lane & 8) >> 1) + (lane & 1) * 2;
+    uint row = group.x * 32 + (simd / 2) * 16 + fr;
+    uint col = group.y * 32 + (simd % 2) * 16 + fc;
+    simdgroup_float8x8 sums[2][2];
+    uint filters[2][2];
+    for (uint j = 0; j < 2; ++j) {
+        for (uint t = 0; t < 2; ++t) {
+            uint f = col + j * 8 + t;
+            filters[j][t] = f + (f / step) * step;
+        }
+        for (uint i = 0; i < 2; ++i) sums[i][j] = simdgroup_float8x8(0);
+    }
+    for (uint tap = 0; tap < 2; ++tap) {
+        for (uint start = 0; start < p.in_group; start += 8) {
+            uint k = group.z * p.in_group + start;
+            simdgroup_float8x8 a[2];
+            for (uint i = 0; i < 2; ++i) {
+                uint pos = row + i * 8 - tap;
+                for (uint t = 0; t < 2; ++t)
+                    a[i].thread_elements()[t] = pos < p.input[0] ? x[(k + fc + t) * p.channel_stride + pos] : 0;
+            }
+            uint base = (k + fr) * p.out_group * p.taps + tap * step;
+            for (uint j = 0; j < 2; ++j) {
+                simdgroup_float8x8 b;
+                for (uint t = 0; t < 2; ++t)
+                    b.thread_elements()[t] = read_value(w, base + filters[j][t], p.w_type);
+                for (uint i = 0; i < 2; ++i)
+                    simdgroup_multiply_accumulate(sums[i][j], a[i], b, sums[i][j]);
+            }
+        }
+    }
+    for (uint i = 0; i < 2; ++i) {
+        if (row + i * 8 > p.input[0]) continue;
+        for (uint j = 0; j < 2; ++j) {
+            for (uint t = 0; t < 2; ++t) {
+                uint f = col + j * 8 + t;
+                uint pos = (row + i * 8) * step + f % step - p.padding[0];
+                if (pos < p.positions)
+                    store(y, bias, p, group.z * p.out_group + f / step, pos, sums[i][j].thread_elements()[t]);
+            }
+        }
+    }
+}
+
 // Four SIMD groups compute a 32-channel by 32-position tile directly from the input.
 kernel void tiled(
     device const uchar *x [[buffer(0)]], device const uchar *w [[buffer(1)]],
@@ -240,6 +294,15 @@ REDWOOD_KERNEL RedwoodStatus redwood_metal_conv_transpose_nd_bias(
         layout.in_group >= 8 && layout.positions / layout.stride[0] >= 8 &&
         layout.compute_type == REDWOOD_FP32 - REDWOOD_FP16) {
         size_t step = layout.stride[0], tile = step * 32;
+        if (layout.taps == 2 * step && !p->output_padding[0] && layout.spacing[0] == 1 &&
+            layout.in_group % 8 == 0 && layout.out_group * step % 32 == 0 &&
+            (layout.input[0] + 1ULL) * step <= UINT32_MAX && p->input_dtype == REDWOOD_FP32) {
+            const RedwoodMetalGrid grid = {
+                {((layout.input[0] + 32ULL) / 32) * 128, layout.out_group * step / 32, p->groups},
+                {128, 1, 1}
+            };
+            return REDWOOD_METAL_DISPATCH(context, redwood_metal_conv_transpose_nd_bias, "upsample", bindings, grid);
+        }
         const RedwoodMetalGrid grid = {
             {((layout.positions + tile - 1) / tile) * step * 128, (layout.out_group + 31ULL) / 32, p->groups},
             {128, 1, 1}
