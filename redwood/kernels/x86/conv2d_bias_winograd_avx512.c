@@ -39,7 +39,7 @@ typedef struct {
 static bool winograd_layout(const Parameters *p, WinogradLayout *w) {
     if ((p->weight_dtype != REDWOOD_FP32 && p->weight_dtype != REDWOOD_BF16) || !p->height || !p->width ||
         p->height > INT_MAX || p->width > INT_MAX || p->outputs > SIZE_MAX - 11 || p->channels > 4096 ||
-        p->channels < 16 || p->outputs < 16 || p->height * p->width < 64) {
+        p->channels < 16 || p->outputs < 16) {
         return false;
     }
     w->tile_rows = (p->height + 3) / 4;
@@ -48,9 +48,9 @@ static bool winograd_layout(const Parameters *p, WinogradLayout *w) {
         return false;
     }
     w->tile_capacity = (w->tiles + 31) / 32 * 32;
-    // Keep small images in a single pass to avoid extra thread-pool barriers.
+    // Keep scratch monotonic so the maximum shape covers every smaller image.
     enum { TILE_BATCH = 512 };
-    if (w->tile_capacity > 2 * TILE_BATCH) {
+    if (w->tile_capacity > TILE_BATCH) {
         w->tile_capacity = TILE_BATCH;
     }
     w->input_channels = (p->channels + 7) / 8 * 8;
@@ -432,9 +432,9 @@ REDWOOD_KERNEL const char *redwood_x86_conv2d_bias_winograd_avx512_rdl(void) {
            "        if t.strides and t.strides != _contiguous_strides(t.shape):\n"
            "            raise ValueError('requires contiguous tensors')\n"
            "    if len(x.shape) != 3 or len(w.shape) != 4 or len(o.shape) != 3 or any(\n"
-           "        not v.value for v in (*x.shape, *w.shape)\n"
+           "        not v.value for v in (x.shape[0], *w.shape)\n"
            "    ):\n"
-           "        raise ValueError('requires a fixed 2D convolution')\n"
+           "        raise ValueError('requires fixed channels and filter dimensions')\n"
            "    out = w.shape[0]\n"
            "    k = c.attrs.get('kernel', (3,))\n"
            "    if (w.shape[1] != x.shape[0] or o.shape[0] != out or bias.shape != (out,)\n"
@@ -462,9 +462,9 @@ REDWOOD_KERNEL const char *redwood_x86_conv2d_bias_winograd_avx512_rdl(void) {
            "    if (\n"
            "        not 16 <= x.shape[0].value <= 4096\n"
            "        or out.value < 16\n"
-           "        or x.shape[1].value * x.shape[2].value < 64\n"
+           "        or (x.maximum_shape[1] or 0) * (x.maximum_shape[2] or 0) < 64\n"
            "    ):\n"
-           "        raise ValueError('requires dense static image')\n"
+           "        raise ValueError('requires a bounded dense image')\n"
            "    return dict(channels=x.shape[0], outputs=out, height=x.shape[1], width=x.shape[2],\n"
            "                weight_dtype=_DTYPE_IDS[w.dtype])\n";
 }

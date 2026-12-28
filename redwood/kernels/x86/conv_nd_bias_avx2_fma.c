@@ -101,9 +101,9 @@ static bool winograd_layout(const Parameters *p, WinogradLayout *w) {
         return false;
     }
     w->tile_capacity = (w->tiles + 15) / 16 * 16;
-    // Keep small images in a single pass to avoid extra thread-pool barriers.
+    // Keep scratch monotonic so the maximum shape covers every smaller image.
     enum { TILE_BATCH = 512 };
-    if (w->tile_capacity > 2 * TILE_BATCH) {
+    if (w->tile_capacity > TILE_BATCH) {
         w->tile_capacity = TILE_BATCH;
     }
     w->input_channels = (p->channels + 7) / 8 * 8;

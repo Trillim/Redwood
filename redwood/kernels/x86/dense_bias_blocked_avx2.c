@@ -127,6 +127,52 @@ SIMD static void transpose(float *panel, const void *data, size_t base, size_t s
     }
 }
 
+SIMD static void store(const Task *t, size_t row, size_t col, size_t rows, size_t cols, const float *values) {
+    const Parameters *p = t->p;
+    for (size_t c = 0; c < cols; c += 8) {
+        __m256 bias = load8(t->bias, col + c, p->dtype);
+        for (size_t r = 0; r < rows; r++) {
+            // Linear rounds its product to the tensor dtype before adding bias.
+            __m128i product_bits = narrow(_mm256_loadu_ps(values + r * COLUMNS + c), p->dtype);
+            __m256 value =
+                p->dtype == REDWOOD_FP16
+                    ? _mm256_cvtph_ps(product_bits)
+                    : _mm256_castsi256_ps(_mm256_slli_epi32(_mm256_cvtepu16_epi32(product_bits), 16));
+            __m128i result = narrow(_mm256_add_ps(value, bias), p->dtype);
+            _mm_storeu_si128((__m128i *)(t->output + (row + r) * p->outputs + col + c), result);
+        }
+    }
+}
+
+// A dynamic projection can receive a single row during decode. Stream weights without packing.
+SIMD static RedwoodStatus decode(void *opaque, size_t tile, size_t worker) {
+    (void)worker;
+    const Task *t = opaque;
+    const Parameters *p = t->p;
+    size_t first = tile * 16;
+    float values[16];
+    for (size_t i = 0; i < 16; i += 8) {
+        __m256 sums[8] = {0};
+        for (size_t k = 0; k < p->width; k += 8) {
+            if (!(k % 4096) && t->context->is_cancelled(t->context->cancellation_context)) {
+                return REDWOOD_CANCELLED;
+            }
+            __m256 x = load8(t->input, k, p->dtype);
+            for (size_t j = 0; j < 8; ++j) {
+                size_t offset = (first + i + j) * p->width + k;
+                sums[j] = _mm256_fmadd_ps(x, load8(t->weight, offset, p->dtype), sums[j]);
+            }
+        }
+        for (size_t j = 0; j < 8; ++j) {
+            __m128 halves = _mm_add_ps(_mm256_castps256_ps128(sums[j]), _mm256_extractf128_ps(sums[j], 1));
+            halves = _mm_hadd_ps(halves, halves);
+            values[i + j] = _mm_cvtss_f32(_mm_hadd_ps(halves, halves));
+        }
+    }
+    store(t, 0, first, 1, 16, values);
+    return REDWOOD_OK;
+}
+
 SIMD static RedwoodStatus multiply(void *opaque, size_t lane, size_t worker) {
     (void)worker;
     const Task *t = opaque;
@@ -158,19 +204,7 @@ SIMD static RedwoodStatus multiply(void *opaque, size_t lane, size_t worker) {
                 }
             }
         }
-        for (size_t c = 0; c < cols; c += 8) {
-            __m256 bias = load8(t->bias, col + c, p->dtype);
-            for (size_t r = 0; r < rows; r++) {
-                // Linear rounds its product to the tensor dtype before adding bias.
-                __m128i product_bits = narrow(_mm256_loadu_ps(w->output + r * COLUMNS + c), p->dtype);
-                __m256 value =
-                    p->dtype == REDWOOD_FP16
-                        ? _mm256_cvtph_ps(product_bits)
-                        : _mm256_castsi256_ps(_mm256_slli_epi32(_mm256_cvtepu16_epi32(product_bits), 16));
-                __m128i result = narrow(_mm256_add_ps(value, bias), p->dtype);
-                _mm_storeu_si128((__m128i *)(t->output + (row + r) * p->outputs + col + c), result);
-            }
-        }
+        store(t, row, col, rows, cols, w->output);
     }
     return REDWOOD_OK;
 }
@@ -186,6 +220,9 @@ REDWOOD_KERNEL RedwoodStatus redwood_x86_dense_bias_blocked_avx2(void *const *ou
         return REDWOOD_OK;
     }
     Task task = {outputs[0], inputs[0], inputs[1], inputs[2], p, context, scratch, tasks(p)};
+    if (p->rows == 1) {
+        return context->thread_pool->run(context->thread_pool->context, p->outputs / 16, decode, &task);
+    }
     return context->thread_pool->run(context->thread_pool->context, task.lanes, multiply, &task);
 }
 

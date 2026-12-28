@@ -113,6 +113,57 @@ SIMD static void transpose(float *panel, const uint16_t *matrix, size_t stride, 
     }
 }
 
+SIMD static void store(const Task *t, size_t row, size_t col, size_t rows, size_t cols, const float *values) {
+    const Parameters *p = t->p;
+    for (size_t c = 0; c < cols; c += 16) {
+        __m512 bias = load16(t->bias + col + c, p->dtype);
+        for (size_t r = 0; r < rows; r++) {
+            size_t offset = (row + r) * p->outputs + col + c;
+            __m512 sum = _mm512_loadu_ps(values + r * COLUMNS + c);
+            if (p->fp32_io) {
+                _mm512_storeu_ps((uint8_t *)t->output + offset * sizeof(float), _mm512_add_ps(sum, bias));
+                continue;
+            }
+            // Linear rounds its product to the tensor dtype before adding bias.
+            __m256i product_bits = narrow(sum, p->dtype);
+            __m512 value =
+                p->dtype == REDWOOD_FP16
+                    ? _mm512_cvtph_ps(product_bits)
+                    : _mm512_castsi512_ps(_mm512_slli_epi32(_mm512_cvtepu16_epi32(product_bits), 16));
+            __m256i result = narrow(_mm512_add_ps(value, bias), p->dtype);
+            _mm256_storeu_si256((__m256i *)((uint16_t *)t->output + offset), result);
+        }
+    }
+}
+
+// A dynamic projection can receive a single row during decode. Stream weights without packing.
+SIMD static RedwoodStatus decode(void *opaque, size_t tile, size_t worker) {
+    (void)worker;
+    const Task *t = opaque;
+    const Parameters *p = t->p;
+    size_t first = tile * 16;
+    float values[16];
+    for (size_t i = 0; i < 16; i += 8) {
+        __m512 sums[8] = {0};
+        for (size_t k = 0; k < p->width; k += 16) {
+            if (!(k % 4096) && t->context->is_cancelled(t->context->cancellation_context)) {
+                return REDWOOD_CANCELLED;
+            }
+            __m512 x = p->fp32_io ? _mm512_loadu_ps((const float *)t->input + k)
+                                  : load16((const uint16_t *)t->input + k, p->dtype);
+            for (size_t j = 0; j < 8; ++j) {
+                size_t offset = (first + i + j) * p->width + k;
+                sums[j] = _mm512_fmadd_ps(x, load16(t->weight + offset, p->dtype), sums[j]);
+            }
+        }
+        for (size_t j = 0; j < 8; ++j) {
+            values[i + j] = _mm512_reduce_add_ps(sums[j]);
+        }
+    }
+    store(t, 0, first, 1, 16, values);
+    return REDWOOD_OK;
+}
+
 SIMD static RedwoodStatus multiply(void *opaque, size_t lane, size_t worker) {
     (void)worker;
     const Task *t = opaque;
@@ -149,25 +200,7 @@ SIMD static RedwoodStatus multiply(void *opaque, size_t lane, size_t worker) {
                 }
             }
         }
-        for (size_t c = 0; c < cols; c += 16) {
-            __m512 bias = load16(t->bias + col + c, p->dtype);
-            for (size_t r = 0; r < rows; r++) {
-                size_t offset = (row + r) * p->outputs + col + c;
-                __m512 sum = _mm512_loadu_ps(w->output + r * COLUMNS + c);
-                if (p->fp32_io) {
-                    _mm512_storeu_ps((uint8_t *)t->output + offset * sizeof(float), _mm512_add_ps(sum, bias));
-                    continue;
-                }
-                // Linear rounds its product to the tensor dtype before adding bias.
-                __m256i product_bits = narrow(sum, p->dtype);
-                __m512 value =
-                    p->dtype == REDWOOD_FP16
-                        ? _mm512_cvtph_ps(product_bits)
-                        : _mm512_castsi512_ps(_mm512_slli_epi32(_mm512_cvtepu16_epi32(product_bits), 16));
-                __m256i result = narrow(_mm512_add_ps(value, bias), p->dtype);
-                _mm256_storeu_si256((__m256i *)((uint16_t *)t->output + offset), result);
-            }
-        }
+        store(t, row, col, rows, cols, w->output);
     }
     return REDWOOD_OK;
 }
@@ -183,6 +216,9 @@ REDWOOD_KERNEL RedwoodStatus redwood_x86_dense_bias_avx512(void *const *outputs,
         return REDWOOD_OK;
     }
     Task task = {outputs[0], inputs[0], inputs[1], inputs[2], p, context, scratch, tasks(p)};
+    if (p->rows == 1) {
+        return context->thread_pool->run(context->thread_pool->context, p->outputs / 16, decode, &task);
+    }
     return context->thread_pool->run(context->thread_pool->context, task.lanes, multiply, &task);
 }
 

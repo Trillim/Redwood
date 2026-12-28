@@ -151,6 +151,15 @@ static PACKED_TARGET RedwoodStatus sum_activation(void *opaque, size_t row, size
     return REDWOOD_OK;
 }
 
+// Let one worker own a panel so adjacent rows never bounce between cores.
+static RedwoodStatus pack_panel(void *opaque, size_t tile, size_t worker) {
+    for (size_t k = 0; k < INTERLEAVED_ROWS; ++k) {
+        RedwoodStatus status = sum_activation(opaque, tile * INTERLEAVED_ROWS + k, worker);
+        if (status != REDWOOD_OK) return status;
+    }
+    return REDWOOD_OK;
+}
+
 static PACKED_TARGET __m256i unpack_q4_q5(const Block *block) {
     const __m128i mask = _mm_set1_epi8(15);
     __m128i packed = _mm_loadu_si128((const __m128i *)block->values);
@@ -177,12 +186,64 @@ static PACKED_TARGET void packed_centered_dot(
     }
 }
 
+static __attribute__((target("avx512f"))) inline void store_rows(
+    const Task *task, size_t row, size_t column, __m512 total
+) {
+    float result[16];
+    _mm512_storeu_ps(result, _mm512_div_ps(total, _mm512_loadu_ps(task->activation_scales + row)));
+    for (size_t j = 0; j < 16; ++j) {
+        redwood_store(task->output, (row + j) * task->p->outputs + column,
+                      task->p->output_dtype, (RedwoodValue){.f = result[j]});
+    }
+}
+
 static __attribute__((target("avx2,avx512f,avx512vnni"))) RedwoodStatus centered_prefill_vnni(
     const Task *task, size_t row, size_t first, size_t end, uint32_t dtype
 ) {
-    const Parameters *p = task->p;
     enum { n = INTERLEAVED_ROWS / 16 };
     const int8_t *x = (int8_t *)task->activation_sums + row * task->groups * INTERLEAVED_BYTES;
+    // Share each activation panel across independent output channels.
+    enum { tile = 4 };
+    if (dtype == REDWOOD_GRP_INT4) {
+        const __m512i mask = _mm512_set1_epi8(15);
+        for (; end - first >= tile; first += tile) {
+            __m512 total[tile][n] = {{0}};
+            for (size_t g = 0; g < task->groups; ++g) {
+                if ((g & 31) == 0 && task->context->is_cancelled(task->context->cancellation_context)) {
+                    return REDWOOD_CANCELLED;
+                }
+                const __m512i *panel = (const __m512i *)(x + g * INTERLEAVED_ROWS * INTERLEAVED_BYTES);
+                __m512i sums[tile][n] = {{0}};
+                for (size_t k = 0; k < 4; ++k) {
+                    for (size_t c = 0; c < tile; ++c) {
+                        int bits;
+                        size_t block = (first + c) * task->groups + g;
+                        memcpy(&bits, task->values + block * 16 + k * 4, sizeof(bits));
+                        __m512i w = _mm512_set1_epi32(bits);
+                        __m512i lo = _mm512_and_si512(w, mask);
+                        __m512i hi = _mm512_and_si512(_mm512_srli_epi32(w, 4), mask);
+                        for (size_t r = 0; r < n; ++r) {
+                            sums[c][r] = _mm512_dpbusd_epi32(sums[c][r], lo, _mm512_loadu_si512(panel + k * n + r));
+                            sums[c][r] = _mm512_dpbusd_epi32(sums[c][r], hi, _mm512_loadu_si512(panel + (k + 4) * n + r));
+                        }
+                    }
+                }
+                for (size_t c = 0; c < tile; ++c) {
+                    __m512 scale = _mm512_set1_ps(weight_scale(task, (first + c) * task->groups + g));
+                    for (size_t r = 0; r < n; ++r) {
+                        __m512i offset = _mm512_loadu_si512(panel + 8 * n + r);
+                        __m512 dot = _mm512_cvtepi32_ps(_mm512_sub_epi32(sums[c][r], offset));
+                        total[c][r] = _mm512_add_ps(total[c][r], _mm512_mul_ps(scale, dot));
+                    }
+                }
+            }
+            for (size_t c = 0; c < tile; ++c) {
+                for (size_t r = 0; r < n; ++r) {
+                    store_rows(task, row + r * 16, first + c, total[c][r]);
+                }
+            }
+        }
+    }
     for (size_t column = first; column < end; ++column) {
         __m512 total[n] = {0};
         for (size_t g = 0; g < task->groups; ++g) {
@@ -209,11 +270,7 @@ static __attribute__((target("avx2,avx512f,avx512vnni"))) RedwoodStatus centered
             }
         }
         for (size_t r = 0; r < n; ++r) {
-            float result[16];
-            _mm512_storeu_ps(result, _mm512_div_ps(total[r], _mm512_loadu_ps(task->activation_scales + row + 16 * r)));
-            for (size_t j = 0; j < 16; ++j) {
-                redwood_store(task->output, (row + r * 16 + j) * p->outputs + column, p->output_dtype, (RedwoodValue){.f = result[j]});
-            }
+            store_rows(task, row + r * 16, column, total[r]);
         }
     }
     return REDWOOD_OK;
@@ -379,7 +436,9 @@ REDWOOD_KERNEL RedwoodStatus redwood_x86_packed_quantized_linear_avx512_vnni(
             scratch, &panel, groups, columns, tiles, rows, context,
         };
         RedwoodStatus status = panel.tokens == 1 ? sum_activation(&task, 0, 0)
-            : pool->run(pool->context, panel.tokens, sum_activation, &task);
+            : rows == INTERLEAVED_ROWS
+                ? pool->run(pool->context, panel.tokens / rows, pack_panel, &task)
+                : pool->run(pool->context, panel.tokens, sum_activation, &task);
         if (status != REDWOOD_OK) {
             return status;
         }

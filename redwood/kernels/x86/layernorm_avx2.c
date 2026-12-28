@@ -12,6 +12,7 @@ typedef struct {
     const void *input, *weight, *bias;
     const Parameters *p;
     const RedwoodKernelContext *context;
+    size_t rows_per_task;
 } Task;
 SIMD static __m256 load8(const void *data, size_t index, uint32_t dtype) {
     if (dtype == REDWOOD_FP32) return _mm256_loadu_ps((const float *)data + index);
@@ -56,9 +57,7 @@ SIMD static float sum8(__m256 v) {
     sum = _mm_hadd_ps(sum, sum);
     return _mm_cvtss_f32(_mm_hadd_ps(sum, sum));
 }
-SIMD static RedwoodStatus normalize(void *opaque, size_t row, size_t worker) {
-    (void)worker;
-    const Task *t = opaque;
+SIMD static RedwoodStatus normalize(const Task *t, size_t row) {
     const Parameters *p = t->p;
     if (t->context->is_cancelled(t->context->cancellation_context)) return REDWOOD_CANCELLED;
     __m256 total = _mm256_setzero_ps();
@@ -101,6 +100,19 @@ SIMD static RedwoodStatus normalize(void *opaque, size_t row, size_t worker) {
     }
     return REDWOOD_OK;
 }
+static RedwoodStatus rows(void *opaque, size_t tile, size_t worker) {
+    (void)worker;
+    const Task *t = opaque;
+    size_t first = tile * t->rows_per_task;
+    size_t end = t->p->rows - first < t->rows_per_task ? t->p->rows : first + t->rows_per_task;
+    for (size_t row = first; row < end; ++row) {
+        RedwoodStatus status = normalize(t, row);
+        if (status != REDWOOD_OK) {
+            return status;
+        }
+    }
+    return REDWOOD_OK;
+}
 static bool can_alias(const void *parameters, size_t output, size_t input) {
     if (!parameters) return false;
     const Parameters *p = parameters;
@@ -111,9 +123,15 @@ REDWOOD_KERNEL RedwoodStatus redwood_x86_layernorm_avx2(void *const *outputs, co
     (void)scratch;
     if (context->is_cancelled(context->cancellation_context)) return REDWOOD_CANCELLED;
     const Parameters *p = parameters;
-    Task task = {outputs[0], inputs[0], inputs[1], inputs[2], p, context};
-    return p->rows == 1 ? normalize(&task, 0, 0)
-                        : context->thread_pool->run(context->thread_pool->context, p->rows, normalize, &task);
+    const RedwoodThreadPool *pool = context->thread_pool;
+    size_t group = 1;
+    while (group < 16 && group * 2 <= p->rows / pool->worker_count && p->width <= 8192 / (2 * group)) {
+        group *= 2;
+    }
+    Task task = {outputs[0], inputs[0], inputs[1], inputs[2], p, context, group};
+    if (p->rows == 1) return normalize(&task, 0);
+    size_t tiles = p->rows / group + (p->rows % group != 0);
+    return pool->run(pool->context, tiles, rows, &task);
 }
 REDWOOD_KERNEL const char *redwood_x86_layernorm_avx2_rdl(void) {
     return "from redwood.rdl import *\n"

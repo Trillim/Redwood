@@ -133,6 +133,9 @@ FAST static RedwoodStatus decode(void *opaque, size_t tile, size_t worker) {
     const RedwoodMatmulParameters *p = t->p;
     size_t first = tile * 32, end = p->n - first < 32 ? p->n : first + 32;
     for (size_t col = first; col < end; col += 8) {
+        if (end - col < 8) {
+            return project_rows(t, 0, 1, col, end, p->a_dtype, REDWOOD_FP16);
+        }
         bool prefetch = t->context->thread_pool->worker_count == 1 && p->n - col >= 16;
         __m256 sums[8] = {0};
         for (size_t block = 0; block < p->k; block += 1024) {
@@ -261,7 +264,7 @@ REDWOOD_KERNEL RedwoodStatus redwood_x86_dense_avx2_f16c(void *const *outputs, c
     if (!p->m || !p->n) return REDWOOD_OK;
     (void)scratch;
     Task task = {outputs[0], inputs[0], inputs[1], p, context};
-    if (p->m == 1 && p->b_dtype == REDWOOD_FP16 && p->k % 8 == 0 && p->n % 8 == 0) {
+    if (p->m == 1 && p->b_dtype == REDWOOD_FP16 && p->k % 8 == 0 && p->n >= 8) {
         return context->thread_pool->run(context->thread_pool->context, (p->n + 31) / 32, decode, &task);
     }
     if (use_packed(p)) {

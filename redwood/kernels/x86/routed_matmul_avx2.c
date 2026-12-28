@@ -20,12 +20,12 @@ typedef struct {
     uint32_t a_dtype;
 } RoutedParameters;
 
-enum { Q8_GROUP = 32, Q8_LOCAL_GROUPS = 512, Q8_MAX_WIDTH = 8192, Q8_MAX_BYTES = 8 * 1024 * 1024 };
+enum { Q8_GROUP = 32, Q8_LOCAL_PAIRS = 256, Q8_MAX_WIDTH = 8192, Q8_MAX_BYTES = 8 * 1024 * 1024 };
 
 typedef struct {
-    int8_t codes[Q8_GROUP];
-    float scale;
-} RoutedQ8;
+    int8_t even[Q8_GROUP], odd[Q8_GROUP];
+    float scale[2];
+} RoutedQ8Pair;
 
 typedef struct {
     void *output;
@@ -37,21 +37,25 @@ typedef struct {
     const RedwoodKernelContext *context;
     size_t columns;
     size_t tiles;
-    const RoutedQ8 *quantized;
+    const RoutedQ8Pair *quantized;
 } RoutedTask;
 
-static size_t quantized_groups(const RoutedParameters *p) {
+static inline size_t pairs_per_row(size_t k) {
+    return (k / Q8_GROUP + 1) / 2;
+}
+
+static size_t quantized_pairs(const RoutedParameters *p) {
     if (p->n < 16 || p->k < Q8_GROUP || p->k > Q8_MAX_WIDTH || p->k % Q8_GROUP) {
         return 0;
     }
-    size_t groups = p->k / Q8_GROUP;
+    size_t pairs = pairs_per_row(p->k);
     size_t token_rows = p->a_token_stride == 0 ? 1 : p->tokens;
     size_t route_rows = p->a_route_stride == 0 ? 1 : p->routes;
-    size_t max_groups = Q8_MAX_BYTES / sizeof(RoutedQ8);
-    if (route_rows == 0 || token_rows > max_groups / route_rows / groups) {
+    size_t max_pairs = Q8_MAX_BYTES / sizeof(RoutedQ8Pair);
+    if (route_rows == 0 || token_rows > max_pairs / route_rows / pairs) {
         return 0;
     }
-    return token_rows * route_rows * groups;
+    return token_rows * route_rows * pairs;
 }
 
 static inline float multiply_add(float a, float b, float sum) {
@@ -104,39 +108,27 @@ static inline bool load_activation(const void *data, size_t offset, uint32_t dty
     }
 }
 
-__attribute__((target("avx2"))) static inline __m256i decode_mxfp4(const uint8_t *codes) {
-    const __m128i table = _mm_setr_epi8(0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12);
-    const __m128i mask = _mm_set1_epi8(15);
-    __m128i packed = _mm_loadu_si128((const __m128i *)codes);
-    __m128i low = _mm_shuffle_epi8(table, _mm_and_si128(packed, mask));
-    __m128i high = _mm_shuffle_epi8(table, _mm_and_si128(_mm_srli_epi16(packed, 4), mask));
-    return _mm256_set_m128i(_mm_unpackhi_epi8(low, high), _mm_unpacklo_epi8(low, high));
-}
-
-__attribute__((target("avx2"))) static inline int32_t dot_mxfp4_q8(__m256i weights, __m256i magnitudes,
-                                                                  const int8_t *x) {
-    __m256i activation = _mm256_loadu_si256((const __m256i *)x);
-    __m256i products = _mm256_maddubs_epi16(magnitudes, _mm256_sign_epi8(activation, weights));
-    __m256i sums = _mm256_madd_epi16(products, _mm256_set1_epi16(1));
-    __m128i sum = _mm_add_epi32(_mm256_castsi256_si128(sums), _mm256_extracti128_si256(sums, 1));
-    sum = _mm_hadd_epi32(sum, sum);
-    return _mm_cvtsi128_si32(_mm_hadd_epi32(sum, sum));
-}
-
-static bool quantize_q8_group(const void *data, size_t offset, uint32_t dtype, RoutedQ8 *output) {
+__attribute__((target("avx2"))) static inline bool quantize_q8_group(
+    const void *data, size_t offset, uint32_t dtype, RoutedQ8Pair *output, size_t half
+) {
     float values[Q8_GROUP];
     if (!load_activation(data, offset, dtype, values)) {
         return false;
     }
-    float peak = 0.0f;
-    for (size_t i = 0; i < Q8_GROUP; ++i) {
-        float magnitude = fabsf(values[i]);
-        if (!isfinite(magnitude)) {
-            return false;
-        }
-        if (magnitude > peak) {
-            peak = magnitude;
-        }
+    __m256 v[4];
+    /* Compare magnitudes as integers so a nonfinite lane cannot be hidden by maxps. */
+    __m256i peak8 = _mm256_setzero_si256();
+    for (size_t i = 0; i < 4; ++i) {
+        v[i] = _mm256_loadu_ps(values + i * 8);
+        __m256i positive = _mm256_and_si256(_mm256_castps_si256(v[i]), _mm256_set1_epi32(0x7fffffff));
+        peak8 = _mm256_max_epi32(positive, peak8);
+    }
+    __m128i peak4 = _mm_max_epi32(_mm256_castsi256_si128(peak8), _mm256_extracti128_si256(peak8, 1));
+    peak4 = _mm_max_epi32(peak4, _mm_srli_si128(peak4, 8));
+    peak4 = _mm_max_epi32(peak4, _mm_srli_si128(peak4, 4));
+    float peak = _mm_cvtss_f32(_mm_castsi128_ps(peak4));
+    if (!isfinite(peak)) {
+        return false;
     }
     float scale = peak / 127.0f;
     float inverse = scale != 0.0f ? 1.0f / scale : 0.0f;
@@ -147,14 +139,20 @@ static bool quantize_q8_group(const void *data, size_t offset, uint32_t dtype, R
     if (bits == 0 && peak != 0.0f) {
         return false;
     }
-    output->scale = redwood_fp16(bits);
-    for (size_t i = 0; i < Q8_GROUP; ++i) {
-        /* Adding 1.5 * 2^23 rounds to integer bits in nearest-even mode. */
-        float rounded = values[i] * inverse + 12582912.0f;
-        uint32_t integer;
-        memcpy(&integer, &rounded, sizeof(integer));
-        output->codes[i] = (int8_t)((int32_t)(integer & UINT32_C(0x007fffff)) - INT32_C(0x00400000));
+    output->scale[half] = redwood_fp16(bits);
+    __m256i q[4];
+    for (size_t i = 0; i < 4; ++i) {
+        __m256 scaled = _mm256_mul_ps(v[i], _mm256_set1_ps(inverse));
+        q[i] = _mm256_cvttps_epi32(_mm256_round_ps(scaled, _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC));
     }
+    __m256i packed = _mm256_packs_epi16(_mm256_packs_epi32(q[0], q[1]), _mm256_packs_epi32(q[2], q[3]));
+    /* Deinterleave the even and odd activations to match the packed weight nibbles. */
+    __m128i order = _mm_setr_epi8(0, 2, 4, 6, 8, 10, 12, 14, 1, 3, 5, 7, 9, 11, 13, 15);
+    packed = _mm256_permutevar8x32_epi32(packed, _mm256_setr_epi32(0, 4, 1, 5, 2, 6, 3, 7));
+    packed = _mm256_shuffle_epi8(packed, _mm256_broadcastsi128_si256(order));
+    packed = _mm256_permute4x64_epi64(packed, 0xd8);
+    _mm_storeu_si128((__m128i *)(output->even + 16 * half), _mm256_castsi256_si128(packed));
+    _mm_storeu_si128((__m128i *)(output->odd + 16 * half), _mm256_extracti128_si256(packed, 1));
     return true;
 }
 
@@ -163,60 +161,83 @@ static inline int64_t expert_id(const void *indices, size_t token, size_t route,
     return redwood_load(indices, offset, REDWOOD_INT64).i;
 }
 
-enum { ROUTED_ROWS = 8, ROUTED_MAX_ITEMS = 512, ROUTED_MAX_EXPERTS = 128 };
+enum { ROUTED_ROWS = 8, ROUTED_MAX_ITEMS = 2048, ROUTED_MAX_EXPERTS = 128 };
 
 __attribute__((target("avx2")))
-static RedwoodStatus project_int8(
+static inline __attribute__((always_inline)) RedwoodStatus project_int8(
     const RoutedTask *task, const size_t *items, size_t rows, size_t expert, size_t first, size_t end
 ) {
     const RoutedParameters *p = task->parameters;
     const RedwoodKernelContext *context = task->context;
     size_t groups = p->k / Q8_GROUP;
     size_t rows_per_token = p->a_route_stride == 0 ? 1 : p->routes;
-    const RoutedQ8 *activation[ROUTED_ROWS];
+    const RoutedQ8Pair *activation[ROUTED_ROWS];
     for (size_t row = 0; row < rows; ++row) {
         size_t token = p->a_token_stride == 0 ? 0 : items[row] / p->routes;
         size_t route = p->a_route_stride == 0 ? 0 : items[row] % p->routes;
-        activation[row] = task->quantized + (token * rows_per_token + route) * groups;
+        activation[row] = task->quantized + (token * rows_per_token + route) * pairs_per_row(p->k);
     }
     for (size_t column = first; column < end; ++column) {
         size_t block = (expert * p->n + column) * groups;
-        float sums[ROUTED_ROWS] = {0}, partials[ROUTED_ROWS] = {0};
-        for (size_t group = 0; group < groups; ++group) {
-            if ((group & 31) == 0 && context->is_cancelled(context->cancellation_context)) {
-                return REDWOOD_CANCELLED;
-            }
-            __m256i weights = decode_mxfp4(task->weight + (block + group) * 16);
-            __m256i magnitudes = _mm256_abs_epi8(weights);
-            float weight_scale = redwood_mxfp4_scale(task->scales[block + group]) * 0.5f;
+        __m256 sums[ROUTED_ROWS] = {0};
+        if (context->is_cancelled(context->cancellation_context)) {
+            return REDWOOD_CANCELLED;
+        }
+        const __m128i table = _mm_setr_epi8(0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12);
+        const __m256i lut = _mm256_broadcastsi128_si256(table);
+        const __m256i mask = _mm256_set1_epi8(15);
+        const __m256i replicate = _mm256_setr_epi32(0, 0, 0, 0, 1, 1, 1, 1);
+        /* Each scale covers 32 weights. Process two groups per packed load. */
+        for (size_t g = 0; g < groups; g += 2) {
+            const uint8_t *codes = task->weight + (block + g) * 16;
+            bool tail = g + 1 == groups;
+            __m256i packed = tail ? _mm256_zextsi128_si256(_mm_loadu_si128((const __m128i *)codes))
+                                  : _mm256_loadu_si256((const __m256i *)codes);
+            __m256i low = _mm256_shuffle_epi8(lut, _mm256_and_si256(packed, mask));
+            __m256i high = _mm256_shuffle_epi8(lut, _mm256_and_si256(_mm256_srli_epi16(packed, 4), mask));
+            uint32_t lo = (uint32_t)(task->scales[block + g] - 1) << 23;
+            uint32_t hi = (uint32_t)(task->scales[block + (tail ? g : g + 1)] - 1) << 23;
+            __m256 scale = _mm256_castsi256_ps(_mm256_set_m128i(_mm_set1_epi32(hi), _mm_set1_epi32(lo)));
             for (size_t row = 0; row < rows; ++row) {
-                const RoutedQ8 *x = activation[row] + group;
-                int32_t dot = dot_mxfp4_q8(weights, magnitudes, x->codes);
-                float scale = weight_scale * x->scale;
-                if ((group & 1) == 0) {
-                    partials[row] = scale * (float)dot;
-                } else {
-                    sums[row] += multiply_add(scale, (float)dot, partials[row]);
-                }
+                const RoutedQ8Pair *x = activation[row] + g / 2;
+                __m256i even = _mm256_loadu_si256((const __m256i *)x->even);
+                __m256i odd = _mm256_loadu_si256((const __m256i *)x->odd);
+                __m256i a = _mm256_maddubs_epi16(_mm256_abs_epi8(low), _mm256_sign_epi8(even, low));
+                __m256i b = _mm256_maddubs_epi16(_mm256_abs_epi8(high), _mm256_sign_epi8(odd, high));
+                __m256i dot = _mm256_madd_epi16(_mm256_add_epi16(a, b), _mm256_set1_epi16(1));
+                __m128 sx = _mm_castsi128_ps(_mm_loadl_epi64((const __m128i *)x->scale));
+                __m256 xs = _mm256_permutevar8x32_ps(_mm256_castps128_ps256(sx), replicate);
+                sums[row] = _mm256_add_ps(sums[row], _mm256_mul_ps(_mm256_mul_ps(xs, scale), _mm256_cvtepi32_ps(dot)));
             }
         }
         for (size_t row = 0; row < rows; ++row) {
-            float result = groups % 2 == 0 ? sums[row] : sums[row] + partials[row];
+            __m128 sum = _mm_add_ps(_mm256_castps256_ps128(sums[row]), _mm256_extractf128_ps(sums[row], 1));
+            sum = _mm_hadd_ps(sum, sum);
+            float result = _mm_cvtss_f32(_mm_hadd_ps(sum, sum));
             memcpy((uint8_t *)task->output + (items[row] * p->n + column) * sizeof(result), &result, sizeof(result));
         }
     }
     return REDWOOD_OK;
 }
 
-static RedwoodStatus check_int8_scales(
+__attribute__((target("avx2"))) static RedwoodStatus check_int8_scales(
     const uint8_t *scales, size_t count, const RedwoodKernelContext *context, bool *bounded
 ) {
     *bounded = false;
-    for (size_t i = 0; i < count; ++i) {
-        if ((i & 1023) == 0 && context->is_cancelled(context->cancellation_context)) {
+    /* Bound exponents for the scaled FP32 dot and its accumulation. */
+    size_t i = 0;
+    for (; i + 32 <= count; i += 32) {
+        if (!(i % 4096) && context->is_cancelled(context->cancellation_context)) {
             return REDWOOD_CANCELLED;
         }
-        /* Keep the grouped scale and full-width sum within the FP32 range. */
+        __m256i v = _mm256_loadu_si256((const __m256i *)(scales + i));
+        __m256i lo = _mm256_subs_epu8(_mm256_set1_epi8(32), v);
+        __m256i hi = _mm256_subs_epu8(v, _mm256_set1_epi8((char)212));
+        if (!_mm256_testz_si256(_mm256_or_si256(lo, hi), _mm256_set1_epi8(-1))) {
+            return REDWOOD_OK;
+        }
+    }
+    for (; i < count; ++i) {
         if (scales[i] < 32 || scales[i] > 212) {
             return REDWOOD_OK;
         }
@@ -225,7 +246,7 @@ static RedwoodStatus check_int8_scales(
     return REDWOOD_OK;
 }
 
-static RedwoodStatus project(void *opaque, size_t tile, size_t worker) {
+__attribute__((target("avx2"))) static RedwoodStatus project(void *opaque, size_t tile, size_t worker) {
     (void)worker;
     const RoutedTask *task = opaque;
     const RoutedParameters *p = task->parameters;
@@ -301,7 +322,7 @@ typedef struct {
     const size_t *items;
 } GroupedTask;
 
-static RedwoodStatus project_expert(void *opaque, size_t tile, size_t worker) {
+__attribute__((target("avx2"))) static RedwoodStatus project_expert(void *opaque, size_t tile, size_t worker) {
     const GroupedTask *grouped = opaque;
     RoutedTask *task = grouped->projection;
     const RoutedParameters *p = task->parameters;
@@ -318,6 +339,9 @@ static RedwoodStatus project_expert(void *opaque, size_t tile, size_t worker) {
         return status;
     }
     if (bounded) {
+        if (batch->count == ROUTED_ROWS) {
+            return project_int8(task, items, ROUTED_ROWS, batch->expert, first, end);
+        }
         return project_int8(task, items, batch->count, batch->expert, first, end);
     }
     for (size_t row = 0; row < batch->count; ++row) {
@@ -363,18 +387,18 @@ static RedwoodStatus run_quantized_tiles(RoutedTask *task, size_t tasks) {
     return pool->run(pool->context, batch_count * task->tiles, project_expert, &grouped);
 }
 
-static RedwoodStatus try_routed_int8(RoutedTask *task, size_t tasks, RoutedQ8 *scratch, bool *handled) {
+__attribute__((target("avx2"))) static RedwoodStatus try_routed_int8(RoutedTask *task, size_t tasks, RoutedQ8Pair *scratch, bool *handled) {
     const RoutedParameters *p = task->parameters;
     const RedwoodKernelContext *context = task->context;
-    size_t total = quantized_groups(p);
+    size_t total = quantized_pairs(p);
     if (total == 0) {
         return REDWOOD_OK;
     }
     size_t groups = p->k / Q8_GROUP;
     size_t token_rows = p->a_token_stride == 0 ? 1 : p->tokens;
     size_t route_rows = p->a_route_stride == 0 ? 1 : p->routes;
-    RoutedQ8 local[Q8_LOCAL_GROUPS];
-    RoutedQ8 *quantized = total <= Q8_LOCAL_GROUPS ? local : scratch;
+    RoutedQ8Pair local[Q8_LOCAL_PAIRS];
+    RoutedQ8Pair *quantized = total <= Q8_LOCAL_PAIRS ? local : scratch;
     if (quantized == NULL) {
         return REDWOOD_ERROR;
     }
@@ -383,14 +407,17 @@ static RedwoodStatus try_routed_int8(RoutedTask *task, size_t tasks, RoutedQ8 *s
     for (size_t t = 0; t < token_rows && valid; ++t) {
         for (size_t r = 0; r < route_rows && valid; ++r) {
             size_t start = t * p->a_token_stride + r * p->a_route_stride;
-            RoutedQ8 *row = quantized + (t * route_rows + r) * groups;
+            RoutedQ8Pair *row = quantized + (t * route_rows + r) * pairs_per_row(p->k);
+            if (groups & 1) {
+                memset(&row[groups / 2], 0, sizeof(*row));
+            }
             for (size_t g = 0; g < groups; ++g) {
                 if ((g & 31) == 0 && context->is_cancelled(context->cancellation_context)) {
                     status = REDWOOD_CANCELLED;
                     valid = false;
                     break;
                 }
-                if (!quantize_q8_group(task->activation, start + g * Q8_GROUP, p->a_dtype, row + g)) {
+                if (!quantize_q8_group(task->activation, start + g * Q8_GROUP, p->a_dtype, row + g / 2, g & 1)) {
                     valid = false;
                     break;
                 }
@@ -408,7 +435,7 @@ static RedwoodStatus try_routed_int8(RoutedTask *task, size_t tasks, RoutedQ8 *s
 
 static inline RedwoodStatus routed_matmul(
     void *output, const void *activation, const uint8_t *weight, const void *indices,
-    const RoutedParameters *p, RoutedQ8 *scratch, const RedwoodKernelContext *context
+    const RoutedParameters *p, RoutedQ8Pair *scratch, const RedwoodKernelContext *context
 ) {
     if (context->is_cancelled(context->cancellation_context)) {
         return REDWOOD_CANCELLED;
@@ -446,8 +473,6 @@ static inline RedwoodStatus routed_matmul(
     return run_tiles(&task, tasks);
 }
 
-
-
 static RedwoodStatus requirements(const void *parameters, size_t *inputs, size_t *outputs, size_t *scratch) {
     const RoutedParameters *p = parameters;
     inputs[0] = inputs[1] = inputs[2] = outputs[0] = *scratch = 0;
@@ -475,12 +500,12 @@ static RedwoodStatus requirements(const void *parameters, size_t *inputs, size_t
     outputs[0] = p->tokens * p->routes * p->n * sizeof(float);
     /* Runtime rows can be smaller than the arena's bound and still qualify for Q8. */
     if (p->n >= 16) {
-        size_t groups_per_row = (p->k < Q8_MAX_WIDTH ? p->k : Q8_MAX_WIDTH) / Q8_GROUP;
-        size_t max_groups = Q8_MAX_BYTES / sizeof(RoutedQ8);
+        size_t per_row = pairs_per_row(p->k < Q8_MAX_WIDTH ? p->k : Q8_MAX_WIDTH);
+        size_t max_pairs = Q8_MAX_BYTES / sizeof(RoutedQ8Pair);
         size_t rows = p->tokens * p->routes;
-        size_t groups = rows > max_groups / groups_per_row ? max_groups : rows * groups_per_row;
-        if (groups > Q8_LOCAL_GROUPS) {
-            *scratch = groups * sizeof(RoutedQ8);
+        size_t pairs = rows > max_pairs / per_row ? max_pairs : rows * per_row;
+        if (pairs > Q8_LOCAL_PAIRS) {
+            *scratch = pairs * sizeof(RoutedQ8Pair);
         }
     }
     return REDWOOD_OK;
@@ -490,7 +515,31 @@ REDWOOD_KERNEL RedwoodStatus redwood_x86_routed_matmul_avx2(
     void *const *outputs, const void *const *inputs, void *scratch,
     const void *parameters, const RedwoodKernelContext *context
 ) {
-    return routed_matmul(outputs[0], inputs[0], inputs[1], inputs[2], parameters, scratch, context);
+    const RoutedParameters *p = parameters;
+    if (p->tokens && p->a_token_stride && p->routes && p->routes <= ROUTED_MAX_ITEMS &&
+        p->n >= 16 && p->k >= Q8_GROUP && p->k <= Q8_MAX_WIDTH && !(p->k % Q8_GROUP)) {
+        /* Bound both the expert lists and Q8 scratch independently of the prompt length. */
+        size_t route_rows = p->a_route_stride ? p->routes : 1;
+        size_t rows = Q8_MAX_BYTES / sizeof(RoutedQ8Pair) / pairs_per_row(p->k) / route_rows;
+        if (rows > ROUTED_MAX_ITEMS / p->routes) {
+            rows = ROUTED_MAX_ITEMS / p->routes;
+        }
+        if (rows && p->tokens > rows) {
+            RoutedParameters part = *p;
+            for (size_t base = 0; base < p->tokens; base += part.tokens) {
+                part.tokens = p->tokens - base < rows ? p->tokens - base : rows;
+                const uint8_t *x = (const uint8_t *)inputs[0] + base * p->a_token_stride * redwood_itemsize(p->a_dtype);
+                const uint8_t *idx = (const uint8_t *)inputs[2] + base * p->index_token_stride * sizeof(int64_t);
+                float *out = (float *)outputs[0] + base * p->routes * p->n;
+                RedwoodStatus status = routed_matmul(out, x, inputs[1], idx, &part, scratch, context);
+                if (status != REDWOOD_OK) {
+                    return status;
+                }
+            }
+            return REDWOOD_OK;
+        }
+    }
+    return routed_matmul(outputs[0], inputs[0], inputs[1], inputs[2], p, scratch, context);
 }
 
 REDWOOD_KERNEL const char *redwood_x86_routed_matmul_avx2_rdl(void) {
@@ -543,7 +592,7 @@ REDWOOD_KERNEL const RedwoodParameterSchema *redwood_x86_routed_matmul_avx2_para
     static const size_t outputs[] = {1};
     static const RedwoodParameterSchema schema = {
         sizeof(RoutedParameters), REDWOOD_ALIGNOF(RoutedParameters), sizeof(fields) / sizeof(fields[0]),
-        fields, 3, 1, requirements, NULL, inputs, outputs, REDWOOD_ALIGNOF(RoutedQ8)
+        fields, 3, 1, requirements, NULL, inputs, outputs, REDWOOD_ALIGNOF(RoutedQ8Pair)
     };
     return &schema;
 }

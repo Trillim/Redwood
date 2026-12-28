@@ -508,6 +508,7 @@ SIMD static RedwoodStatus decode_group(void *opaque, size_t index, size_t worker
             case 6: ok = group_block(p, k, v, query, part, count, 6, scale); break;
             case 4: ok = group_block(p, k, v, query, part, count, 4, scale); break;
             case 3: ok = group_block(p, k, v, query, part, count, 3, scale); break;
+            case 1: ok = group_block(p, k, v, query, part, count, 1, scale); break;
             default: ok = group_block(p, k, v, query, part, count, 2, scale); break;
         }
         if (!ok) {
@@ -563,6 +564,7 @@ REDWOOD_KERNEL RedwoodStatus redwood_x86_attention_16bit_blas_avx2(
         else if (ratio % 4 == 0) width = 4;
         else if (ratio % 3 == 0) width = 3;
         else if (ratio % 2 == 0) width = 2;
+        else if (ratio == 1 && p->q_dtype == REDWOOD_FP16) width = 1;
         if (width && p->heads / width <= MAX_TASKS) {
             size_t groups = p->heads / width;
             size_t workers = context->thread_pool->worker_count;

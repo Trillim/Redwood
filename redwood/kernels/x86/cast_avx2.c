@@ -79,12 +79,30 @@ SIMD static void store8(void *data, size_t index, uint32_t dtype, __m256 value) 
         return;
     }
     if (dtype == REDWOOD_FP16) {
-        float lanes[8];
-        _mm256_storeu_ps(lanes, value);
-        for (size_t lane = 0; lane < 8; ++lane) {
-            RedwoodValue item = {.f = lanes[lane]};
-            redwood_store(data, index + lane, dtype, item);
+        __m256i bits = _mm256_castps_si256(value);
+        __m256i sign = _mm256_and_si256(_mm256_srli_epi32(bits, 16), _mm256_set1_epi32(0x8000));
+        __m256i x = _mm256_and_si256(bits, _mm256_set1_epi32(INT32_MAX));
+        __m256i one = _mm256_set1_epi32(1);
+        // Round ties to even before rebiasing the exponent. Carry naturally rounds to infinity.
+        __m256i odd = _mm256_and_si256(_mm256_srli_epi32(x, 13), one);
+        __m256i rounded = _mm256_add_epi32(x, _mm256_add_epi32(_mm256_set1_epi32(0xfff), odd));
+        __m256i normal = _mm256_sub_epi32(_mm256_srli_epi32(rounded, 13), _mm256_set1_epi32(112 << 10));
+        normal = _mm256_min_epi32(normal, _mm256_set1_epi32(0x7c00));
+        __m256i fraction = _mm256_and_si256(x, _mm256_set1_epi32(0x7fffff));
+        __m256i small = _mm256_cmpgt_epi32(_mm256_set1_epi32(113 << 23), x);
+        if (!_mm256_testz_si256(small, small)) {
+            __m256i m = _mm256_or_si256(fraction, _mm256_set1_epi32(0x800000));
+            __m256i shift = _mm256_sub_epi32(_mm256_set1_epi32(126), _mm256_srli_epi32(x, 23));
+            __m256i half = _mm256_sllv_epi32(one, _mm256_sub_epi32(shift, one));
+            __m256i bias = _mm256_add_epi32(_mm256_sub_epi32(half, one), _mm256_and_si256(_mm256_srlv_epi32(m, shift), one));
+            __m256i subnormal = _mm256_srlv_epi32(_mm256_add_epi32(m, bias), shift);
+            normal = _mm256_blendv_epi8(normal, subnormal, small);
         }
+        __m256i nan = _mm256_cmpgt_epi32(x, _mm256_set1_epi32(0x7f800000));
+        __m256i payload = _mm256_or_si256(_mm256_srli_epi32(fraction, 13), _mm256_set1_epi32(0x7e00));
+        __m256i h = _mm256_or_si256(sign, _mm256_blendv_epi8(normal, payload, nan));
+        _mm_storeu_si128((__m128i *)((uint16_t *)data + index),
+                         _mm_packus_epi32(_mm256_castsi256_si128(h), _mm256_extracti128_si256(h, 1)));
         return;
     }
     __m256i bits = _mm256_castps_si256(value);
@@ -131,6 +149,15 @@ static void convert_chunk(
 SIMD static void convert_strided(const Task *task, size_t output_index, size_t input_index, size_t count, size_t stride) {
     const Parameters *p = task->p;
     size_t i=0;
+    if (p->input_dtype == REDWOOD_BF16 && p->output_dtype == REDWOOD_FP32 && stride == 2) {
+        const uint16_t *input = (const uint16_t *)task->input + input_index;
+        float *output = (float *)task->output + output_index;
+        // One more element must exist to load the final pair on an odd-offset view.
+        for (; count - i > 8; i += 8) {
+            __m256i pairs = _mm256_loadu_si256((const __m256i *)(input + 2 * i));
+            _mm256_storeu_ps(output + i, _mm256_castsi256_ps(_mm256_slli_epi32(pairs, 16)));
+        }
+    }
     if (p->input_dtype == REDWOOD_FP32 && stride <= INT32_MAX / 7) {
         __m256i offsets=_mm256_mullo_epi32(_mm256_setr_epi32(0,1,2,3,4,5,6,7),_mm256_set1_epi32((int32_t)stride));
         const float *input=(const float *)task->input+input_index;
