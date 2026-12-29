@@ -15,10 +15,10 @@ enum { TILE = 4 };
 
 // Shifting a pair of bits into the high bits of a half maps 01, 00, 11, 10
 // to 2, 0, -2, -0. The table check in bind covers both zero codes.
-static float4 levels(uint bits) {
+static half4 levels(uint bits) {
     uint even = (bits << 14) & 0xc000c000;
     uint odd = (bits << 6) & 0xc000c000;
-    return float4(half4(as_type<half2>(even), as_type<half2>(odd))).xzyw * -0.5f;
+    return half4(as_type<half2>(even), as_type<half2>(odd)).xzyw * -0.5h;
 }
 
 kernel void project(
@@ -43,40 +43,59 @@ kernel void project(
     size_t base = (expert * p.rows + row) * groups;
     size_t offset = (p.shared ? item / p.routes : item) * (p.k / 4);
     float4 sums(0);
-    for (size_t i = lane; i < groups; i += 32) {
-        float4 a, b, c, d;
-        size_t first = offset + i * 4;
-        if (p.int8) {
-            device const packed_char4 *x = reinterpret_cast<device const packed_char4 *>(input) + first;
-            a = float4(x[0]);
-            b = float4(x[1]);
-            c = float4(x[2]);
-            d = float4(x[3]);
-        } else {
-            device const packed_ushort4 *x = reinterpret_cast<device const packed_ushort4 *>(input) + first;
-            a = as_type<float4>(uint4(x[0]) << 16);
-            b = as_type<float4>(uint4(x[1]) << 16);
-            c = as_type<float4>(uint4(x[2]) << 16);
-            d = as_type<float4>(uint4(x[3]) << 16);
-        }
-        #pragma clang loop unroll(full)
-        for (uint j = 0; j < TILE; ++j) {
-            size_t index = base + min(size_t(j), p.rows - row - 1) * groups + i;
-            uchar4 ids = codes[index];
-            float sum;
-            if (p.ternary) {
-                uint word = as_type<uint>(ids) ^ 0x55555555;
-                float4 total = 0;
-                #pragma clang loop unroll(full)
-                for (uint h = 0; h < 4; ++h) {
-                    total += float4(a[h], b[h], c[h], d[h]) * levels(word >> (h * 2));
-                }
-                sum = dot(total, float4(1));
-            } else {
-                sum = dot(a, float4(values[ids.x])) + dot(b, float4(values[ids.y]))
-                    + dot(c, float4(values[ids.z])) + dot(d, float4(values[ids.w]));
+    if (p.int8 && p.ternary) {
+        // Each 16-term ternary dot is an integer in [-2048, 2048], exact in half.
+        for (size_t i = lane; i < groups; i += 32) {
+            device const packed_char4 *x = reinterpret_cast<device const packed_char4 *>(input) + offset + i * 4;
+            half4 a = half4(char4(x[0])), b = half4(char4(x[1]));
+            half4 c = half4(char4(x[2])), d = half4(char4(x[3]));
+            half4 v0(a.x, b.x, c.x, d.x), v1(a.y, b.y, c.y, d.y);
+            half4 v2(a.z, b.z, c.z, d.z), v3(a.w, b.w, c.w, d.w);
+            #pragma clang loop unroll(full)
+            for (uint j = 0; j < TILE; ++j) {
+                size_t index = base + min(size_t(j), p.rows - row - 1) * groups + i;
+                uint word = as_type<uint>(uchar4(codes[index])) ^ 0x55555555;
+                half4 total = v0 * levels(word) + v1 * levels(word >> 2)
+                            + v2 * levels(word >> 4) + v3 * levels(word >> 6);
+                sums[j] += float(dot(total, half4(1))) * float(scales[index]);
             }
-            sums[j] += sum * float(scales[index]);
+        }
+    } else {
+        for (size_t i = lane; i < groups; i += 32) {
+            float4 a, b, c, d;
+            size_t first = offset + i * 4;
+            if (p.int8) {
+                device const packed_char4 *x = reinterpret_cast<device const packed_char4 *>(input) + first;
+                a = float4(x[0]);
+                b = float4(x[1]);
+                c = float4(x[2]);
+                d = float4(x[3]);
+            } else {
+                device const packed_ushort4 *x = reinterpret_cast<device const packed_ushort4 *>(input) + first;
+                a = as_type<float4>(uint4(x[0]) << 16);
+                b = as_type<float4>(uint4(x[1]) << 16);
+                c = as_type<float4>(uint4(x[2]) << 16);
+                d = as_type<float4>(uint4(x[3]) << 16);
+            }
+            #pragma clang loop unroll(full)
+            for (uint j = 0; j < TILE; ++j) {
+                size_t index = base + min(size_t(j), p.rows - row - 1) * groups + i;
+                uchar4 ids = codes[index];
+                float sum;
+                if (p.ternary) {
+                    uint word = as_type<uint>(ids) ^ 0x55555555;
+                    float4 total = 0;
+                    #pragma clang loop unroll(full)
+                    for (uint h = 0; h < 4; ++h) {
+                        total += float4(a[h], b[h], c[h], d[h]) * float4(levels(word >> (h * 2)));
+                    }
+                    sum = dot(total, float4(1));
+                } else {
+                    sum = dot(a, float4(values[ids.x])) + dot(b, float4(values[ids.y]))
+                        + dot(c, float4(values[ids.z])) + dot(d, float4(values[ids.w]));
+                }
+                sums[j] += sum * float(scales[index]);
+            }
         }
     }
     float4 reduced = simd_sum(sums);
