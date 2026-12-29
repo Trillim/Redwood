@@ -518,6 +518,38 @@ static RedwoodStatus project_lowbit_decode(const Task *task, size_t row, size_t 
         }
         sums[g] = vaddvq_s16(sum);
     }
+    if (task->p->weight_dtype == REDWOOD_GRP_TERNARY && !(groups % 4) && groups == task->groups) {
+        // Load four consecutive scales instead of gathering one from each output.
+        for (size_t column = first; column < end; ++column) {
+            uint8x16_t invalid = vdupq_n_u8(0);
+            float32x4_t total = vdupq_n_f32(0);
+            for (size_t g = 0; g < groups; g += 4) {
+                if (!(g % 64) && task->context->is_cancelled(task->context->cancellation_context)) return REDWOOD_CANCELLED;
+                size_t offset = column * groups + g;
+                int32x4_t dots[4];
+                for (size_t j = 0; j < 4; ++j) {
+                    const uint8_t *codes = task->values + (offset + j) * 32;
+                    uint8x16_t a = vld1q_u8(codes), b = vld1q_u8(codes + 16);
+                    invalid = vorrq_u8(invalid, vorrq_u8(vandq_u8(a, vshrq_n_u8(a, 1)), vandq_u8(b, vshrq_n_u8(b, 1))));
+                    dots[j] = ternary_dot(input + (g + j) * LOWBIT_WIDTH, a, b);
+                }
+                int32x4_t dot = vpaddq_s32(vpaddq_s32(dots[0], dots[1]), vpaddq_s32(dots[2], dots[3]));
+                dot = vsubw_s16(dot, vld1_s16(sums + g));
+                uint16x4_t bits;
+                memcpy(&bits, task->scales + offset * 2, sizeof(bits));
+                float32x4_t scale = vreinterpretq_f32_u32(vshll_n_u16(bits, 16));
+                total = vfmaq_f32(total, vcvtq_f32_s32(dot), scale);
+            }
+            if (vmaxvq_u8(vandq_u8(invalid, vdupq_n_u8(0x55)))) {
+                RedwoodStatus status = project_columns(task, row, 1, column, column + 1);
+                if (status != REDWOOD_OK) return status;
+            } else {
+                RedwoodValue value = {.f = vaddvq_f32(total) / task->activation_scales[row]};
+                redwood_store(task->output, row * task->p->outputs + column, task->p->output_dtype, value);
+            }
+        }
+        return REDWOOD_OK;
+    }
     if (task->p->weight_dtype == REDWOOD_GRP_BINARY) {
         return project_dotprod_columns(task, row, 1, first, end, REDWOOD_GRP_BINARY, sums);
     }

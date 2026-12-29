@@ -17,6 +17,7 @@ typedef struct {
     void *output;
     int8_t *codes;
     float *scales;
+    int32_t *sums;
     atomic_bool ordinary;
     const Parameters *p;
     const RedwoodKernelContext *context;
@@ -64,6 +65,11 @@ static RedwoodStatus requirements(const void *parameters, size_t *inputs, size_t
     inputs[0] = count * in_bytes;
     outputs[0] = p->tokens * p->outputs * out_bytes;
     *scratch = ((count + 3) & ~(size_t)3) + p->tokens * sizeof(float);
+    size_t groups = p->width / LOWBIT_WIDTH;
+    if (groups > (SIZE_MAX - *scratch) / sizeof(int32_t)) {
+        return REDWOOD_ERROR;
+    }
+    *scratch += groups * sizeof(int32_t);
     return REDWOOD_OK;
 }
 
@@ -241,35 +247,52 @@ AVX2 static inline __m256i packed_dot(const int8_t *x, const uint8_t *weight, __
         _mm256_and_si256(_mm256_srli_epi16(packed, 2), mask), _mm256_and_si256(packed, mask));
 }
 
-AVX2 static RedwoodStatus project_columns(
-    const Task *task, size_t row, size_t column, size_t groups, float totals[][4],
-    size_t start, size_t count, int16_t sums[][4]
-) {
-    const uint8_t *scales = task->weight + task->p->outputs * groups * LOWBIT_BYTES;
-    __m128 acc = _mm_setr_ps(totals[0][0], totals[1][0], totals[2][0], totals[3][0]);
-    __m256i invalid[4] = {0};
-    for (size_t g = start; g < start + count; ++g) {
-        if ((g & 15) == 0 && task->context->is_cancelled(task->context->cancellation_context)) {
+AVX2 static RedwoodStatus prepare_sums(Task *task) {
+    size_t full = task->p->width / LOWBIT_WIDTH;
+    __m256i one = _mm256_set1_epi8(1);
+    for (size_t g = 0; g < full; ++g) {
+        if (!(g % 16) && task->context->is_cancelled(task->context->cancellation_context)) {
             return REDWOOD_CANCELLED;
         }
-        size_t block = column * groups + g;
-        const int8_t *x = task->codes + row * task->p->width + g * LOWBIT_WIDTH;
+        task->sums[g] = sum_products(dot(task->codes + g * LOWBIT_WIDTH, one, one, one, one));
+    }
+    return REDWOOD_OK;
+}
+
+// Decode streams adjacent groups of one output at a time, sharing corrections across all columns.
+AVX2 static RedwoodStatus project_one(const Task *task, size_t column, size_t groups, float *total) {
+    size_t count = task->p->width / LOWBIT_WIDTH;
+    size_t first = column * groups;
+    const uint8_t *weights = task->weight + first * LOWBIT_BYTES;
+    const uint8_t *scales = task->weight + task->p->outputs * groups * LOWBIT_BYTES + first * 2;
+    const int8_t *x = task->codes;
+    const int32_t *sums = task->sums;
+    __m128 acc = _mm_setzero_ps();
+    __m256i invalid = _mm256_setzero_si256();
+    size_t g = 0;
+    for (; g + 4 <= count; g += 4) {
+        if (!(g % 16) && task->context->is_cancelled(task->context->cancellation_context)) {
+            return REDWOOD_CANCELLED;
+        }
         __m256i products[4];
-        uint16_t bits[4];
         for (size_t j = 0; j < 4; ++j) {
-            products[j] = packed_dot(x, task->weight + (block + j * groups) * LOWBIT_BYTES, &invalid[j]);
-            memcpy(&bits[j], scales + (block + j * groups) * 2, sizeof(uint16_t));
+            products[j] = packed_dot(x + (g + j) * LOWBIT_WIDTH, weights + (g + j) * LOWBIT_BYTES, &invalid);
         }
         __m128i dots = reduce_four(products[0], products[1], products[2], products[3]);
-        dots = _mm_sub_epi32(dots, _mm_set1_epi32(sums[g - start][0]));
-        __m128 scale = _mm_castsi128_ps(_mm_unpacklo_epi16(_mm_setzero_si128(), _mm_loadl_epi64((const __m128i *)bits)));
+        dots = _mm_sub_epi32(dots, _mm_loadu_si128((const __m128i *)(sums + g)));
+        __m128i bits = _mm_loadl_epi64((const __m128i *)(scales + 2 * g));
+        __m128 scale = _mm_castsi128_ps(_mm_unpacklo_epi16(_mm_setzero_si128(), bits));
         acc = _mm_fmadd_ps(_mm_cvtepi32_ps(dots), scale, acc);
     }
-    float result[4];
-    _mm_storeu_ps(result, acc);
-    for (size_t j = 0; j < 4; ++j) {
-        totals[j][0] = _mm256_testz_si256(invalid[j], _mm256_set1_epi8(0x55)) ? result[j] : NAN;
+    __m128 halves = _mm_add_ps(acc, _mm_movehl_ps(acc, acc));
+    float value = _mm_cvtss_f32(_mm_add_ss(halves, _mm_shuffle_ps(halves, halves, 1)));
+    for (; g < count; ++g) {
+        __m256i products = packed_dot(x + g * LOWBIT_WIDTH, weights + g * LOWBIT_BYTES, &invalid);
+        uint16_t bits;
+        memcpy(&bits, scales + 2 * g, sizeof(bits));
+        value = fmaf((float)(sum_products(products) - sums[g]), redwood_bf16(bits), value);
     }
+    *total = _mm256_testz_si256(invalid, _mm256_set1_epi8(0x55)) ? value : NAN;
     return REDWOOD_OK;
 }
 
@@ -284,7 +307,17 @@ AVX2 static RedwoodStatus project(void *opaque, size_t index, size_t worker) {
     size_t groups = p->width / 128 + (p->width % 128 != 0);
     bool ordinary = atomic_load_explicit(&task->ordinary, memory_order_relaxed);
     float tile[16][4] = {0};
-    if (ordinary) {
+    if (ordinary && p->tokens == 1) {
+        for (size_t column = first; column < end; ++column) {
+            if (task->context->is_cancelled(task->context->cancellation_context)) {
+                return REDWOOD_CANCELLED;
+            }
+            RedwoodStatus status = project_one(task, column, groups, tile[column - first]);
+            if (status != REDWOOD_OK) {
+                return status;
+            }
+        }
+    } else if (ordinary) {
         size_t full = p->width / LOWBIT_WIDTH;
         for (size_t start = 0; start < full; start += 256) {
             size_t count = full - start < 256 ? full - start : 256;
@@ -300,17 +333,7 @@ AVX2 static RedwoodStatus project(void *opaque, size_t index, size_t worker) {
                     sums[g][r] = (int16_t)sum_products(dot(x, one, one, one, one));
                 }
             }
-            size_t column = first;
-            if (rows == 1) {
-                // Share one activation group across four columns, keeping each column's FMA order.
-                for (; end - column >= 4; column += 4) {
-                    RedwoodStatus status = project_columns(task, row, column, groups, &tile[column - first], start, count, sums);
-                    if (status != REDWOOD_OK) {
-                        return status;
-                    }
-                }
-            }
-            for (; column < end; ++column) {
+            for (size_t column = first; column < end; ++column) {
                 float *totals = tile[column - first];
                 RedwoodStatus status;
                 if (rows == 4) {
@@ -393,12 +416,19 @@ REDWOOD_KERNEL RedwoodStatus redwood_x86_auto_ternary_linear(
         return status;
     }
     size_t count = p->tokens * p->width;
-    Task task = {inputs[0], inputs[1], outputs[0], scratch,
-        (float *)((uint8_t *)scratch + ((count + 3) & ~(size_t)3)), ATOMIC_VAR_INIT(true), p, context};
+    float *scales = (float *)((uint8_t *)scratch + ((count + 3) & ~(size_t)3));
+    Task task = {inputs[0], inputs[1], outputs[0], scratch, scales,
+        (int32_t *)(scales + p->tokens), ATOMIC_VAR_INIT(true), p, context};
     status = p->tokens == 1 ? prepare_row(&task, 0, 0) :
         context->thread_pool->run(context->thread_pool->context, p->tokens, prepare_row, &task);
     if (status != REDWOOD_OK) {
         return status;
+    }
+    if (p->tokens == 1 && atomic_load_explicit(&task.ordinary, memory_order_relaxed)) {
+        status = prepare_sums(&task);
+        if (status != REDWOOD_OK) {
+            return status;
+        }
     }
     size_t tiles = p->outputs / 16 + (p->outputs % 16 != 0);
     size_t rows = p->tokens / 4 + (p->tokens % 4 != 0);
