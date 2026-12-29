@@ -4,13 +4,13 @@
 enum { CHANNEL_TILE = 128 };
 
 typedef struct {
-    size_t tokens, channels, taps, token_stride;
+    size_t tokens, channels, taps, token_stride, biased;
 } Parameters;
 
 typedef struct {
     const Parameters *p;
     const RedwoodKernelContext *context;
-    const float *x, *weight, *previous;
+    const float *x, *weight, *previous, *bias;
     float *result, *next;
 } Task;
 
@@ -25,6 +25,7 @@ static RedwoodStatus requirements(
         !redwood_span(2, shape, strides, &span) || span > SIZE_MAX / sizeof(float)) {
         return REDWOOD_ERROR;
     }
+    inputs[3] = p->biased ? p->channels * sizeof(float) : 0;
     inputs[0] = span * sizeof(float);
     inputs[1] = p->channels * p->taps * sizeof(float);
     inputs[2] = outputs[1] = p->channels * (p->taps - 1) * sizeof(float);
@@ -90,6 +91,7 @@ static RedwoodStatus four_taps(const Task *task, size_t first, size_t end) {
                 sum = vfmaq_f32(sum, h.val[1], w.val[1]);
                 sum = vfmaq_f32(sum, h.val[2], w.val[2]);
                 sum = vfmaq_f32(sum, x, w.val[3]);
+                if (task->bias) sum = vaddq_f32(sum, vld1q_f32(task->bias + c));
                 vst1q_f32(task->result + t * p->channels + c, silu(sum));
                 h.val[0] = h.val[1];
                 h.val[1] = h.val[2];
@@ -132,6 +134,7 @@ static RedwoodStatus convolve(void *data, size_t tile, size_t worker) {
                 }
                 sum += sample(task, c, t + k) * task->weight[c * p->taps + k];
             }
+            if (task->bias) sum += task->bias[c];
             float e = expf(-fabsf(sum));
             task->result[t * p->channels + c] = sum * ((sum >= 0 ? 1.0f : e) / (1.0f + e));
         }
@@ -154,19 +157,19 @@ REDWOOD_KERNEL RedwoodStatus redwood_neon_causal_conv(
         return REDWOOD_CANCELLED;
     }
     const Parameters *p = parameters;
-    size_t sizes[3], spans[2], workspace;
+    size_t sizes[4], spans[2], workspace;
     RedwoodStatus status = requirements(p, sizes, spans, &workspace);
     if (status != REDWOOD_OK) {
         return status;
     }
-    Task task = {p, context, inputs[0], inputs[1], inputs[2], outputs[0], outputs[1]};
+    Task task = {p, context, inputs[0], inputs[1], inputs[2], p->biased ? inputs[3] : NULL, outputs[0], outputs[1]};
     size_t tiles = (p->channels + CHANNEL_TILE - 1) / CHANNEL_TILE;
     const RedwoodThreadPool *pool = context->thread_pool;
     return tiles == 1 ? convolve(&task, 0, 0) : pool->run(pool->context, tiles, convolve, &task);
 }
 
 REDWOOD_KERNEL const char *redwood_neon_causal_conv_rdl(void) {
-    return "from redwood.rdl import Concat, Conv, Permute, Silu, Slice, Tensor\n"
+    return "from redwood.rdl import Add, Concat, Conv, Permute, Silu, Slice, Tensor\n"
            "from redwood.compiler.kernels.bindings import _contiguous_strides\n"
            "def pattern(x: Tensor, weight: Tensor, previous: Tensor, *, kernel: tuple, groups: int):\n"
            "    if len(kernel) != 1 or kernel[0] < 2:\n"
@@ -176,22 +179,37 @@ REDWOOD_KERNEL const char *redwood_neon_causal_conv_rdl(void) {
            "    activated = Silu(Permute(result, (1, 0)))\n"
            "    tail = Slice(sequence, axis=1, start=-(kernel[0] - 1), rank=2)\n"
            "    return activated, tail\n"
+           "def biased(x: Tensor, weight: Tensor, previous: Tensor, bias: Tensor, *, kernel: tuple, groups: int):\n"
+           "    if len(kernel) != 1 or kernel[0] < 2:\n"
+           "        raise ValueError('causal convolution requires history')\n"
+           "    x = Slice(x, axis=1, stop=groups, rank=2)\n"
+           "    sequence = Concat((previous, Permute(x, (1, 0))), axis=1, rank=2)\n"
+           "    result = Conv(sequence, weight, kernel=kernel, groups=groups)\n"
+           "    activated = Silu(Add(Permute(result, (1, 0)), bias))\n"
+           "    tail = Slice(sequence, axis=1, start=-(kernel[0] - 1), rank=2)\n"
+           "    return activated, tail\n"
+           "physical_inputs = ('x', 'weight', 'previous', 'weight')\n"
+           "pattern_variants = {biased: ('x', 'weight', 'previous', 'bias')}\n"
            "def bind(c):\n"
            "    x, w, previous = (c.inputs[k] for k in ('x', 'weight', 'previous'))\n"
            "    groups, taps = c.attrs['groups'], c.attrs['kernel'][0]\n"
-           "    if (len(x.shape) != 2 or x.shape[1].value != groups or\n"
+           "    if (len(x.shape) != 2 or (x.shape[1].value or 0) < groups or\n"
            "        tuple(d.value for d in w.shape) != (groups, 1, taps) or\n"
            "        tuple(d.value for d in previous.shape) != (groups, taps - 1)):\n"
            "        raise ValueError('expected depthwise weights and matching history')\n"
+           "    if 'bias' not in c.inputs and x.shape[1].value != groups:\n"
+           "        raise ValueError('expected one filter per channel')\n"
            "    xs = x.strides or _contiguous_strides(x.shape)\n"
            "    if x.dtype != 'fp32' or xs[1].value != 1:\n"
            "        raise ValueError('expected FP32 input with contiguous channels')\n"
-           "    for v in (w, previous):\n"
+           "    if 'bias' in c.inputs and c.inputs['bias'].shape != w.shape[:1]:\n"
+           "        raise ValueError('expected one bias per channel')\n"
+           "    for v in (w, previous, c.inputs.get('bias', w)):\n"
            "        if v.dtype != 'fp32' or (v.strides and v.strides != _contiguous_strides(v.shape)):\n"
            "            raise ValueError('expected contiguous FP32 weights and history')\n"
            "    if any(v.dtype != 'fp32' for v in c.outputs):\n"
            "        raise ValueError('expected FP32 outputs')\n"
-           "    return dict(tokens=x.shape[0], channels=groups, taps=taps, token_stride=xs[0])\n";
+           "    return dict(tokens=x.shape[0], channels=groups, taps=taps, token_stride=xs[0], biased=int('bias' in c.inputs))\n";
 }
 
 REDWOOD_KERNEL const RedwoodParameterSchema *redwood_neon_causal_conv_parameters(void) {
@@ -199,11 +217,12 @@ REDWOOD_KERNEL const RedwoodParameterSchema *redwood_neon_causal_conv_parameters
         {"tokens", "size_t", offsetof(Parameters, tokens), NULL},
         {"channels", "size_t", offsetof(Parameters, channels), NULL},
         {"taps", "size_t", offsetof(Parameters, taps), NULL},
-        {"token_stride", "size_t", offsetof(Parameters, token_stride), NULL}
+        {"token_stride", "size_t", offsetof(Parameters, token_stride), NULL},
+        {"biased", "size_t", offsetof(Parameters, biased), NULL}
     };
-    static const size_t inputs[] = {4, 4, 4}, outputs[] = {4, 4};
+    static const size_t inputs[] = {4, 4, 4, 4}, outputs[] = {4, 4};
     static const RedwoodParameterSchema schema = {
-        sizeof(Parameters), REDWOOD_ALIGNOF(Parameters), 4, fields, 3, 2,
+        sizeof(Parameters), REDWOOD_ALIGNOF(Parameters), 5, fields, 4, 2,
         requirements, can_alias, inputs, outputs, 1
     };
     return &schema;

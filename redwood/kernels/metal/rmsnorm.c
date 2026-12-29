@@ -65,6 +65,7 @@ static inline ushort4 round_vector(float4 x) {
 // Keep the activations live across the reduction.
 kernel void vector_norm(
     device const ushort *x [[buffer(0)]], device const ushort *weight [[buffer(1)]],
+    device const ushort *residual [[buffer(2)]],
     device ushort *output [[buffer(3)]], constant Parameters &p [[buffer(4)]],
     uint2 row [[threadgroup_position_in_grid]],
     uint tid [[thread_index_in_threadgroup]], uint2 workers [[threads_per_threadgroup]]
@@ -81,7 +82,39 @@ kernel void vector_norm(
     float sum = row_sum(dot(v, v), tid, workers.x, partials);
     if (tid < p.width / 4) {
         float4 y = v / sqrt(sum / float(p.width) + p.eps) * (w + p.weight_offset);
+        if (p.residual) {
+            float4 r = read_bf16(residual + size_t(row.y) * p.width, tid);
+            y = r + as_type<float4>(uint4(round_vector(y)) << 16);
+        }
         reinterpret_cast<device packed_ushort4 *>(output)[tid] = round_vector(y);
+    }
+}
+
+// Two vectors per lane cover wider rows without rereading the input.
+kernel void norm_half(
+    device const half *x [[buffer(0)]], device const packed_float4 *weight [[buffer(1)]],
+    device half *output [[buffer(3)]], constant Parameters &p [[buffer(4)]],
+    uint2 row [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
+    uint2 workers [[threads_per_threadgroup]]
+) {
+    auto src = reinterpret_cast<device const packed_half4 *>(x + size_t(row.y) * p.row_stride);
+    auto dst = reinterpret_cast<device packed_half4 *>(output + size_t(row.y) * p.width);
+    uint width = uint(p.width) / 4;
+    float4 values[2], weights[2];
+    threadgroup float partials[32];
+    float sum = 0;
+    #pragma unroll
+    for (uint j = 0; j < 2; ++j) {
+        uint i = tid + workers.x * j;
+        values[j] = i < width ? float4(src[i]) : float4(0);
+        weights[j] = i < width ? float4(weight[i]) : float4(0);
+        sum += dot(values[j], values[j]);
+    }
+    float scale = sqrt(row_sum(sum, tid, workers.x, partials) / float(p.width) + p.eps);
+    #pragma unroll
+    for (uint j = 0; j < 2; ++j) {
+        uint i = tid + workers.x * j;
+        if (i < width) dst[i] = half4(values[j] / scale * (weights[j] + p.weight_offset));
     }
 }
 
@@ -169,8 +202,14 @@ REDWOOD_KERNEL RedwoodStatus redwood_metal_rmsnorm(
     const RedwoodMetalBinding bindings[] = {
         {inputs[0], 0}, {inputs[1], 0}, {inputs[2], 0}, {outputs[0], 0}, {p, sizeof(*p)}
     };
+    if (p->width <= 8192 && p->width % 4 == 0 && p->column_stride == 1 &&
+        p->input_dtype == REDWOOD_FP16 && p->output_dtype == REDWOOD_FP16 && p->weight_dtype == REDWOOD_FP32) {
+        size_t group = (p->width + 255) / 256 * 32;
+        const RedwoodMetalGrid grid = {{group, p->rows, 1}, {group, 1, 1}};
+        return REDWOOD_METAL_DISPATCH(context, redwood_metal_rmsnorm, "norm_half", bindings, grid);
+    }
     if (p->width <= 4096 && p->width % 4 == 0 &&
-        !p->residual && p->column_stride == 1 && p->input_dtype == REDWOOD_BF16 &&
+        p->column_stride == 1 && p->input_dtype == REDWOOD_BF16 &&
         p->output_dtype == REDWOOD_BF16 &&
         (p->weight_dtype == REDWOOD_BF16 || p->weight_dtype == REDWOOD_FP32)) {
         size_t group = (p->width + 127) / 128 * 32;

@@ -116,6 +116,34 @@ static inline float4 load_tile(
     return result;
 }
 
+// Small output grids benefit from one 8x8 fragment per SIMD group.
+kernel void direct(
+    device const float *x [[buffer(0)]], device const float *w [[buffer(1)]],
+    device float *out [[buffer(2)]], constant Projection &p [[buffer(3)]],
+    device const float *bias [[buffer(4)]],
+    uint2 group [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]]
+) {
+    uint row = group.y * 8 + ((lane & 16) >> 2) + ((lane >> 1) & 3);
+    uint col = ((lane & 8) >> 1) + ((lane & 1) << 1);
+    x += size_t(min(row, p.m - 1)) * p.a_row + col;
+    w += size_t(group.x) * 8 * p.b_col;
+    simdgroup_float8x8 sum(0);
+    #pragma clang loop unroll_count(1)
+    for (uint k = 0; k < p.k; k += 8) {
+        simdgroup_float8x8 a, b;
+        a.thread_elements()[0] = x[k];
+        a.thread_elements()[1] = x[k + 1];
+        simdgroup_load(b, w + k, p.b_col, ulong2(0), true);
+        simdgroup_multiply_accumulate(sum, a, b, sum);
+    }
+    if (row < p.m) {
+        col += group.x * 8;
+        size_t index = size_t(row) * p.n + col;
+        out[index] = sum.thread_elements()[0] + bias[col];
+        out[index + 1] = sum.thread_elements()[1] + bias[col + 1];
+    }
+}
+
 template <bool aligned_bf16, typename A = float, typename B = float, uint tm = 64, uint tn = 32,
           bool aligned_float = false, bool gelu = false>
 kernel void project_matrix(
@@ -126,7 +154,8 @@ kernel void project_matrix(
     uint simd [[simdgroup_index_in_threadgroup]]
 ) {
     constexpr bool native = sizeof(B) == 2 || aligned_float;
-    constexpr uint depth = sizeof(A) == 2 ? 32 : 16, stride = native ? depth : 20;
+    constexpr uint depth = sizeof(A) == 2 || tm == 16 ? 32 : 16;
+    constexpr uint stride = native ? depth : 20;
     constexpr uint buffers = native ? 2 : 1;
     alignas(16) threadgroup A a_tiles[buffers][tm * stride];
     alignas(16) threadgroup B b_tiles[buffers][tn * stride];
@@ -202,6 +231,8 @@ kernel void project_matrix(
     }
 }
 
+template [[host_name("narrow_gelu")]]
+kernel decltype(project_matrix<false, float, float, 16, 16, true, true>) project_matrix<false, float, float, 16, 16, true, true>;
 template [[host_name("project_matrix")]] kernel decltype(project_matrix<false>) project_matrix<false>;
 template [[host_name("project_aligned")]] kernel decltype(project_matrix<true>) project_matrix<true>;
 template [[host_name("project_fp16")]] kernel decltype(project_matrix<false, half, half>) project_matrix<false, half, half>;
@@ -320,6 +351,18 @@ REDWOOD_KERNEL RedwoodStatus redwood_metal_linear_bias_bf16(
         {((p->n + 31) / 32) * 128, (p->m + 63) / 64, 1}, {128, 1, 1}
     };
     if (contiguous_k && p->a_dtype == REDWOOD_FP32 && p->b_dtype != REDWOOD_BF16 && p->k % 16 == 0) {
+        if (p->b_dtype == REDWOOD_FP32 && p->bias_dtype == REDWOOD_FP32 &&
+            p->linear_dtype == REDWOOD_FP32 && p->out_dtype == REDWOOD_FP32 &&
+            !p->gelu && !p->bias_row_stride && p->bias_stride == 1 &&
+            p->m >= 8 && p->n % 8 == 0 && ((p->m * p->n <= 65536 && p->k <= 1024) ||
+             (p->m <= 96 && p->n <= 1024 && p->k <= 3072))) {
+            const RedwoodMetalGrid direct = {{p->n * 4, (p->m + 7) / 8, 1}, {32, 1, 1}};
+            return REDWOOD_METAL_DISPATCH(context, redwood_metal_linear_bias_bf16, "direct", bindings, direct);
+        }
+        if (p->gelu && p->b_dtype == REDWOOD_FP32 && p->m <= 256 && p->n <= 1024 && p->k % 32 == 0) {
+            const RedwoodMetalGrid tile = {{(p->n + 15) / 16 * 128, (p->m + 15) / 16, 1}, {128, 1, 1}};
+            return REDWOOD_METAL_DISPATCH(context, redwood_metal_linear_bias_bf16, "narrow_gelu", bindings, tile);
+        }
         bool small = grid.threads[0] * grid.threads[1] <= 512 * 128;
         if (small) grid.threads[1] = (p->m + 31) / 32;
         const char *entry;

@@ -1180,7 +1180,11 @@ static RedwoodStatus multiply_blas(const BlasTask *job) {
     const RedwoodKernelContext *context = job->context;
     const RedwoodBlas *blas = redwood_blas(context);
     // Bound the work between cancellation checks inside a large projection.
-    size_t columns = UINT64_C(16000000000) / (job->rows * p->width);
+    size_t threads = job->compact ? context->thread_pool->worker_count : 1;
+    if (threads > 10) {
+        threads = 10;
+    }
+    size_t columns = UINT64_C(16000000000) * (threads < 8 ? threads : 8) / (job->rows * p->width);
     columns = columns / 128 * 128;
     if (columns < 128) {
         columns = 128;
@@ -1201,7 +1205,7 @@ static RedwoodStatus multiply_blas(const BlasTask *job) {
                 .data = job->accumulator + first, .data_type = BNNSDataTypeFloat32};
             MatmulWorkspace matmul_workspace = (MatmulWorkspace)blas->matmul_workspace;
             Matmul matmul = (Matmul)blas->matmul;
-            BNNSFilterParameters options = {.n_threads = context->thread_pool->worker_count};
+            BNNSFilterParameters options = {.n_threads = threads};
             ssize_t needed = matmul_workspace(false, true, 1.0f, &a, &b, &c, &options);
             if (needed < 0 || (size_t)needed > job->workspace_size ||
                 matmul(false, true, 1.0f, &a, &b, &c, job->workspace, &options) != 0) {
@@ -1267,7 +1271,7 @@ static RedwoodStatus run_shared_blas(void *opaque, size_t tile, size_t worker) {
 
 static RedwoodStatus try_shared_blas(const BlasTask *job, bool *completed) {
     const RedwoodThreadPool *pool = job->context->thread_pool;
-    if (pool->worker_count == 1) {
+    if (job->compact || pool->worker_count == 1) {
         *completed = true;
         return multiply_blas(job);
     }
@@ -1292,7 +1296,7 @@ static RedwoodStatus try_blas(
     const int8_t *codes, const float *scales, float *scratch, bool compact, bool *handled
 ) {
     *handled = false;
-    const size_t rows = blas_rows(p);
+    size_t rows = blas_rows(p);
     const RedwoodThreadPool *pool = context->thread_pool;
     const size_t workers = pool->worker_count;
     bool use_bnns = workers == 1 || (workers >= 4 && workers <= 32);
@@ -1311,6 +1315,10 @@ static RedwoodStatus try_blas(
         0, 0, ATOMIC_VAR_INIT(true), compact, NULL, 0,
     };
     if (compact) {
+        // The compact weights free enough scratch for a larger activation and output panel.
+        if (p->tokens >= 1024 && p->outputs >= 2048 && p->width >= 4096) {
+            rows = 1024;
+        }
         job.expanded_weights = (float *)((uint16_t *)scratch + rows * p->width);
         job.accumulator = (float *)((uint16_t *)job.expanded_weights + p->outputs * p->width);
         uintptr_t end = (uintptr_t)(job.accumulator + rows * p->outputs);

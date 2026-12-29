@@ -297,7 +297,7 @@ inline half4 read_tile<half4>(device const uchar *data, size_t index, uint dtype
 
 // Each SIMD group keeps eight rows in registers. Splitting wide outputs
 // across two groups makes room for both the accumulators and softmax state.
-template <uint width, uint splits, uint rows, bool bf16, typename T, typename Quad>
+template <uint width, uint splits, uint rows, bool bf16, typename T, typename Quad, bool fp32 = false>
 static inline void tiled(
     device const uchar *q, device const uchar *k, device const uchar *v,
     device uchar *out, constant Attention &p, uint2 group, uint tid, uint simd, uint lane,
@@ -324,7 +324,7 @@ static inline void tiled(
     for (uint chunk = tid; chunk < rows * width / 4; chunk += threads) {
         uint index = min(start + chunk / (width / 4), p.queries - 1);
         size_t source = size_t(index) * p.q_token + size_t(head) * p.q_head + chunk * 4 % width;
-        queries[chunk] = read_tile<Quad>(q, source, p.q_dtype);
+        queries[chunk] = read_tile<Quad>(q, source, fp32 ? FP32 : p.q_dtype);
     }
     // A single SIMD group per query tile leaves room to reuse the query fragments.
     constexpr bool cache_query = splits == 1 && (sizeof(T) == 2 || paired);
@@ -358,8 +358,8 @@ static inline void tiled(
             uint tile = chunk + row_in_tile * ((stride - width) / 4);
             #pragma unroll
             for (uint i = 0; i < quads; ++i) {
-                keys[tile + i] = read_tile<Quad>(k, a + 4 * i, p.k_dtype);
-                values[tile + i] = read_tile<Quad>(v, b + 4 * i, p.v_dtype);
+                keys[tile + i] = read_tile<Quad>(k, a + 4 * i, fp32 ? FP32 : p.k_dtype);
+                values[tile + i] = read_tile<Quad>(v, b + 4 * i, fp32 ? FP32 : p.v_dtype);
             }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -445,9 +445,23 @@ static inline void tiled(
     #pragma unroll
     for (uint i = 0; i < columns / 8; ++i) {
         thread auto &result = acc[i].thread_elements();
-        write_value(out, target + i * 8, p.output_dtype, result[0] * inverse);
-        write_value(out, target + i * 8 + 1, p.output_dtype, result[1] * inverse);
+        write_value(out, target + i * 8, fp32 ? FP32 : p.output_dtype, result[0] * inverse);
+        write_value(out, target + i * 8 + 1, fp32 ? FP32 : p.output_dtype, result[1] * inverse);
     }
+}
+
+kernel void small_f32(
+    device const uchar *q [[buffer(0)]], device const uchar *k [[buffer(1)]],
+    device const uchar *v [[buffer(2)]], device uchar *out [[buffer(3)]],
+    constant Attention &p [[buffer(4)]], uint2 group [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]], uint simd [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]
+) {
+    // Paired tiles reuse query storage for K and V after caching the queries.
+    threadgroup float4 tile[32 * 64 / 4];
+    threadgroup float2 parts[1];
+    tiled<64, 1, 32, false, float, float4, true>(q, k, v, out, p, group, tid, simd, lane,
+            tile, tile, tile, parts);
 }
 
 #define PREFILL(width, splits, rows, bf16, dtype, T) \
@@ -565,9 +579,10 @@ REDWOOD_KERNEL RedwoodStatus redwood_metal_attention_bf16(
             size_t groups = (size_t)p.kv_heads * pairs;
             uint32_t simds = 1;
             // Keep pairs sharing a KV head together and limit partial-result traffic.
-            if (dtype == REDWOOD_BF16 && p.queries == 1 && (width == 64 || width == 256)) {
+            bool half_decode = dtype == REDWOOD_FP16 && (width == 128 || width == 256);
+            if (p.queries == 1 && (half_decode || (dtype == REDWOOD_BF16 && (width == 64 || width == 256)))) {
                 if (width == 256 && pairs <= 4) simds = pairs;
-                uint32_t limit = (simds > 1 ? 512 : 1024) / groups;
+                uint32_t limit = (half_decode || simds > 1 ? 512 : 1024) / groups;
                 if (limit < 64) limit = 64;
                 if (blocks > limit) blocks = limit;
             }
@@ -578,6 +593,12 @@ REDWOOD_KERNEL RedwoodStatus redwood_metal_attention_bf16(
             const RedwoodMetalBinding merge[] = {split[3], bindings[3], bindings[4], split[5]};
             const RedwoodMetalGrid reduce = {{width * 16, p.heads, p.queries}, {512, 1, 1}};
             return REDWOOD_METAL_DISPATCH(context, redwood_metal_attention_bf16, "merge", merge, reduce);
+        }
+        if (width == 64 && p.length <= 256 && p.queries >= 8 && p.queries <= 256 &&
+            p.q_dtype == REDWOOD_FP32 && p.k_dtype == REDWOOD_FP32 &&
+            p.v_dtype == REDWOOD_FP32 && p.output_dtype == REDWOOD_FP32) {
+            const RedwoodMetalGrid grid = {{128 * (size_t)p.heads, (p.queries + 31) / 32, 1}, {128, 1, 1}};
+            return REDWOOD_METAL_DISPATCH(context, redwood_metal_attention_bf16, "small_f32", bindings, grid);
         }
         if (p.queries >= 8) {
             unsigned size = width == 32 ? 0 : width == 64 ? 1 : width == 128 ? 2 : 3;

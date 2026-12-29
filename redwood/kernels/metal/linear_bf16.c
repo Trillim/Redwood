@@ -65,7 +65,7 @@ template [[host_name("wide_bf16_3")]] kernel decltype(project_wide<bfloat4, 3>) 
 template [[host_name("wide_bf16_4")]] kernel decltype(project_wide<bfloat4, 4>) project_wide<bfloat4, 4>;
 template [[host_name("wide_fp32")]] kernel decltype(project_wide<float4>) project_wide<float4>;
 
-template <bool split>
+template <bool split, bool compact = false>
 kernel void project_vector(
     device const uchar *x [[buffer(0)]], device const uchar *w [[buffer(1)]],
     device uchar *out [[buffer(2)]], constant Projection &p [[buffer(3)]],
@@ -77,14 +77,24 @@ kernel void project_vector(
     uint row = thread_id.y, col = thread_id.x / width;
     size_t a = size_t(row) * p.a_row, b = size_t(col) * p.b_col;
     float sum = 0;
-    for (uint i = (split ? tid : lane) * 4; i + 3 < p.k; i += width * 4) {
-        sum += dot(load_four(x, a + i, p.input), load_four(w, b + i, p.weight));
+    if (compact) {
+        uint vectors = p.k / 4;
+        device const bfloat4 *vx = reinterpret_cast<device const bfloat4 *>(x);
+        device const bfloat4 *vw = reinterpret_cast<device const bfloat4 *>(w) + col * vectors;
+        #pragma clang loop unroll_count(4)
+        for (uint i = tid; i < vectors; i += width) {
+            sum += dot(float4(vx[i]), float4(vw[i]));
+        }
+    } else {
+        for (uint i = (split ? tid : lane) * 4; i + 3 < p.k; i += width * 4) {
+            sum += dot(load_four(x, a + i, p.input), load_four(w, b + i, p.weight));
+        }
+        uint tail = (p.k & ~3u) + (split ? tid : lane);
+        if (tail < p.k) sum += load_one(x, a + tail, p.input) * load_one(w, b + tail, p.weight);
     }
-    uint tail = (p.k & ~3u) + (split ? tid : lane);
-    if (tail < p.k) sum += load_one(x, a + tail, p.input) * load_one(w, b + tail, p.weight);
     sum = simd_sum(sum);
     if (split) {
-        threadgroup float partial[8];
+        threadgroup float partial[16];
         if (lane == 0) partial[simd] = sum;
         threadgroup_barrier(mem_flags::mem_threadgroup);
         if (simd != 0) return;
@@ -95,6 +105,7 @@ kernel void project_vector(
 
 template [[host_name("project_vector")]] kernel decltype(project_vector<false>) project_vector<false>;
 template [[host_name("project_split")]] kernel decltype(project_vector<true>) project_vector<true>;
+template [[host_name("compact_split")]] kernel decltype(project_vector<true, true>) project_vector<true, true>;
 
 static inline float4 load_tile(
     device const uchar *x, uint row, uint col, uint rows, uint width, uint dtype,
@@ -278,9 +289,16 @@ REDWOOD_KERNEL RedwoodStatus redwood_metal_linear_bf16(
         size_t width = 32;
         if (p->n < 16384 && p->k >= 2048) {
             width = p->k >= 8192 ? 256 : 128;
+            if (p->m == 1 && p->k >= 4096 && (p->b_dtype == REDWOOD_BF16 || p->n <= 256)) {
+                width = 512;
+            }
         }
         const RedwoodMetalGrid grid = {{p->n * width, p->m, 1}, {width == 32 ? 128 : width, 1, 1}};
         const char *name = width == 32 ? "project_vector" : "project_split";
+        if (width == 512 && p->a_dtype == REDWOOD_BF16 && p->b_col_stride == p->k &&
+            p->k % 4 == 0 && p->n * p->k <= UINT32_MAX && (((uintptr_t)inputs[0] | (uintptr_t)inputs[1]) & 15) == 0) {
+            name = "compact_split";
+        }
         return REDWOOD_METAL_DISPATCH(context, redwood_metal_linear_bf16, name, bindings, grid);
     }
     const RedwoodMetalGrid grid = {

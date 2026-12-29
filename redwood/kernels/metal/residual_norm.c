@@ -83,6 +83,37 @@ kernel void vector_norm(
     }
 }
 
+// One SIMD group keeps both reductions and the residual in registers.
+kernel void layer_f32(
+    device const float *x [[buffer(0)]], device const float *residual [[buffer(1)]],
+    device const float *weight [[buffer(2)]], device const float *bias [[buffer(3)]],
+    device float *updated [[buffer(4)]], device float *normalized [[buffer(5)]],
+    constant Parameters &p [[buffer(6)]],
+    uint2 group [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]]
+) {
+    uint base = group.y * p.width + lane;
+    uint count = p.width / 32;
+    float y[8];
+    float sum = 0;
+    for (uint i = 0; i < count; ++i) {
+        uint j = base + i * 32;
+        y[i] = x[j] + residual[j];
+        updated[j] = y[i];
+        sum += y[i];
+    }
+    float mean = simd_sum(sum) / float(p.width);
+    float squares = 0;
+    for (uint i = 0; i < count; ++i) {
+        y[i] -= mean;
+        squares += y[i] * y[i];
+    }
+    float denominator = sqrt(simd_sum(squares) / float(p.width) + p.eps);
+    for (uint i = 0; i < count; ++i) {
+        uint j = i * 32;
+        normalized[base + j] = y[i] / denominator * weight[lane + j] + bias[lane + j];
+    }
+}
+
 kernel void residual_norm(
     device const ushort *x [[buffer(0)]],
     device const ushort *residual [[buffer(1)]],
@@ -166,6 +197,11 @@ REDWOOD_KERNEL RedwoodStatus redwood_metal_residual_norm(
         {inputs[0], 0}, {inputs[1], 0}, {inputs[2], 0}, {inputs[3], 0},
         {outputs[0], 0}, {outputs[1], 0}, {p, sizeof(*p)}
     };
+    if (p->width <= 256 && p->width % 32 == 0 && p->centered && !p->weight_offset && p->x_type == REDWOOD_FP32 && p->residual_type == REDWOOD_FP32 &&
+        p->sum_type == REDWOOD_FP32 && p->weight_type == REDWOOD_FP32 && p->output_type == REDWOOD_FP32) {
+        const RedwoodMetalGrid grid = {{32, p->rows, 1}, {32, 1, 1}};
+        return REDWOOD_METAL_DISPATCH(context, redwood_metal_residual_norm, "layer_f32", bindings, grid);
+    }
     if (p->width <= 4096 && p->width % 4 == 0 &&
         !p->centered && p->x_type == REDWOOD_BF16 && p->residual_type == REDWOOD_BF16 &&
         p->sum_type == REDWOOD_BF16 && p->output_type == REDWOOD_BF16 &&

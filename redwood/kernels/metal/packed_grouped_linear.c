@@ -1,3 +1,5 @@
+enum { COMPACT = 2 };
+
 typedef struct {
     unsigned int rows, width, outputs, padded;
     unsigned int input_dtype, weight_dtype, output_dtype, bias_dtype;
@@ -42,6 +44,9 @@ static inline float4 activation(device const uchar *input, size_t i, uint dtype)
     return dtype == BF16 ? as_type<float4>(uint4(raw) << 16) : float4(as_type<half4>(raw));
 }
 
+// Shift small operands into FP16 range. Accumulation remains FP32.
+constant constexpr float panel_scale = 64.0f;
+
 // Eight lanes round one group. As in the scalar implementation, a single
 // unrepresentable scale disables activation rounding for the entire row.
 kernel void prepare_groups(
@@ -51,6 +56,10 @@ kernel void prepare_groups(
 ) {
     uint width = p.width / 4;
     size_t row = size_t(pos.y) * width;
+    // Store the scaled FP16 panel once. The group steps after it allow
+    // reconstruction from the original input if an operand overflows.
+    bool compact = p.quantize == COMPACT;
+    auto steps = reinterpret_cast<device float *>(x) + size_t(p.rows) * width * 2;
     bool invalid = false;
     for (uint j = pos.x; j < width; j += workers.x) {
         float4 v = activation(input, row + j, p.input_dtype);
@@ -63,14 +72,23 @@ kernel void prepare_groups(
         float scale = float(half(step));
         invalid |= (peak != 0 && scale == 0) || step > 65504.0f;
         if (scale != 0 && step <= 65504.0f) v = rint(v * refined_divide(1.0f, step)) * scale;
-        x[row + j] = v;
+        if (compact) {
+            reinterpret_cast<device half4 *>(x)[row + j] = half4(v * panel_scale);
+            if (!(j % 8)) steps[(row + j) / 8] = step;
+        } else x[row + j] = v;
     }
     threadgroup bool failed[32];
     bool bad = simd_any(invalid);
     if (!lane) failed[pos.x / 32] = bad;
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if (simd_any(lane < workers.x / 32 && failed[lane])) {
-        for (uint j = pos.x; j < width; j += workers.x) x[row + j] = activation(input, row + j, p.input_dtype);
+        for (uint j = pos.x; j < width; j += workers.x) {
+            float4 v = activation(input, row + j, p.input_dtype);
+            if (compact) {
+                reinterpret_cast<device half4 *>(x)[row + j] = half4(v * panel_scale);
+                if (!(j % 8)) steps[(row + j) / 8] = 0;
+            } else x[row + j] = v;
+        }
     }
 }
 
@@ -254,20 +272,22 @@ kernel void project_vector(
     if (!lane) finish<with_bias>(output, bias, p, pos.y, column, sum);
 }
 
-// A power-of-two shift keeps small operands representable in the
-// double-buffered FP16 panels. Accumulation remains FP32.
-constant constexpr float panel_scale = 64.0f;
-
 // A packed scale or activation can exceed FP16 range. Recompute only
 // affected output pairs from the original FP32 operands.
 template<uint format>
 static inline float2 recover(
-    float2 v, device const float *x, device const uchar *w, constant Layout &p, uint row, uint c
+    float2 v, device const uchar *input, device const float *x, device const uchar *w, constant Layout &p, uint row, uint c
 ) {
     if (any((as_type<uint2>(v) & 0x7f800000u) == 0x7f800000u) && c < p.outputs) {
         float2 full = 0;
         for (uint i = 0; i < p.width; i += 4) {
-            auto a = *reinterpret_cast<device const float4 *>(x + size_t(row) * p.padded + i);
+            size_t offset = size_t(row) * p.padded + i;
+            float4 a;
+            if (format == GRP_INT8 || format == GRP_INT4) {
+                float step = x[size_t(p.rows) * p.padded / 2 + offset / 32];
+                a = activation(input, offset / 4, p.input_dtype);
+                if (step != 0) a = rint(a * refined_divide(1.0f, step)) * float(half(step));
+            } else a = *reinterpret_cast<device const float4 *>(x + offset);
             full.x += dot(a, load_weight<format>(w, p, c, i));
             full.y += dot(a, load_weight<format>(w, p, min(c + 1, p.outputs - 1), i));
         }
@@ -281,6 +301,7 @@ kernel void project_matrix(
     device const float *x [[buffer(0)]], device const uchar *weight [[buffer(1)]],
     device uchar *output [[buffer(2)]], device const uchar *bias [[buffer(3)]],
     constant Layout &p [[buffer(4)]],
+    device const uchar *input [[buffer(5)]],
     uint2 group [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
     uint simd [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]
 ) {
@@ -310,11 +331,16 @@ kernel void project_matrix(
         auto b = right_tiles[k / depth % buffers];
         #pragma clang loop unroll(full)
         for (uint j = t; j < t + depth / lanes; j += 4) {
-            auto left = *reinterpret_cast<device const float4 *>(xp + k + j);
             float4 right = format || k + j < p.width ? load_weight<format>(panel, p, ci, k + j) : 0;
             auto av = reinterpret_cast<threadgroup Vector *>(a + r * stride + j);
             auto bv = reinterpret_cast<threadgroup Vector *>(b + r * stride + j);
-            *av = Vector(left * (format ? panel_scale : 1.0f));
+            if (format == GRP_INT8 || format == GRP_INT4) {
+                auto packed = reinterpret_cast<device const half *>(x) + size_t(ri) * p.padded + k + j;
+                *av = Vector(*reinterpret_cast<device const half4 *>(packed));
+            } else {
+                auto left = *reinterpret_cast<device const float4 *>(xp + k + j);
+                *av = Vector(left * (format ? panel_scale : 1.0f));
+            }
             *bv = Vector(right * (format ? panel_scale : 1.0f));
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -347,12 +373,12 @@ kernel void project_matrix(
             auto v = sum[i][gated ? j * 2 : j].thread_elements();
             uint c = column + j * 8;
             float2 values(v[0], v[1]);
-            if (format) values = recover<format>(values, x, weight, p, row + i * 8, c);
+            if (format) values = recover<format>(values, input, x, weight, p, row + i * 8, c);
             if (gated) {
                 #pragma clang fp reassociate(off) contract(off)
                 auto gv = sum[i][j * 2 + 1].thread_elements();
                 float2 g(gv[0], gv[1]);
-                if (format) g = recover<format>(g, x, bias, p, row + i * 8, c);
+                if (format) g = recover<format>(g, input, x, bias, p, row + i * 8, c);
                 float2 e = exp(-abs(g));
                 values *= g * precise::divide(select(e, float2(1.0f), g >= 0), 1.0f + e);
             }
@@ -451,10 +477,13 @@ REDWOOD_KERNEL RedwoodStatus redwood_metal_packed_grouped_linear(
     Layout layout = {
         0, p->width, p->outputs, (p->width + 31) / 32 * 32,
         p->input_dtype, type, p->output_dtype, p->bias_dtype,
-        (p->width + group - 1) / group, group, bytes, quantize
+        (p->width + group - 1) / group, group, bytes, 0
     };
     for (size_t first = 0; first < p->tokens; first += PANEL_ROWS) {
         layout.rows = p->tokens - first < PANEL_ROWS ? p->tokens - first : PANEL_ROWS;
+        layout.quantize = quantize;
+        if (quantize && (type == REDWOOD_GRP_INT8 || type == REDWOOD_GRP_INT4) && (p->gated || layout.rows >= 64) &&
+            p->outputs <= UINT32_MAX / p->width) layout.quantize = COMPACT;
         const RedwoodMetalBinding activation[] = {
             {(const uint8_t *)inputs[0] + first * p->width * redwood_itemsize(p->input_dtype), 0},
             {scratch, 0}, {&layout, sizeof(layout)}
@@ -472,7 +501,7 @@ REDWOOD_KERNEL RedwoodStatus redwood_metal_packed_grouped_linear(
             {scratch, 0}, {inputs[1], 0},
             {(uint8_t *)outputs[0] + first * p->outputs * redwood_itemsize(p->output_dtype), 0},
             {inputs[2], 0},
-            {&layout, sizeof(layout)}
+            {&layout, sizeof(layout)}, activation[0]
         };
         bool gated = p->gated;
         bool vector = !gated && layout.rows < 8;
@@ -487,8 +516,8 @@ REDWOOD_KERNEL RedwoodStatus redwood_metal_packed_grouped_linear(
         if (type == REDWOOD_GRP_INT5 && (gated || vector || layout.rows >= 128)) {
             variant = 2;
         } else if (gated || vector || layout.rows >= 64) {
-            if (type == REDWOOD_GRP_INT4) variant = 1;
-            if (type == REDWOOD_GRP_INT8) variant = 3;
+            if (type == REDWOOD_GRP_INT4 && (vector || layout.quantize == COMPACT)) variant = 1;
+            if (type == REDWOOD_GRP_INT8 && (vector || layout.quantize == COMPACT)) variant = 3;
             if (type == REDWOOD_DUBGRP_INT6) variant = 4;
         }
         // Specialized kernels use 32-bit byte offsets into each weight plane.

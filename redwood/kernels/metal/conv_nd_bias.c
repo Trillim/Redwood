@@ -168,6 +168,15 @@ kernel void depthwise(
     }
 }
 
+static inline float finish(float value, device const float *extra, uint index, constant Layout &p) {
+    if (p.post == 1) {
+        float scaled = value * extra[0];
+        return value >= scaled ? value : scaled;
+    }
+    if (p.post == 2) return extra[index] + value;
+    return activate(value, p);
+}
+
 // A time-contiguous 1D input lets each thread fetch four adjacent samples.
 // Load aligned filter blocks directly from device memory, staging only the input.
 kernel void temporal(
@@ -220,19 +229,69 @@ kernel void temporal(
                 if (pos >= p.positions) continue;
                 uint index = c * p.positions + pos;
                 float value = sums[i][j].thread_elements()[l] + bias[c];
-                if (p.post == 1) {
-                    float scaled = value * extra[0];
-                    value = value >= scaled ? value : scaled;
-                } else if (p.post == 2) {
-                    value = extra[index] + value;
-                } else {
-                    value = activate(value, p);
-                }
-                y[index] = value;
+                y[index] = finish(value, extra, index, p);
             }
         }
     }
 }
+
+// Keep small convolutions independent across SIMD groups.
+template <uint rows, uint cols>
+kernel void compact(
+    device const float *x [[buffer(0)]], device const float *w [[buffer(1)]],
+    device float *y [[buffer(2)]], constant Layout &p [[buffer(3)]],
+    device const float *bias [[buffer(4)]], device const float *extra [[buffer(5)]],
+    uint3 group [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]]
+) {
+    uint start = group.x * (cols * 8), channel = group.z * p.out_group + group.y * (rows * 8);
+    uint width = p.in_group * p.taps;
+    uint r = ((lane & 16) >> 2) + ((lane >> 1) & 3);
+    uint c = ((lane & 8) >> 1) + (lane & 1) * 2;
+    simdgroup_float8x8 sums[rows][cols];
+    for (uint i = 0; i < rows; ++i)
+        for (uint j = 0; j < cols; ++j) sums[i][j] = simdgroup_float8x8(0.0f);
+    // Rounded-up reciprocal division is exact here: width * taps <= 65536.
+    uint inv = 65535u / p.taps + 1;
+    for (uint depth = 0; depth < width; depth += 8) {
+        simdgroup_float8x8 a[rows];
+        for (uint i = 0; i < rows; ++i)
+            simdgroup_load(a[i], w + (channel + i * 8) * width + depth, width);
+        uint f = ((depth + r) * inv) >> 16;
+        uint feature = group.z * p.in_group + f;
+        uint offset = start + c + (depth + r - f * p.taps) * p.dilation[0] - p.padding[0];
+        for (uint j = 0; j < cols; ++j) {
+            simdgroup_float8x8 b;
+            uint t = offset + j * 8;
+            auto samples = x + feature * p.channel_stride;
+            if (cols > 1 && t < p.input[0] - 1) {
+                float2 pair = *reinterpret_cast<device const packed_float2 *>(samples + t);
+                b.thread_elements()[0] = pair.x;
+                b.thread_elements()[1] = pair.y;
+            } else {
+                for (uint l = 0; l < 2; ++l)
+                    b.thread_elements()[l] = t + l < p.input[0] ? samples[(t + l) * p.spacing[0]] : 0;
+            }
+            for (uint i = 0; i < rows; ++i)
+                simdgroup_multiply_accumulate(sums[i][j], a[i], b, sums[i][j]);
+        }
+    }
+    uint row = channel + r, col = start + c;
+    for (uint i = 0; i < rows; ++i) {
+        uint c = row + i * 8;
+        for (uint j = 0; j < cols; ++j) {
+            for (uint l = 0; l < 2; ++l) {
+                uint pos = col + j * 8 + l;
+                if (pos >= p.positions) continue;
+                uint index = c * p.positions + pos;
+                float value = sums[i][j].thread_elements()[l] + bias[c];
+                y[index] = finish(value, extra, index, p);
+            }
+        }
+    }
+}
+
+template [[host_name("short_time")]] kernel decltype(compact<1, 1>) compact<1, 1>;
+template [[host_name("long_time")]] kernel decltype(compact<4, 2>) compact<4, 2>;
 
 // When input channels are contiguous, each tap is a strided matrix product.
 // Read transposed input fragments directly, expanding the filter only in registers.
@@ -274,6 +333,43 @@ kernel void channelwise_input(
                 if (pos >= group.x * 32)
                     store(y, bias, p, row + fr + i * 8, pos, sums[i][j].thread_elements()[t]);
             }
+}
+
+// Each lane reads two neighboring frames of a long, time-major convolution.
+kernel void grouped(
+    device const float *x [[buffer(0)]], device const float *w [[buffer(1)]],
+    device float *y [[buffer(2)]], constant Layout &p [[buffer(3)]],
+    device const float *bias [[buffer(4)]], uint3 group [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]]
+) {
+    uint stride = p.in_group * p.taps;
+    uint row = group.z * p.out_group + group.y * 16;
+    uint col = group.x * 8;
+    uint r = ((lane & 16) >> 2) + ((lane >> 1) & 3);
+    uint c = ((lane & 8) >> 1) + (lane & 1) * 2;
+    simdgroup_float8x8 upper(0), lower(0);
+    for (uint k = 0; k < p.in_group; ++k) {
+        uint channel = group.z * p.in_group + k;
+        for (uint tap = 0; tap < p.taps; tap += 8) {
+            simdgroup_float8x8 a0, a1, b;
+            auto weights = w + row * stride + k * p.taps + tap;
+            simdgroup_load(a0, weights, stride);
+            simdgroup_load(a1, weights + 8 * stride, stride);
+            for (uint l = 0; l < 2; ++l) {
+                uint t = col + c + l + tap + r - p.padding[0];
+                b.thread_elements()[l] = t < p.input[0] ? x[t * p.spacing[0] + channel] : 0;
+            }
+            simdgroup_multiply_accumulate(upper, a0, b, upper);
+            simdgroup_multiply_accumulate(lower, a1, b, lower);
+        }
+    }
+    for (uint l = 0; l < 2; ++l) {
+        uint t = col + c + l;
+        if (t >= p.positions) continue;
+        uint out = row + r;
+        y[out * p.positions + t] = activate(upper.thread_elements()[l] + bias[out], p);
+        y[(out + 8) * p.positions + t] = activate(lower.thread_elements()[l] + bias[out + 8], p);
+    }
 }
 
 // Four SIMD groups compute a 32-channel by 32-position tile directly from the input.
@@ -518,7 +614,34 @@ REDWOOD_KERNEL RedwoodStatus redwood_metal_conv_nd_bias(
         };
         return REDWOOD_METAL_DISPATCH(context, redwood_metal_conv_nd_bias, "depthwise", bindings, grid);
     }
-    if (temporal_layout(p) && (p->post || layout.positions >= 8)) {
+    if (layout.rank == 1 && layout.stride[0] == 1 && layout.dilation[0] == 1 &&
+        layout.taps >= 32 && layout.taps % 8 == 0 && layout.out_group % 16 == 0 &&
+        layout.channel_stride == 1 && !layout.channels_last && !layout.post &&
+        p->input_dtype == REDWOOD_FP32 && p->weight_dtype == REDWOOD_FP32 &&
+        p->bias_dtype == REDWOOD_FP32 && p->output_dtype == REDWOOD_FP32) {
+        const RedwoodMetalGrid grouped = {
+            {((layout.positions + 7ULL) / 8) * 32, layout.out_group / 16, p->groups},
+            {32, 1, 1}
+        };
+        return REDWOOD_METAL_DISPATCH(context, redwood_metal_conv_nd_bias, "grouped", bindings, grouped);
+    }
+    bool temporal = temporal_layout(p) && (p->post || layout.positions >= 8);
+    bool interleaved = layout.rank == 1 && layout.stride[0] == 1 && layout.channel_stride == 1 &&
+        layout.in_group % 8 == 0 && layout.out_group % 8 == 0 && !layout.channels_last &&
+        layout.positions <= 512 && p->input_dtype == REDWOOD_FP32 && p->weight_dtype == REDWOOD_FP32 &&
+        p->bias_dtype == REDWOOD_FP32 && p->output_dtype == REDWOOD_FP32;
+    if ((temporal || interleaved) && layout.taps <= 16 && layout.in_group * layout.taps <= 4096 &&
+        (layout.in_group > 32 || layout.positions <= 4096)) {
+        bool small = layout.positions <= 512;
+        size_t rows = small ? 8 : 32, cols = small ? 8 : 16;
+        const RedwoodMetalGrid grid = {
+            {((layout.positions + cols - 1) / cols) * 32, layout.out_group / rows, p->groups},
+            {32, 1, 1}
+        };
+        const char *entry = small ? "short_time" : "long_time";
+        return REDWOOD_METAL_DISPATCH(context, redwood_metal_conv_nd_bias, entry, bindings, grid);
+    }
+    if (temporal) {
         const RedwoodMetalGrid grid = {
             {((layout.positions + 63ULL) / 64) * 128, layout.out_group / 32, p->groups},
             {128, 1, 1}
