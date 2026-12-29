@@ -154,11 +154,9 @@ REDWOOD_KERNEL const char *redwood_x86_interleaved_clipped_swiglu_avx2_rdl(void)
            "        raise ValueError('interleaved clipped SwiGLU needs contiguous projected rows')\n"
            "    return dict(rows=_product(output.shape[:-1]), width=width)\n"
            "def pattern(x: Tensor) -> tuple[Tensor, ...]:\n"
-           "    width = Dim(x, -1)\n"
-           "    gate_ids = Iota(Mul(width, 2), step=2)\n"
-           "    up_ids = Iota(Mul(width, 2), start=1, step=2)\n"
-           "    gate = Minimum(Take(x, gate_ids, axis=2, rank=3), 7.0)\n"
-           "    up = Take(x, up_ids, axis=2, rank=3)\n"
+           "    gate = Slice(x, axis=2, start=0, step=2, rank=3)\n"
+           "    up = Slice(x, axis=2, start=1, step=2, rank=3)\n"
+           "    gate = Minimum(gate, 7.0)\n"
            "    return (Mul(Mul(gate, Sigmoid(Mul(gate, 1.702))), Add(Clip(up, -7.0, 7.0), 1)),)\n";
 }
 

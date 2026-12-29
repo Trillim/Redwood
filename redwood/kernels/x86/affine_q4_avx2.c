@@ -369,11 +369,20 @@ REDWOOD_KERNEL RedwoodStatus redwood_x86_affine_q4_avx2(
     size_t slots = p->tokens * p->routes;
     /* Keep the number of tasks proportional to workers when routes already supply parallelism. */
     size_t workers = pool->worker_count;
-    /* Two waves reduce idle time when routes do not divide the pool evenly. */
-    if (p->tokens == 1 && p->experts && slots < workers && workers % slots && workers <= SIZE_MAX / 2) {
-        workers *= 2;
-    }
     size_t tiles = workers / slots + (workers % slots != 0);
+    /* Split single-token routes into complete waves when a few extra tiles suffice. */
+    if (p->tokens == 1 && p->experts && workers <= SIZE_MAX / 4) {
+        if (slots < workers && workers % slots) {
+            tiles = 2 * workers / slots + (2 * workers % slots != 0);
+        } else if (slots > workers && slots % workers) {
+            for (size_t waves = 2; waves <= 4; ++waves) {
+                if ((workers * waves) % slots == 0) {
+                    tiles = workers * waves / slots;
+                    break;
+                }
+            }
+        }
+    }
     size_t columns = p->n / tiles + (p->n % tiles != 0);
     task.columns = (columns + 15) / 16 * 16;
     task.tiles = (p->n + task.columns - 1) / task.columns;

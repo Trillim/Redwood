@@ -391,6 +391,19 @@ static inline RedwoodStatus redwood_cast_task(void *opaque, size_t tile, size_t 
     }
     size_t begin = tile * 1024;
     size_t end = p->count - begin < 1024 ? p->count : begin + 1024;
+    // Contiguous inner runs only need one strided address calculation each.
+    if (p->input_dtype == REDWOOD_FP32 && p->output_dtype == REDWOOD_FP32 &&
+        p->rank && p->strides[p->rank - 1] == 1 && p->shape[p->rank - 1] >= 4) {
+        size_t width = p->shape[p->rank - 1];
+        for (size_t i = begin; i < end;) {
+            size_t count = width - i % width;
+            if (count > end - i) count = end - i;
+            size_t source = p->source_offset + redwood_offset(i, p->rank, p->shape, p->strides);
+            memcpy((float *)task->output + i, (const float *)task->input + source, count * sizeof(float));
+            i += count;
+        }
+        return REDWOOD_OK;
+    }
     for (size_t index = begin; index < end; ++index) {
         size_t source_index = p->source_offset + redwood_offset(index, p->rank, p->shape, p->strides);
         if (redwood_itemsize(p->output_dtype) == 0) {

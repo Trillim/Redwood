@@ -337,8 +337,16 @@ static RedwoodStatus pack_columns(const Task *task, size_t input, size_t kernel,
                    length, p->stride[axis] * p->input_strides[axis], target + position - first);
             position += length;
         } else {
-            target[position - first] = 0;
-            ++position;
+            // Fill the invalid span through the next possible sample or row boundary.
+            size_t start = out[axis] * p->stride[axis] + offset[axis] * p->dilation[axis];
+            size_t length = p->output_shape[axis] - out[axis];
+            if (start < p->padding[axis]) {
+                size_t prefix = 1 + (p->padding[axis] - start - 1) / p->stride[axis];
+                if (length > prefix) length = prefix;
+            }
+            if (length > end - position) length = end - position;
+            memset(target + (position - first), 0, length * sizeof(float));
+            position += length;
         }
     }
     return REDWOOD_OK;

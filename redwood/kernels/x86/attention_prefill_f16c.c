@@ -42,6 +42,7 @@ typedef struct {
     float *scratch;
     const RedwoodAttentionParameters *parameters;
     const RedwoodKernelContext *context;
+    size_t splits;
 } RedwoodAttentionTask;
 
 static inline bool redwood_attention_span(const size_t *shape, const size_t *strides, size_t rows,
@@ -268,6 +269,138 @@ SIMD static void update_weights(float *scores, size_t count, float scale, float 
     *sum += sum8(total);
 }
 
+SIMD static inline void prefetch_row(const void *base, size_t position, size_t stride, uint32_t dtype, size_t width) {
+    size_t offset = (position + 12 * stride) * redwood_itemsize(dtype);
+    for (size_t i = 0; i < width * redwood_itemsize(dtype); i += 64) {
+        _mm_prefetch((const char *)base + offset + i, _MM_HINT_T0);
+    }
+}
+
+enum { MAX_BATCH = 6 };
+
+static size_t batch_size(size_t group) {
+    if (group % 6 == 0) return 6;
+    if (group % 4 == 0) return 4;
+    if (group % 3 == 0) return 3;
+    return 2;
+}
+
+typedef struct {
+    float peak, sum;
+    float vector[256];
+} Partial;
+
+// Each group reads a KV row once. Idle workers process independent ranges of the cache.
+SIMD static inline __attribute__((always_inline)) RedwoodStatus decode(
+    const RedwoodAttentionTask *task, size_t tile, size_t batch
+) {
+    const RedwoodAttentionParameters *p = task->parameters;
+    size_t width = p->key_dim, head = tile / task->splits * batch;
+    size_t kv = head / (p->heads / p->kv_heads);
+    size_t span = p->length / task->splits;
+    size_t first = tile % task->splits * span;
+    size_t end = tile % task->splits + 1 == task->splits ? p->length : first + span;
+    float scale = p->default_scale ? 1.0f / sqrtf((float)width) : p->scale;
+    float q[MAX_BATCH][256], out[MAX_BATCH][256] = {0}, scores[MAX_BATCH][PREFILL_KEYS] = {0};
+    float peak[MAX_BATCH], sum[MAX_BATCH] = {0};
+    for (size_t h = 0; h < batch; ++h) {
+        peak[h] = -INFINITY;
+        size_t offset = (head + h) * p->q_strides[0];
+        for (size_t c = 0; c < width; c += 8) {
+            _mm256_storeu_ps(q[h] + c, load8(task->query, offset + c, p->q_dtype));
+        }
+    }
+    for (size_t block = first; block < end; block += PREFILL_KEYS) {
+        if (task->context->is_cancelled(task->context->cancellation_context)) {
+            return REDWOOD_CANCELLED;
+        }
+        size_t count = end - block < PREFILL_KEYS ? end - block : PREFILL_KEYS;
+        for (size_t j = 0; j < count; ++j) {
+            size_t pos = kv * p->k_strides[0] + (block + j) * p->k_strides[1];
+            if (end - block - j > 12) {
+                prefetch_row(task->keys, pos, p->k_strides[1], p->k_dtype, width);
+            }
+            __m256 dot[MAX_BATCH] = {0};
+            for (size_t c = 0; c < width; c += 8) {
+                __m256 key = load8(task->keys, pos + c, p->k_dtype);
+                for (size_t h = 0; h < batch; ++h) {
+                    dot[h] = _mm256_fmadd_ps(_mm256_loadu_ps(q[h] + c), key, dot[h]);
+                }
+            }
+            for (size_t h = 0; h < batch; ++h) {
+                scores[h][j] = sum8(dot[h]);
+            }
+        }
+        for (size_t h = 0; h < batch; ++h) {
+            update_weights(scores[h], count, scale, peak + h, sum + h, out[h], width);
+        }
+        for (size_t j = 0; j < count; ++j) {
+            size_t pos = kv * p->v_strides[0] + (block + j) * p->v_strides[1];
+            if (end - block - j > 12) {
+                prefetch_row(task->values, pos, p->v_strides[1], p->v_dtype, width);
+            }
+            for (size_t c = 0; c < width; c += 8) {
+                __m256 v = load8(task->values, pos + c, p->v_dtype);
+                for (size_t h = 0; h < batch; ++h) {
+                    __m256 acc = _mm256_loadu_ps(out[h] + c);
+                    _mm256_storeu_ps(out[h] + c, _mm256_fmadd_ps(_mm256_set1_ps(scores[h][j]), v, acc));
+                }
+            }
+        }
+    }
+    for (size_t h = 0; h < batch; ++h) {
+        if (task->splits > 1) {
+            Partial *part = (Partial *)task->scratch + (head + h) * task->splits + tile % task->splits;
+            part->peak = peak[h];
+            part->sum = sum[h];
+            memcpy(part->vector, out[h], width * sizeof(float));
+            continue;
+        }
+        __m256 inv = _mm256_set1_ps(sum[h] > 0 ? 1.0f / sum[h] : 1.0f);
+        for (size_t c = 0; c < width; c += 8) {
+            store8(task->output, (head + h) * width + c, p->output_dtype,
+                   _mm256_mul_ps(_mm256_loadu_ps(out[h] + c), inv));
+        }
+    }
+    return REDWOOD_OK;
+}
+
+SIMD static RedwoodStatus decode_group(void *opaque, size_t tile, size_t worker) {
+    (void)worker;
+    const RedwoodAttentionTask *task = opaque;
+    const RedwoodAttentionParameters *p = task->parameters;
+    switch (batch_size(p->heads / p->kv_heads)) {
+        case 6: return decode(task, tile, 6);
+        case 4: return decode(task, tile, 4);
+        case 3: return decode(task, tile, 3);
+        default: return decode(task, tile, 2);
+    }
+}
+
+SIMD static void merge_splits(const RedwoodAttentionTask *task) {
+    const RedwoodAttentionParameters *p = task->parameters;
+    for (size_t h = 0; h < p->heads; ++h) {
+        Partial *parts = (Partial *)task->scratch + h * task->splits;
+        float peak = parts[0].peak;
+        for (size_t i = 1; i < task->splits; ++i) {
+            peak = fmaxf(peak, parts[i].peak);
+        }
+        float sum = 0, out[256] = {0};
+        for (size_t i = 0; i < task->splits; ++i) {
+            float factor = expf(parts[i].peak - peak);
+            sum += factor * parts[i].sum;
+            for (size_t c = 0; c < p->key_dim; c += 8) {
+                __m256 v = _mm256_loadu_ps(parts[i].vector + c);
+                _mm256_storeu_ps(out + c, _mm256_fmadd_ps(_mm256_set1_ps(factor), v, _mm256_loadu_ps(out + c)));
+            }
+        }
+        __m256 inv = _mm256_set1_ps(1.0f / sum);
+        for (size_t c = 0; c < p->key_dim; c += 8) {
+            store8(task->output, h * p->key_dim + c, p->output_dtype, _mm256_mul_ps(_mm256_loadu_ps(out + c), inv));
+        }
+    }
+}
+
 SIMD static RedwoodStatus prefill_tile(const RedwoodAttentionTask *task, size_t head, size_t first, float *query) {
     const RedwoodAttentionParameters *p = task->parameters;
     size_t width = p->key_dim, rows = p->queries - first;
@@ -346,6 +479,102 @@ SIMD static RedwoodStatus prefill_tile(const RedwoodAttentionTask *task, size_t 
     return REDWOOD_OK;
 }
 
+// Reuse packed K and V for the entire head when they fit in the existing per-worker workspace.
+static size_t head_floats(const RedwoodAttentionParameters *p) {
+    size_t length = (p->length + 15) & ~(size_t)15;
+    return 2 * length * p->key_dim + 6 * (length + 2 * p->key_dim);
+}
+
+SIMD static RedwoodStatus full_head(void *opaque, size_t tile, size_t worker) {
+    const RedwoodAttentionTask *t = opaque;
+    const RedwoodAttentionParameters *p = t->parameters;
+    size_t width = p->key_dim, length = (p->length + 15) & ~(size_t)15;
+    size_t head = tile / t->splits;
+    size_t part = tile % t->splits;
+    size_t batch = p->queries / t->splits;
+    size_t first = part * batch;
+    size_t end = part + 1 < t->splits ? first + batch : p->queries;
+    size_t kv = head / (p->heads / p->kv_heads);
+    float *keys = t->scratch + worker * head_floats(p);
+    float *values = keys + length * width;
+    float *q = values + length * width;
+    float *out = q + 6 * width;
+    float *scores = out + 6 * width;
+    for (size_t start = 0; start < length; start += 16) {
+        if (t->context->is_cancelled(t->context->cancellation_context)) {
+            return REDWOOD_CANCELLED;
+        }
+        size_t count = p->length - start < 16 ? p->length - start : 16;
+        transpose(keys + start * width, t->keys, kv * p->k_strides[0] + start * p->k_strides[1],
+                  p->k_strides[1], count, width, p->k_dtype);
+    }
+    for (size_t c = 0; c < width; c += 16) {
+        float *v = values + c * length;
+        for (size_t j = 0; j < p->length; ++j) {
+            size_t pos = kv * p->v_strides[0] + j * p->v_strides[1] + c;
+            const float *x = (const float *)t->values + pos;
+            _mm256_storeu_ps(v + 16 * j, _mm256_loadu_ps(x));
+            _mm256_storeu_ps(v + 16 * j + 8, _mm256_loadu_ps(x + 8));
+        }
+        memset(v + p->length * 16, 0, (length - p->length) * 16 * sizeof(float));
+    }
+    float scale = p->default_scale ? 1.0f / sqrtf((float)width) : p->scale;
+    for (size_t start = first; start < end; start += 6) {
+        if (t->context->is_cancelled(t->context->cancellation_context)) {
+            return REDWOOD_CANCELLED;
+        }
+        size_t rows = end - start < 6 ? end - start : 6;
+        for (size_t i = 0; i < rows; ++i) {
+            const float *x = (const float *)t->query + head * p->q_strides[0] + (start + i) * p->q_strides[1];
+            for (size_t c = 0; c < width; c += 8) {
+                _mm256_storeu_ps(q + i * width + c, _mm256_mul_ps(_mm256_loadu_ps(x + c), _mm256_set1_ps(scale)));
+            }
+        }
+        memset(q + rows * width, 0, (6 - rows) * width * sizeof(float));
+        for (size_t j = 0; j < length; j += 16) {
+            product(q, keys + j * width, scores + j, width, length, false);
+        }
+        float inv[6];
+        for (size_t i = 0; i < rows; ++i) {
+            float *s = scores + i * length;
+            for (size_t j = p->length; j < length; ++j) {
+                s[j] = -INFINITY;
+            }
+            __m256 maximum = _mm256_set1_ps(-INFINITY);
+            for (size_t j = 0; j < length; j += 8) {
+                maximum = _mm256_max_ps(maximum, _mm256_loadu_ps(s + j));
+            }
+            float peak = maximum8(maximum);
+            if (peak == -INFINITY) {
+                memset(s, 0, length * sizeof(float));
+                inv[i] = 1;
+                continue;
+            }
+            __m256 m = _mm256_set1_ps(peak);
+            __m256 sum = _mm256_setzero_ps();
+#pragma GCC unroll 4
+            for (size_t j = 0; j < length; j += 8) {
+                __m256 v = exponential(_mm256_sub_ps(_mm256_loadu_ps(s + j), m));
+                _mm256_storeu_ps(s + j, v);
+                sum = _mm256_add_ps(sum, v);
+            }
+            float total = sum8(sum);
+            inv[i] = total > 0 ? 1 / total : 1;
+        }
+        for (size_t c = 0; c < width; c += 16) {
+            product(scores, values + c * length, out + c, length, width, false);
+        }
+        for (size_t i = 0; i < rows; ++i) {
+            size_t pos = ((start + i) * p->heads + head) * width;
+            for (size_t c = 0; c < width; c += 8) {
+                __m256 v = _mm256_loadu_ps(out + i * width + c);
+                store8(t->output, pos + c, p->output_dtype, _mm256_mul_ps(v, _mm256_set1_ps(inv[i])));
+            }
+        }
+    }
+    return REDWOOD_OK;
+}
+
 static RedwoodStatus prefill(void *opaque, size_t index, size_t worker) {
     const RedwoodAttentionTask *task = opaque;
     const RedwoodAttentionParameters *p = task->parameters;
@@ -377,8 +606,28 @@ REDWOOD_KERNEL RedwoodStatus redwood_x86_attention_prefill_f16c(void *const *out
     if (!p->heads || !p->queries) {
         return REDWOOD_OK;
     }
-    RedwoodAttentionTask task = {outputs[0], inputs[0], inputs[1], inputs[2], scratch, p, context};
+    RedwoodAttentionTask task = {outputs[0], inputs[0], inputs[1], inputs[2], scratch, p, context, 1};
     const RedwoodThreadPool *pool = context->thread_pool;
+    if (!p->causal && p->q_dtype == REDWOOD_FP32 && p->queries >= 64 && p->length >= 128 && p->length <= 4096 &&
+        p->heads >= pool->worker_count && head_floats(p) <= MAX_TASKS * prefill_floats(p) / pool->worker_count) {
+        if (p->heads % pool->worker_count && p->queries >= 384) {
+            task.splits = 2;
+        }
+        return pool->run(pool->context, p->heads * task.splits, full_head, &task);
+    }
+    size_t group = p->heads / p->kv_heads;
+    if (p->queries == 1 && (group % 2 == 0 || group % 3 == 0)) {
+        size_t count = p->heads / batch_size(group);
+        size_t workers = pool->worker_count < MAX_TASKS ? pool->worker_count : MAX_TASKS;
+        if (count < workers && p->length >= 512) {
+            task.splits = workers / count;
+        }
+        RedwoodStatus status = pool->run(pool->context, count * task.splits, decode_group, &task);
+        if (status == REDWOOD_OK && task.splits > 1) {
+            merge_splits(&task);
+        }
+        return status;
+    }
     size_t tiles = (p->queries + tile_rows(p) - 1) / tile_rows(p);
     size_t lanes = pool->worker_count > MAX_TASKS ? MAX_TASKS : p->heads * tiles;
     return pool->run(pool->context, lanes, prefill, &task);
