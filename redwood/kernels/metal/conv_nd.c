@@ -138,20 +138,21 @@ kernel void depthwise(
 
 // Adjacent output windows form strided matrix rows when taps are contiguous.
 // Load those windows directly, keeping small output tiles for long reductions.
+template <uint split>
 kernel void windowed(
     device const float *x [[buffer(0)]], device const uchar *w [[buffer(1)]],
     device uchar *y [[buffer(2)]], constant Layout &p [[buffer(3)]],
     uint3 group [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]],
     uint simd [[simdgroup_index_in_threadgroup]]
 ) {
-    uint row = group.z * p.out_group + group.y * 32 + simd * 8;
+    uint row = group.z * p.out_group + group.y * (split == 1 ? 32 : 8) + (split == 1 ? simd * 8 : 0);
     uint col = min(group.x * 8, p.positions - 8);
     uint fr = ((lane & 16) >> 2) + ((lane >> 1) & 3);
     uint fc = ((lane & 8) >> 1) + (lane & 1) * 2;
     uint width = p.in_group * p.taps;
     uint base = (row + fr) * width + fc;
     simdgroup_float8x8 sum(0);
-    for (uint c = 0; c < p.in_group; ++c) {
+    for (uint c = split == 1 ? 0 : simd; c < p.in_group; c += split) {
         uint input = (group.z * p.in_group + c) * p.channel_stride + col * p.stride[0];
         for (uint k = 0; k < p.taps; k += 8) {
             simdgroup_float8x8 a, b;
@@ -162,11 +163,22 @@ kernel void windowed(
             simdgroup_multiply_accumulate(sum, a, b, sum);
         }
     }
+    float2 total(sum.thread_elements()[0], sum.thread_elements()[1]);
+    if (split > 1) {
+        threadgroup float2 partials[split][32];
+        partials[simd][lane] = total;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (simd) return;
+        for (uint i = 1; i < split; ++i) total += partials[i][lane];
+    }
     for (uint t = 0; t < 2; ++t) {
         uint pos = col + fc + t;
-        if (pos >= group.x * 8) store(y, p, row + fr, pos, sum.thread_elements()[t]);
+        if (pos >= group.x * 8) store(y, p, row + fr, pos, total[t]);
     }
 }
+
+template [[host_name("windowed")]] kernel decltype(windowed<1>) windowed<1>;
+template [[host_name("split_windows")]] kernel decltype(windowed<8>) windowed<8>;
 
 // Four SIMD groups compute a 32-channel by 32-position tile directly from the input.
 kernel void tiled(
@@ -311,6 +323,13 @@ REDWOOD_KERNEL RedwoodStatus redwood_metal_conv_nd(
     if (layout.rank == 1 && layout.dilation[0] == 1 && !layout.padding[0] &&
         layout.spacing[0] == 1 && layout.stride[0] >= 8 && layout.taps % 8 == 0 &&
         layout.out_group % 32 == 0 && layout.positions >= 8 && p->input_dtype == REDWOOD_FP32) {
+        // Split a long reduction when too few windows are available to fill the GPU.
+        if (layout.in_group >= 128 && layout.in_group * layout.taps >= 4096 && layout.positions <= 256) {
+            const RedwoodMetalGrid split = {
+                {((layout.positions + 7ULL) / 8) * 256, layout.out_group / 8, p->groups}, {256, 1, 1}
+            };
+            return REDWOOD_METAL_DISPATCH(context, redwood_metal_conv_nd, "split_windows", bindings, split);
+        }
         const RedwoodMetalGrid grid = {
             {((layout.positions + 7ULL) / 8) * 128, layout.out_group / 32, p->groups},
             {128, 1, 1}

@@ -7,6 +7,7 @@ using namespace metal;
 
 typedef struct {
     size_t rows, heads, prefix, positions;
+    float eps;
 } Parameters;
 
 #if defined(__METAL_VERSION__)
@@ -48,7 +49,7 @@ kernel void prepare(device const bfloat2 *x [[buffer(0)]], device const bfloat2 
         v[i] = float2(x[offset + lane + i * 32]);
         sum += dot(v[i], v[i]);
     }
-    float norm = sqrt(simd_sum(sum) / 128.f + 1e-5f);
+    float norm = sqrt(simd_sum(sum) / 128.f + p.eps);
 #pragma unroll
     for (uint i = 0; i < 2; ++i) {
         uint pair = lane + i * 32;
@@ -65,7 +66,7 @@ REDWOOD_METAL_LIBRARY(redwood_metal_rmsnorm_axial_rotary);
 
 static RedwoodStatus requirements(const void *parameters, size_t *inputs, size_t *outputs, size_t *scratch) {
     const Parameters *p = parameters;
-    if (!p->heads || p->heads > 256 || p->prefix > p->rows || p->rows > 65536 || p->positions != p->rows) {
+    if (!isfinite(p->eps) || p->eps < 0 || !p->heads || p->heads > 256 || p->prefix > p->rows || p->rows > 65536 || p->positions != p->rows) {
         return REDWOOD_ERROR;
     }
     size_t bytes = p->heads * 128 * 2;
@@ -97,17 +98,17 @@ REDWOOD_KERNEL const char *redwood_metal_rmsnorm_axial_rotary_rdl(void) {
            "from redwood.compiler.kernels.bindings import _contiguous_strides\n"
            "\n"
            "\n"
-           "def pattern(x: Tensor, weight: Tensor, positions: Tensor) -> tuple[Tensor, ...]:\n"
-           "    h = RMSNorm(x, weight=weight, eps=1e-5)\n"
+           "def pattern(x: Tensor, weight: Tensor, positions: Tensor, *, eps: float) -> tuple[Tensor, ...]:\n"
+           "    h = RMSNorm(x, weight=weight, eps=eps)\n"
            "    return (AxialRotary(h, positions, sections=(32, 32, 32, 32), theta=2000.0, dtype='bf16'),)\n"
            "\n"
            "\n"
            "physical_inputs = ('x', 'weight', 'positions', 'x', 'weight')\n"
            "\n"
            "\n"
-           "def joint(x: Tensor, weight: Tensor, positions: Tensor, text: Tensor, tw: Tensor) -> tuple[Tensor, ...]:\n"
-           "    a = RMSNorm(text, weight=tw, eps=1e-5)\n"
-           "    b = RMSNorm(x, weight=weight, eps=1e-5)\n"
+           "def joint(x: Tensor, weight: Tensor, positions: Tensor, text: Tensor, tw: Tensor, *, eps: float) -> tuple[Tensor, ...]:\n"
+           "    a = RMSNorm(text, weight=tw, eps=eps)\n"
+           "    b = RMSNorm(x, weight=weight, eps=eps)\n"
            "    length = Add(Add(Constant(0), Dim(a, 0)), Dim(b, 0))\n"
            "    h = FullLike(a, shape=(length, Dim(a, 1), Dim(a, 2)))\n"
            "    offset = Constant(0)\n"
@@ -151,7 +152,7 @@ REDWOOD_KERNEL const char *redwood_metal_rmsnorm_axial_rotary_rdl(void) {
            "    for z in c.inputs.values():\n"
            "        if z.strides and z.strides != _contiguous_strides(z.shape):\n"
            "            raise ValueError('expected contiguous tensors')\n"
-           "    return dict(rows=c.outputs[0].shape[0], heads=x.shape[1], prefix=prefix, positions=pos.shape[0])\n";
+           "    return dict(rows=c.outputs[0].shape[0], heads=x.shape[1], prefix=prefix, positions=pos.shape[0], eps=float(c.attrs['eps']))\n";
 }
 
 REDWOOD_KERNEL const RedwoodParameterSchema *redwood_metal_rmsnorm_axial_rotary_parameters(void) {
@@ -160,6 +161,7 @@ REDWOOD_KERNEL const RedwoodParameterSchema *redwood_metal_rmsnorm_axial_rotary_
         {"heads", "size_t", offsetof(Parameters, heads), NULL},
         {"prefix", "size_t", offsetof(Parameters, prefix), NULL},
         {"positions", "size_t", offsetof(Parameters, positions), NULL},
+        {"eps", "float", offsetof(Parameters, eps), NULL},
     };
     static const size_t inputs[] = {4, 4, 4, 4, 4}, outputs[] = {4};
     static const RedwoodParameterSchema schema = {sizeof(Parameters),

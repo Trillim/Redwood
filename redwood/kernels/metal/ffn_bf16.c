@@ -79,7 +79,7 @@ static inline void vector_projection(
     uint vectors = p.width / 4;
     size_t b = size_t(col) * vectors;
     float2 sums[rows] = {};
-    #pragma clang loop unroll_count(4)
+    #pragma clang loop unroll(disable)
     for (uint i = tid; i < vectors; i += threads) {
         float4 up_weight = read4<bf16>(weight, b + i);
         float4 gate_weight = gated ? read4<bf16>(gate, b + i) : 0;
@@ -93,13 +93,13 @@ static inline void vector_projection(
     #pragma clang loop unroll(full)
     for (uint r = 0; r < rows; ++r) {
         float2 sum = simd_sum(sums[r]);
-        if ((tid & 31) == 0) partial[r * 16 + tid / 32] = sum;
+        if ((tid & 31) == 0) partial[r * 32 + tid / 32] = sum;
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if (tid >= 32) return;
     #pragma clang loop unroll(full)
     for (uint r = 0; r < rows; ++r) {
-        float2 sub = tid < threads / 32 ? partial[r * 16 + tid] : 0;
+        float2 sub = tid < threads / 32 ? partial[r * 32 + tid] : 0;
         float up = simd_sum(sub.x);
         float gate_sum = gated ? simd_sum(sub.y) : 0;
         if (tid == 0) {
@@ -116,7 +116,7 @@ kernel void ffn_vector(
     device const uchar *bias [[buffer(4)]], constant Projection &p [[buffer(5)]], uint col [[threadgroup_position_in_grid]],
     uint tid [[thread_index_in_threadgroup]], uint threads [[threads_per_threadgroup]]
 ) {
-    threadgroup float2 partial[16 * rows];
+    threadgroup float2 partial[32 * rows];
     if (p.bf16) {
         if (p.gated) vector_projection<rows, true, true>(x, weight, gate, bias, out, p, col, tid, threads, partial);
         else vector_projection<rows, true, false>(x, weight, gate, bias, out, p, col, tid, threads, partial);
@@ -287,7 +287,7 @@ static RedwoodStatus project(
     if (p.rows <= 4) {
         size_t threads = p.width < 2048 ? 64 : p.width < 4096 ? 128 : 256;
         if (p.bf16 && p.width >= (p.gated ? 3072u : 8192u) && p.columns <= UINT32_MAX / 512) {
-            threads = 512;
+            threads = p.rows == 1 && p.width >= 4096 && p.columns <= UINT32_MAX / 1024 ? 1024 : 512;
         }
         const RedwoodMetalGrid grid = {{p.columns * threads, 1, 1}, {threads, 1, 1}};
         const char *entries[] = {"ffn_v1", "ffn_v2", "ffn_v3", "ffn_v4"};

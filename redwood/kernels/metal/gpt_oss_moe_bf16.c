@@ -291,8 +291,8 @@ kernel void expand_gate(
 
 // MXFP4 weights scaled by powers of two fit in BF16. The down projection
 // retains FP32 inputs because its activations already include their scales.
-// Each SIMD group accumulates 16 rows and 16 or 32 columns. MXFP4 groups are
-// added in pairs before accumulating the full projection, as in the scalar path.
+// Each SIMD group accumulates 16 rows and 16 or 32 columns. Accumulate each
+// scaled MXFP4 group directly to avoid retaining a second tile of partial sums.
 template<bool gate, bool expanded, typename A>
 static inline void project_tiled(
     device const float *x, device const ushort *w, device const ushort *bias,
@@ -325,14 +325,14 @@ static inline void project_tiled(
         uint id = order[min(row_id + i * 8, tile.y - 1)];
         source[i] = gate ? id / p.routes : id;
     }
-    float2 sum[2][fragments], partial[2][fragments];
+    float2 sum[2][fragments];
     for (uint i = 0; i < 2; ++i) {
         for (uint j = 0; j < fragments; ++j) sum[i][j] = 0;
     }
     for (uint base = 0; base < k; base += TILE) {
-        simdgroup_float8x8 pair[2][fragments];
+        simdgroup_float8x8 product[2][fragments];
         for (uint i = 0; i < 2; ++i) {
-            for (uint j = 0; j < fragments; ++j) pair[i][j] = simdgroup_float8x8(0);
+            for (uint j = 0; j < fragments; ++j) product[i][j] = simdgroup_float8x8(0);
         }
         float4 down[2][2];
         float2 factors = float2(1);
@@ -391,20 +391,16 @@ static inline void project_tiled(
             }
             for (uint i = 0; i < 2; ++i) {
                 for (uint j = 0; j < fragments; ++j) {
-                    simdgroup_multiply_accumulate(pair[i][j], left[i], right[j], pair[i][j]);
+                    simdgroup_multiply_accumulate(product[i][j], left[i], right[j], product[i][j]);
                 }
             }
         }
         for (uint i = 0; i < 2; ++i) {
             float step = factors[i];
             for (uint j = 0; j < fragments; ++j) {
-                auto lanes = pair[i][j].thread_elements();
+                auto lanes = product[i][j].thread_elements();
                 float2 values = float2(lanes[0], lanes[1]);
-                if (base & TILE) {
-                    sum[i][j] += fma(values, step, partial[i][j]);
-                } else {
-                    partial[i][j] = values * step;
-                }
+                sum[i][j] = fma(values, step, sum[i][j]);
             }
         }
     }
@@ -414,7 +410,6 @@ static inline void project_tiled(
         for (uint j = 0; j < fragments; ++j) {
             uint c = column_id + j * 8;
             float2 values = sum[i][j];
-            if (k & TILE) values += partial[i][j];
             float v0 = values[0] + bf16(bias[expert * n + c]);
             float v1 = values[1] + bf16(bias[expert * n + c + 1]);
             if (gate) {

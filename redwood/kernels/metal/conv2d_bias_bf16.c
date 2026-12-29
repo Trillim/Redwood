@@ -26,7 +26,7 @@ kernel void pack_weights(device const bfloat *w [[buffer(0)]], device float *pac
 }
 
 kernel void convolve(device const float *x [[buffer(0)]], device const float *w [[buffer(1)]],
-                     device const bfloat *bias [[buffer(2)]], device float2 *y [[buffer(3)]],
+                     device const bfloat *bias [[buffer(2)]], device float *y [[buffer(3)]],
                      constant Parameters &p [[buffer(4)]], uint3 tile [[threadgroup_position_in_grid]],
                      ushort lane [[thread_index_in_simdgroup]]) {
     uint height = p.h, width = p.w, cin = p.cin, cout = p.cout, kh = p.kh, step = p.step;
@@ -75,10 +75,28 @@ kernel void convolve(device const float *x [[buffer(0)]], device const float *w 
         uint channel = out + i * 8 + row;                                                                         \
         uint index = (channel * oh + tile.y) * ow + left;                                                         \
         thread auto &v = sum[i][j].thread_elements();                                                             \
-        y[index / 2 + 4 * j] = float2(v[0], v[1]) + float(bias[channel]);                                         \
+        if (left + 8 * j < ow) y[index + 8 * j] = v[0] + float(bias[channel]);                                    \
+        if (left + 8 * j + 1 < ow) y[index + 8 * j + 1] = v[1] + float(bias[channel]);                            \
     }
     TILE(STORE)
 #undef STORE
+}
+
+kernel void rgb_unaligned(
+    device const float *x [[buffer(0)]], device const bfloat *w [[buffer(1)]],
+    device const bfloat *bias [[buffer(2)]], device float *y [[buffer(3)]],
+    constant Parameters &p [[buffer(4)]], uint3 id [[thread_position_in_grid]]
+) {
+    float sum = 0;
+    for (uint ch = 0; ch < p.cin; ++ch) {
+        for (uint k = 0; k < 9; ++k) {
+            uint r = id.y + k / 3 - 1, c = id.x + k % 3 - 1;
+            if (r < p.h && c < p.w) {
+                sum += x[(ch * p.h + r) * p.w + c] * float(w[(id.z * p.cin + ch) * 9 + k]);
+            }
+        }
+    }
+    y[(id.z * p.h + id.y) * p.w + id.x] = sum + float(bias[id.z]);
 }
 
 kernel void rgb_conv(device const float4 *x [[buffer(0)]], device const bfloat *w [[buffer(1)]],
@@ -239,10 +257,18 @@ kernel void inverse(device const float *scratch [[buffer(0)]], device const bflo
 
 REDWOOD_METAL_LIBRARY(redwood_metal_conv2d_bias_bf16);
 
+// Scratch is planned at maximum dimensions. Smaller images can align to
+// Winograd tiles even when the maximum does not.
+static size_t transform_elements(const Parameters *p) {
+    return 36 * (p->h * p->w / 16 * (p->cin + p->cout) + p->cin * p->cout);
+}
+
+static const size_t transform_limit = 1u << 28;
+
 static bool winograd(const Parameters *p) {
-    return p->step == 1 && p->kh == 3 && !(p->h % 4) && !(p->cin % 32) && !(p->cout % 32) &&
+    return p->step == 1 && p->kh == 3 && !(p->h % 4) && !(p->w % 4) && !(p->cin % 32) && !(p->cout % 32) &&
            !((p->h * p->w / 16) % 32) &&
-           p->h * p->w / 16 * (p->cin + p->cout) + p->cin * p->cout <= UINT32_MAX / 36;
+           transform_elements(p) <= transform_limit;
 }
 
 static RedwoodStatus requirements(const void *parameters, size_t *inputs, size_t *outputs, size_t *scratch) {
@@ -255,7 +281,7 @@ static RedwoodStatus requirements(const void *parameters, size_t *inputs, size_t
     }
     size_t rows = (p->h + 1 - p->step) / p->step;
     size_t cols = (p->w + 1 - p->step) / p->step;
-    if (cols % (rgb ? 4 : 32) || p->cin * p->h * p->w > UINT32_MAX || p->cout * rows * cols > UINT32_MAX) {
+    if (p->cin * p->h * p->w > UINT32_MAX || p->cout * rows * cols > UINT32_MAX) {
         return REDWOOD_ERROR;
     }
     inputs[0] = p->cin * p->h * p->w * 4;
@@ -263,9 +289,9 @@ static RedwoodStatus requirements(const void *parameters, size_t *inputs, size_t
     inputs[2] = p->cout * 2;
     outputs[0] = p->cout * rows * cols * 4;
     *scratch = rgb ? 0 : 2 * inputs[1];
-    if (winograd(p)) {
-        size_t tiles = p->h * p->w / 16;
-        *scratch = 36 * (tiles * (p->cin + p->cout) + p->cin * p->cout) * sizeof(float);
+    if (p->step == 1 && p->kh == 3 && !(p->cin % 32) && !(p->cout % 32)) {
+        size_t count = transform_elements(p);
+        *scratch = (count < transform_limit ? count : transform_limit) * sizeof(float);
     }
     return REDWOOD_OK;
 }
@@ -303,6 +329,10 @@ REDWOOD_KERNEL RedwoodStatus redwood_metal_conv2d_bias_bf16(void *const *outputs
         const RedwoodMetalBinding rgb[] = {
             {inputs[0], 0}, {inputs[1], 0}, {inputs[2], 0}, {outputs[0], 0}, {p, sizeof(*p)}};
         const RedwoodMetalGrid pixels = {{p->w / 4, p->h, p->cout}, {64, 1, 1}};
+        if (p->w % 4) {
+            const RedwoodMetalGrid scalar = {{p->w, p->h, p->cout}, {64, 1, 1}};
+            return REDWOOD_METAL_DISPATCH(context, redwood_metal_conv2d_bias_bf16, "rgb_unaligned", rgb, scalar);
+        }
         return REDWOOD_METAL_DISPATCH(context, redwood_metal_conv2d_bias_bf16, "rgb_conv", rgb, pixels);
     }
     const RedwoodMetalBinding pack[] = {{inputs[1], 0}, {scratch, 0}, {p, sizeof(*p)}};
@@ -316,7 +346,7 @@ REDWOOD_KERNEL RedwoodStatus redwood_metal_conv2d_bias_bf16(void *const *outputs
         {inputs[0], 0}, {scratch, 0}, {inputs[2], 0}, {outputs[0], 0}, {p, sizeof(*p)}};
     size_t rows = (p->h + 1 - p->step) / p->step;
     size_t cols = (p->w + 1 - p->step) / p->step;
-    const RedwoodMetalGrid grid = {{cols, rows, p->cout / 32}, {32, 1, 1}};
+    const RedwoodMetalGrid grid = {{(cols + 31) / 32 * 32, rows, p->cout / 32}, {32, 1, 1}};
     return REDWOOD_METAL_DISPATCH(context, redwood_metal_conv2d_bias_bf16, "convolve", bindings, grid);
 }
 
@@ -373,7 +403,7 @@ REDWOOD_KERNEL const char *redwood_metal_conv2d_bias_bf16_rdl(void) {
            "        and k != (3, 3)\n"
            "    ):\n"
            "        raise ValueError('unsupported stride')\n"
-           "    ci, h, width = (d.value for d in x.shape)\n"
+           "    ci, h, width = x.shape[0].value, x.shape[1], x.shape[2]\n"
            "    co = w.shape[0].value\n"
            "    rgb = 3 in (ci, co) and k == (3, 3) and stride == (1, 1)\n"
            "    if (\n"
@@ -381,9 +411,8 @@ REDWOOD_KERNEL const char *redwood_metal_conv2d_bias_bf16_rdl(void) {
            "        or not co\n"
            "        or (not rgb and (ci % 8 or co % 32))\n"
            "        or max(ci, co) > 2048\n"
-           "        or not width or not h or max(width, h) > 4096\n"
-           "        or not y.shape[2].value\n"
-           "        or y.shape[2].value % (4 if rgb else 32)\n"
+           "        or not h.maximum or not width.maximum or max(h.maximum, width.maximum) > 4096\n"
+           "        or (stride == (2, 2) and (not width.value or not h.value))\n"
            "    ):\n"
            "        raise ValueError('unaligned channels or width')\n"
            "    return dict(h=h, w=width, cin=ci, cout=co, kh=k[0], step=stride[0])\n";

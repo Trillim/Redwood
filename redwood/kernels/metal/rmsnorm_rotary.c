@@ -56,7 +56,7 @@ static inline float normalized(
     return as_type<float>(rounded & 0xffff0000u);
 }
 
-template<bool bf16>
+template<bool bf16, bool fp16 = false>
 kernel void normalize_and_rotate(
     device const uchar *x [[buffer(0)]],
     device const uchar *weight [[buffer(1)]],
@@ -69,6 +69,10 @@ kernel void normalize_and_rotate(
 ) {
     RotaryLayout p = layout;
     if (bf16) p.input_dtype = p.weight_dtype = p.output_dtype = 10;
+    if (fp16) {
+        p.input_dtype = p.output_dtype = 9;
+        p.weight_dtype = 11;
+    }
     uint lane = gid.x, head = gid.y, token = gid.z;
     uint base = token * p.token_stride + head * p.head_stride;
     uint out = (token * p.heads + head) * p.dim;
@@ -99,6 +103,7 @@ kernel void normalize_and_rotate(
 }
 
 template [[host_name("normalize_and_rotate")]] kernel decltype(normalize_and_rotate<false>) normalize_and_rotate<false>;
+template [[host_name("rotate_fp16")]] kernel decltype(normalize_and_rotate<false, true>) normalize_and_rotate<false, true>;
 template [[host_name("rotate_bf16")]] kernel decltype(normalize_and_rotate<true>) normalize_and_rotate<true>;
 
 #else
@@ -176,6 +181,8 @@ REDWOOD_KERNEL RedwoodStatus redwood_metal_rmsnorm_rotary(
     const RedwoodMetalGrid grid = {{32, p->heads, p->tokens}, {32, 4, 1}};
     const char *entry = p->input_dtype == REDWOOD_BF16 && p->weight_dtype == REDWOOD_BF16 &&
         p->output_dtype == REDWOOD_BF16 ? "rotate_bf16" : "normalize_and_rotate";
+    if (p->input_dtype == REDWOOD_FP16 && p->weight_dtype == REDWOOD_FP32 &&
+        p->output_dtype == REDWOOD_FP16) entry = "rotate_fp16";
     return REDWOOD_METAL_DISPATCH(context, redwood_metal_rmsnorm_rotary, entry, bindings, grid);
 }
 

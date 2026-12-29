@@ -81,6 +81,7 @@ kernel void normalize_and_gate(
 
 template [[host_name("normalize_and_gate")]] kernel decltype(normalize_and_gate<>) normalize_and_gate<>;
 template [[host_name("float_gate")]] kernel decltype(normalize_and_gate<FP32, uint>) normalize_and_gate<FP32, uint>;
+template [[host_name("half_gate")]] kernel decltype(normalize_and_gate<FP16, uint>) normalize_and_gate<FP16, uint>;
 template [[host_name("mixed_gate")]] kernel decltype(normalize_and_gate<BF16, uint>) normalize_and_gate<BF16, uint>;
 
 #else
@@ -129,6 +130,7 @@ REDWOOD_KERNEL RedwoodStatus redwood_metal_rmsnorm_silu(
     if (p->input_dtype == REDWOOD_FP32 && p->weight_dtype == REDWOOD_FP32 &&
         p->cast_dtype == p->norm_dtype && p->gate_dtype == p->norm_dtype &&
         p->width <= UINT32_MAX - threads && p->rows <= UINT32_MAX / p->width) {
+        if (p->norm_dtype == REDWOOD_FP16) entry = "half_gate";
         if (p->norm_dtype == REDWOOD_BF16) entry = "mixed_gate";
         if (p->norm_dtype == REDWOOD_FP32) entry = "float_gate";
     }

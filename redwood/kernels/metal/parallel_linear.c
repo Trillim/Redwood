@@ -41,7 +41,7 @@ static inline void stage(threadgroup float *dest, device const float *src) {
     *reinterpret_cast<threadgroup float4 *>(dest) = read_four(src);
 }
 
-template<bool matrix, uint group_size = 0, typename T = ushort>
+template<bool matrix, uint group_size = 0, typename T = ushort, uint rows = 64, uint depth = 16>
 kernel void project(
     device const T *x [[buffer(0)]],
     device const T *a [[buffer(1)]], device const T *b [[buffer(2)]],
@@ -53,7 +53,7 @@ kernel void project(
     uint tid [[thread_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]],
     uint simd [[simdgroup_index_in_threadgroup]]
 ) {
-    constexpr uint depth = 16, rows = 64, columns = 32;
+    constexpr uint columns = 32;
     constexpr bool split = group_size > 0;
     // The entire threadgroup projects into one of three independent destinations.
     uint col = group.x * (matrix ? columns : split ? 1 : 4);
@@ -152,6 +152,7 @@ template [[host_name("matrix_proj")]] kernel decltype(project<true>) project<tru
 template [[host_name("vector_f32")]] kernel decltype(project<false, 0, float>) project<false, 0, float>;
 template [[host_name("split_f32_64")]] kernel decltype(project<false, 64, float>) project<false, 64, float>;
 template [[host_name("split_f32_128")]] kernel decltype(project<false, 128, float>) project<false, 128, float>;
+template [[host_name("small_f32")]] kernel decltype(project<true, 0, float, 16, 32>) project<true, 0, float, 16, 32>;
 template [[host_name("matrix_f32")]] kernel decltype(project<true, 0, float>) project<true, 0, float>;
 
 #else
@@ -193,6 +194,10 @@ REDWOOD_KERNEL RedwoodStatus redwood_metal_parallel_linear(
         {inputs[4], 0}, {inputs[5], 0}, {inputs[6], 0}
     };
     size_t columns = p->a + p->b + p->c;
+    if (p->fp32 && p->rows > 4 && p->rows <= 256 && p->width <= 512 && p->width % 32 == 0) {
+        const RedwoodMetalGrid grid = {{columns * 4, ((size_t)p->rows + 15) / 16, 1}, {128, 1, 1}};
+        return REDWOOD_METAL_DISPATCH(context, redwood_metal_parallel_linear, "small_f32", bindings, grid);
+    }
     if (p->rows > 4) {
         const RedwoodMetalGrid grid = {{columns * 4, ((size_t)p->rows + 63) / 64, 1}, {128, 1, 1}};
         return REDWOOD_METAL_DISPATCH(context, redwood_metal_parallel_linear, p->fp32 ? "matrix_f32" : "matrix_proj", bindings, grid);

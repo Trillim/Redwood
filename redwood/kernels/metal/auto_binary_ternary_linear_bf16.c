@@ -81,8 +81,8 @@ static float4 project_grouped(
 ) {
     constexpr bool grouped = !Binary && !Matrix;
     constexpr uint bytes = Binary ? 16 : 32;
-    constexpr uint lanes = grouped ? 64 : 32;
-    constexpr uint columns = grouped ? 4 : 1;
+    uint lanes = grouped && p.width >= 4096 ? 64 : 32;
+    constexpr uint columns = grouped ? 2 : 1;
     auto scales = reinterpret_cast<device const ushort *>(weight + size_t(p.outputs) * p.groups * bytes);
     float gamma = Matrix ? *reinterpret_cast<device const float *>(scales) : 1.0f;
     if (!Matrix) scales += size_t(n) * p.groups;
@@ -148,26 +148,29 @@ kernel void project_vector(
     uint2 tid [[thread_position_in_grid]],
     uint lane [[thread_index_in_simdgroup]]
 ) {
+    threadgroup float2 partial;
     uint n = tid.x / 32;
-    threadgroup float4 lower;
     float result = 0;
     if (!(p.width & 127)) {
-        // Two SIMD groups share activation loads across four ternary weight rows.
         bool grouped = !p.binary && !p.matrix_scale;
-        uint first = grouped ? (n / 2) * 4 : n;
-        uint part = grouped ? tid.x % 64 : lane;
+        // Share long grouped reductions between the two SIMD groups.
+        bool wide = grouped && p.width >= 4096;
+        uint first = wide ? n / 2 * 2 : grouped ? n * 2 : n;
+        if (wide) lane = tid.x % 64;
         float4 sums;
-        if (p.input_type == 0) sums = project_row<0>(input, weight, p, first, tid.y, part);
-        else if (p.input_type == 1) sums = project_row<1>(input, weight, p, first, tid.y, part);
-        else sums = project_row<2>(input, weight, p, first, tid.y, part);
+        if (p.input_type == 0) sums = project_row<0>(input, weight, p, first, tid.y, lane);
+        else if (p.input_type == 1) sums = project_row<1>(input, weight, p, first, tid.y, lane);
+        else sums = project_row<2>(input, weight, p, first, tid.y, lane);
         if (grouped) {
             float4 reduced = simd_sum(sums);
-            if (tid.x % 64 == 0) lower = reduced;
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-            if (tid.x % 64 == 32) {
-                reduced += lower;
+            if (wide) {
+                if (lane == 32) partial = reduced.xy;
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                if (lane == 0) reduced.xy += partial;
+            }
+            if (lane == 0) {
                 size_t index = size_t(tid.y) * p.outputs + first;
-                for (uint j = 0; j < 4; ++j) {
+                for (uint j = 0; j < 2; ++j) {
                     if (first + j < p.outputs) store(out, residual, index + j, p, reduced[j]);
                 }
             }
@@ -389,8 +392,9 @@ REDWOOD_KERNEL RedwoodStatus redwood_metal_auto_binary_ternary_linear_bf16(
     };
     const bool full_ternary = !layout.binary && !layout.matrix_scale && !(p->width & 127);
     if (p->tokens < 8) {
-        const size_t columns = 4;
-        size_t threads = full_ternary ? (p->outputs + columns - 1) / columns * 64 : p->outputs * 32;
+        const size_t columns = 2;
+        size_t lanes = p->width >= 4096 ? 64 : 32;
+        size_t threads = full_ternary ? (p->outputs + columns - 1) / columns * lanes : p->outputs * 32;
         const RedwoodMetalGrid grid = {{threads, p->tokens, 1}, {64, 1, 1}};
         return REDWOOD_METAL_DISPATCH(
             context, redwood_metal_auto_binary_ternary_linear_bf16, "project_vector", bindings, grid
