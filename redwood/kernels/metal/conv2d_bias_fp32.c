@@ -19,27 +19,34 @@ typedef struct {
 
 // Winograd F(4,3). Each 6x6 input patch gives 4x4 output pixels per channel.
 // Keep the 36 independent products in FP32, with adjacent tiles contiguous.
+// Points ±3/4 and ±3/2 reduce cancellation in the inverse transform.
+constant float U = 0.75f, V = 1.5f;
+
 static inline void filter_transform(thread float *a, thread float *b) {
-    b[0] = a[0] * .25f;
-    b[1] = -(a[0] + a[1] + a[2]) / 6.f;
-    b[2] = (-a[0] + a[1] - a[2]) / 6.f;
-    b[3] = (a[0] + 2 * a[1] + 4 * a[2]) / 24.f;
-    b[4] = (a[0] - 2 * a[1] + 4 * a[2]) / 24.f;
+    float u2 = U * U, v2 = V * V;
+    float left = 1 / (2 * u2 * (u2 - v2)), right = 1 / (2 * v2 * (v2 - u2));
+    b[0] = a[0] / (u2 * v2);
+    b[1] = (a[0] + u2 * a[2] + U * a[1]) * left;
+    b[2] = (a[0] + u2 * a[2] - U * a[1]) * left;
+    b[3] = (a[0] + v2 * a[2] + V * a[1]) * right;
+    b[4] = (a[0] + v2 * a[2] - V * a[1]) * right;
     b[5] = a[2];
 }
 
 static inline void input_transform(thread float *a, thread float *b) {
-    b[0] = 4 * a[0] - 5 * a[2] + a[4];
-    b[1] = -4 * (a[1] + a[2]) + a[3] + a[4];
-    b[2] = 4 * (a[1] - a[2]) - a[3] + a[4];
-    b[3] = 2 * (a[3] - a[1]) - a[2] + a[4];
-    b[4] = 2 * (a[1] - a[3]) - a[2] + a[4];
-    b[5] = 4 * a[1] - 5 * a[3] + a[5];
+    float u2 = U * U, v2 = V * V;
+    float even = a[4] - v2 * a[2], odd = a[3] - v2 * a[1];
+    b[0] = u2 * v2 * a[0] - (u2 + v2) * a[2] + a[4];
+    b[1] = even + U * odd;
+    b[2] = even - U * odd;
+    b[3] = a[4] - u2 * a[2] + V * (a[3] - u2 * a[1]);
+    b[4] = a[4] - u2 * a[2] - V * (a[3] - u2 * a[1]);
+    b[5] = u2 * v2 * a[1] - (u2 + v2) * a[3] + a[5];
 }
 
 static inline float4 inverse_transform(thread float *a) {
     float s = a[1] + a[2], d = a[1] - a[2], t = a[3] + a[4], e = a[3] - a[4];
-    return float4(a[0] + s + t, d + 2 * e, s + 4 * t, d + 8 * e + a[5]);
+    return float4(a[0] + s + t, U * d + V * e, U * U * s + V * V * t, U * U * U * d + V * V * V * e + a[5]);
 }
 
 kernel void transform_filters(device const float *weights [[buffer(0)]], device float *scratch [[buffer(1)]],
@@ -146,7 +153,8 @@ kernel void inverse(device const float *scratch [[buffer(0)]], device const floa
     }
     float4 s = temp[1] + temp[2], d = temp[1] - temp[2], q = temp[3] + temp[4], e = temp[3] - temp[4];
     float b = float(bias[c]);
-    float4 pixels[4] = {temp[0] + s + q + b, d + 2 * e + b, s + 4 * q + b, d + 8 * e + temp[5] + b};
+    float4 pixels[4] = {temp[0] + s + q + b, U * d + V * e + b, U * U * s + V * V * q + b,
+                        U * U * U * d + V * V * V * e + temp[5] + b};
 #pragma unroll
     for (uint i = 0; i < 4; i++) {
 #pragma unroll
@@ -204,7 +212,7 @@ REDWOOD_METAL_LIBRARY(redwood_metal_conv2d_bias_fp32);
 static RedwoodStatus requirements(const void *parameters, size_t *inputs, size_t *outputs, size_t *scratch) {
     const Parameters *p = parameters;
     if (!p->h || !p->w || p->h > 1024 || p->w > 1024 || !p->cin || !p->cout || p->cin > 4096 || p->cout > 2048 ||
-        p->cin % 32 || p->cout % 32 || (p->kh != 1 && p->kh != 3) ||
+        p->cin % 8 || p->cout % 32 || (p->kh != 1 && p->kh != 3) ||
         p->tiles != (((p->h + 3) / 4) * ((p->w + 3) / 4) + 31) / 32 * 32) {
         return REDWOOD_ERROR;
     }
@@ -309,7 +317,7 @@ REDWOOD_KERNEL const char *redwood_metal_conv2d_bias_fp32_rdl(void) {
            "    if (\n"
            "        not ci\n"
            "        or not co\n"
-           "        or ci % 32\n"
+           "        or ci % 8\n"
            "        or co % 32\n"
            "        or not width\n"
            "        or not h\n"
