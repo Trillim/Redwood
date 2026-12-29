@@ -31,16 +31,18 @@ def CausalConv(
     state: Cache,
     bias: _Value | None = None,
     groups: int = 1,
+    time_major: bool = False,
 ) -> Tensor:
-    """Streaming depthwise or grouped convolution; X [T,C], history [C,K-1]."""
-    channels_first = Permute(x, (1, 0))
-    previous = state.read()
-    sequence = Concat((previous, channels_first), axis=1, rank=2)
-    result = Conv(sequence, weight, kernel=(kernel,), bias=bias, groups=groups)
+    """Stream [T,C] input with history stored as [C,K-1] or [K-1,C]."""
+    axis = 0 if time_major else 1
+    current = x if time_major else Permute(x, (1, 0))
+    sequence = Concat((state.read(), current), axis=axis, rank=2)
+    channels_first = Permute(sequence, (1, 0)) if time_major else sequence
+    result = Conv(channels_first, weight, kernel=(kernel,), bias=bias, groups=groups)
     next_state = (
-        Slice(sequence, axis=1, start=-(kernel - 1), rank=2)
+        Slice(sequence, axis=axis, start=-(kernel - 1), rank=2)
         if kernel > 1
-        else Slice(sequence, axis=1, stop=0, rank=2)
+        else Slice(sequence, axis=axis, stop=0, rank=2)
     )
     state.assign(next_state)
     return Permute(result, (1, 0))

@@ -120,7 +120,7 @@ Follow the model's channel order and interpolation rules in processing and RDL.
 | Composition | Main state/layout |
 | --- | --- |
 | `GatedDelta` | Q/K `[T,H,K]`, V `[T,H,V]`, state `[H,K,V]` |
-| `CausalConv` | Input `[T,C]`, history `[C,K-1]` |
+| `CausalConv` | Input `[T,C]`, history `[C,K-1]` by default or `[K-1,C]` with `time_major=True` |
 | `Mamba` | Input/delta `[T,D]`, state `[D,N]` |
 | `Mamba2` | Input `[T,H,P]`, state `[H,P,N]` |
 | `LSTMCell` | One step with input/forget/candidate/output gate order |
