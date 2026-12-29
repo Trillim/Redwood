@@ -362,6 +362,7 @@ static RedwoodStatus requirements(const void *parameters, size_t *inputs, size_t
     const Parameters *p = parameters;
     if (!p->width || p->width % MATRIX_COLS || p->width > 65536 ||
         !p->inner || p->inner % 32 || p->inner > 65536 ||
+        !isfinite(p->gate_cap) || !p->gate_cap || !isfinite(p->up_cap) || !p->up_cap ||
         !p->experts || p->experts > 512 || !p->routes || p->routes > 64 ||
         (p->pack != 1 && p->pack != 2) || p->tokens > 65536 / p->routes) {
         return REDWOOD_ERROR;
@@ -539,13 +540,13 @@ REDWOOD_KERNEL const char *redwood_metal_routed_swiglu_rdl(void) {
            "def bind(c):\n"
            "    x, ids, weights, gate, gs, values, factors = (c.inputs[name] for name in operands)\n"
            "    down, ds = c.inputs['down'], c.inputs['down_scales']\n"
-           "    if any(v.strides and v.strides != _contiguous_strides(v.shape) for v in c.inputs.values()):\n"
-           "        raise ValueError('expected contiguous expert inputs')\n"
+           "    if any(v.strides and v.strides != _contiguous_strides(v.shape) for v in (*c.inputs.values(), *c.outputs)):\n"
+           "        raise ValueError('expected contiguous expert tensors')\n"
            "    if (x.dtype, ids.dtype, weights.dtype, values.dtype, factors.dtype) != ('bf16', 'int64', 'fp32', 'fp32', 'fp32'):\n"
            "        raise ValueError('expected BF16 activations, int64 indices and FP32 tables and weights')\n"
            "    if any(v.dtype != 'uint8' for v in (gate, gs, down, ds)):\n"
            "        raise ValueError('expected byte codes and scale indices')\n"
-           "    if len(x.shape) != 2 or len(ids.shape) != 3 or ids.shape[0] != x.shape[0] or ids.shape[1:] != weights.shape[1:] or len(weights.shape) != 3:\n"
+           "    if len(x.shape) != 2 or len(ids.shape) != 3 or ids.shape[0] != x.shape[0] or ids.shape != weights.shape:\n"
            "        raise ValueError('expected one weight and index per route')\n"
            "    width, inner, routes = c.attrs['width'], c.attrs['inner'], c.attrs['routes']\n"
            "    if x.shape[1].value != width or ids.shape[1].value != routes or ids.shape[2].value != 1:\n"

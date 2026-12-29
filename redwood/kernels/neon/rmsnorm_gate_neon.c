@@ -86,6 +86,7 @@ static RedwoodStatus normalize_gate(void *opaque, size_t tile, size_t worker) {
         return REDWOOD_CANCELLED;
     }
     size_t width = p->width;
+    size_t aligned = width - width % 4;
     size_t begin = tile * t->grain;
     size_t end = begin + t->grain;
     if (end > p->rows) end = p->rows;
@@ -95,22 +96,35 @@ static RedwoodStatus normalize_gate(void *opaque, size_t tile, size_t worker) {
         float *output = t->output + row * width;
         size_t i = 0;
         float32x4_t accum = vdupq_n_f32(0.0f);
-        for (; i + 4 <= width; i += 4) {
-            float32x4_t v = vld1q_f32(x + i);
-            accum = vfmaq_f32(accum, v, v);
+        while (i < aligned) {
+            if (i && t->context->is_cancelled(t->context->cancellation_context)) {
+                return REDWOOD_CANCELLED;
+            }
+            size_t limit = aligned - i < 4096 ? aligned : i + 4096;
+            for (; i < limit; i += 4) {
+                float32x4_t v = vld1q_f32(x + i);
+                accum = vfmaq_f32(accum, v, v);
+            }
         }
         float sum = vaddvq_f32(accum);
         for (; i < width; ++i) {
             sum += x[i] * x[i];
         }
         float inverse = 1.0f / sqrtf(sum / (float)width + p->eps);
-        for (i = 0; i + 4 <= width; i += 4) {
-            float32x4_t w = vaddq_f32(vld1q_f32(t->weight + i), vdupq_n_f32(p->weight_offset));
-            float32x4_t value = vmulq_f32(vmulq_n_f32(vld1q_f32(x + i), inverse), w);
-            float32x4_t g = vld1q_f32(gate + i);
-            float32x4_t scale = sigmoid4(g);
-            if (p->silu) scale = vmulq_f32(scale, g);
-            vst1q_f32(output + i, vmulq_f32(value, scale));
+        i = 0;
+        while (i < aligned) {
+            if (i && t->context->is_cancelled(t->context->cancellation_context)) {
+                return REDWOOD_CANCELLED;
+            }
+            size_t limit = aligned - i < 4096 ? aligned : i + 4096;
+            for (; i < limit; i += 4) {
+                float32x4_t w = vaddq_f32(vld1q_f32(t->weight + i), vdupq_n_f32(p->weight_offset));
+                float32x4_t value = vmulq_f32(vmulq_n_f32(vld1q_f32(x + i), inverse), w);
+                float32x4_t g = vld1q_f32(gate + i);
+                float32x4_t scale = sigmoid4(g);
+                if (p->silu) scale = vmulq_f32(scale, g);
+                vst1q_f32(output + i, vmulq_f32(value, scale));
+            }
         }
         for (; i < width; ++i) {
             float e = expf(-fabsf(gate[i]));
@@ -151,9 +165,9 @@ REDWOOD_KERNEL const char *redwood_neon_rmsnorm_gate_rdl(void) {
            "        raise ValueError('gated RMSNorm requires channel weights and an unbroadcast gate')\n"
            "    if _product(x.shape) != _product(g.shape) or c.outputs[0].dtype != 'fp32':\n"
            "        raise ValueError('gated RMSNorm requires matching element counts and FP32 output')\n"
-           "    for t in (x, w, g):\n"
+           "    for t in (x, w, g, c.outputs[0]):\n"
            "        if t.dtype != 'fp32' or (t.strides and t.strides != _contiguous_strides(t.shape)):\n"
-           "            raise ValueError('gated RMSNorm requires contiguous FP32 inputs')\n"
+           "            raise ValueError('gated RMSNorm requires contiguous FP32 tensors')\n"
            "    return dict(rows=_product(x.shape[:-1]), width=x.shape[-1], silu=int(silu),\n"
            "                eps=float(c.attrs.get('eps', 1e-6)), weight_offset=float(c.attrs.get('weight_offset', 0.0)))\n"
            "def pattern(x: Tensor, weight: Tensor, gate: Tensor, *, eps: float, weight_offset: float = 0.0) -> tuple[Tensor, ...]:\n"

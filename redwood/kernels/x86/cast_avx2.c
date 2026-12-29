@@ -232,12 +232,14 @@ REDWOOD_KERNEL RedwoodStatus redwood_x86_cast_avx2(
 
 REDWOOD_KERNEL const char *redwood_x86_cast_avx2_rdl(void) {
     return "from redwood.rdl import *\n"
-           "from redwood.compiler.kernels.bindings import _cast\n"
+           "from redwood.compiler.kernels.bindings import _cast, _contiguous_strides\n"
            "def bind(context):\n"
            "    source, output = context.inputs['x'], context.outputs[0]\n"
            "    floats = ('fp16', 'bf16', 'fp32')\n"
            "    if source.dtype not in floats or output.dtype not in floats or source.dtype == output.dtype:\n"
            "        raise ValueError('floating cast requires different floating dtypes')\n"
+           "    if output.strides and output.strides != _contiguous_strides(output.shape):\n"
+           "        raise ValueError('requires contiguous cast output')\n"
            "    p = _cast(context)\n"
            "    return {name: p[name] for name in ('count', 'rank', 'shape', 'strides', 'input_dtype', 'output_dtype')}\n"
            "def pattern(x: Tensor, *, dtype: DType) -> tuple[Tensor, ...]:\n"

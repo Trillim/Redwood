@@ -377,9 +377,10 @@ SIMD static RedwoodStatus decode_group(void *opaque, size_t tile, size_t worker)
     }
 }
 
-SIMD static void merge_splits(const RedwoodAttentionTask *task) {
+SIMD static RedwoodStatus merge_splits(const RedwoodAttentionTask *task) {
     const RedwoodAttentionParameters *p = task->parameters;
     for (size_t h = 0; h < p->heads; ++h) {
+        if (task->context->is_cancelled(task->context->cancellation_context)) return REDWOOD_CANCELLED;
         Partial *parts = (Partial *)task->scratch + h * task->splits;
         float peak = parts[0].peak;
         for (size_t i = 1; i < task->splits; ++i) {
@@ -387,6 +388,7 @@ SIMD static void merge_splits(const RedwoodAttentionTask *task) {
         }
         float sum = 0, out[256] = {0};
         for (size_t i = 0; i < task->splits; ++i) {
+            if (parts[i].sum == 0) continue;
             float factor = expf(parts[i].peak - peak);
             sum += factor * parts[i].sum;
             for (size_t c = 0; c < p->key_dim; c += 8) {
@@ -394,11 +396,12 @@ SIMD static void merge_splits(const RedwoodAttentionTask *task) {
                 _mm256_storeu_ps(out + c, _mm256_fmadd_ps(_mm256_set1_ps(factor), v, _mm256_loadu_ps(out + c)));
             }
         }
-        __m256 inv = _mm256_set1_ps(1.0f / sum);
+        __m256 inv = _mm256_set1_ps(sum > 0 ? 1.0f / sum : 1.0f);
         for (size_t c = 0; c < p->key_dim; c += 8) {
             store8(task->output, h * p->key_dim + c, p->output_dtype, _mm256_mul_ps(_mm256_loadu_ps(out + c), inv));
         }
     }
+    return REDWOOD_OK;
 }
 
 SIMD static RedwoodStatus prefill_tile(const RedwoodAttentionTask *task, size_t head, size_t first, float *query) {
@@ -509,6 +512,7 @@ SIMD static RedwoodStatus full_head(void *opaque, size_t tile, size_t worker) {
                   p->k_strides[1], count, width, p->k_dtype);
     }
     for (size_t c = 0; c < width; c += 16) {
+        if (t->context->is_cancelled(t->context->cancellation_context)) return REDWOOD_CANCELLED;
         float *v = values + c * length;
         for (size_t j = 0; j < p->length; ++j) {
             size_t pos = kv * p->v_strides[0] + j * p->v_strides[1] + c;
@@ -608,6 +612,7 @@ REDWOOD_KERNEL RedwoodStatus redwood_x86_attention_prefill_f16c(void *const *out
     }
     RedwoodAttentionTask task = {outputs[0], inputs[0], inputs[1], inputs[2], scratch, p, context, 1};
     const RedwoodThreadPool *pool = context->thread_pool;
+    if (!pool->worker_count) return REDWOOD_ERROR;
     if (!p->causal && p->q_dtype == REDWOOD_FP32 && p->queries >= 64 && p->length >= 128 && p->length <= 4096 &&
         p->heads >= pool->worker_count && head_floats(p) <= MAX_TASKS * prefill_floats(p) / pool->worker_count) {
         if (p->heads % pool->worker_count && p->queries >= 384) {
@@ -624,7 +629,7 @@ REDWOOD_KERNEL RedwoodStatus redwood_x86_attention_prefill_f16c(void *const *out
         }
         RedwoodStatus status = pool->run(pool->context, count * task.splits, decode_group, &task);
         if (status == REDWOOD_OK && task.splits > 1) {
-            merge_splits(&task);
+            return merge_splits(&task);
         }
         return status;
     }
@@ -638,6 +643,9 @@ REDWOOD_KERNEL const char *redwood_x86_attention_prefill_f16c_rdl(void) {
            "from redwood.compiler.kernels.bindings import _attention, _contiguous_strides\n"
            "def bind(c):\n"
            "    params = _attention(c)\n"
+           "    y, = c.outputs\n"
+           "    if y.strides and y.strides != _contiguous_strides(y.shape):\n"
+           "        raise ValueError('requires contiguous attention output')\n"
            "    q = c.inputs['q']\n"
            "    width = q.shape[-1].value\n"
            "    if not width or width % 16 or width > 256:\n"

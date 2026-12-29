@@ -185,7 +185,7 @@ REDWOOD_KERNEL const char *redwood_metal_argmax_rdl(void) {
            "        raise ValueError('Argmax requires the final axis')\n"
            "    if x.dtype not in ('fp16','bf16','fp32','int32','int64') or out.dtype not in ('int32','int64'):\n"
            "        raise ValueError('Argmax requires floating or signed INT32/INT64 scores and integer indices')\n"
-           "    if x.strides and x.strides != _contiguous_strides(x.shape):\n"
+           "    if any(t.strides and t.strides != _contiguous_strides(t.shape) for t in (x, out)):\n"
            "        raise ValueError('Argmax requires contiguous rows')\n"
            "    return dict(rows=_product(x.shape[:-1]), width=x.shape[-1],\n"
            "                input_dtype=_native_dtype(x.dtype), output_dtype=_native_dtype(out.dtype))\n";
@@ -198,7 +198,7 @@ REDWOOD_KERNEL const RedwoodParameterSchema *redwood_metal_argmax_parameters(voi
         {"input_dtype", "uint32_t", offsetof(Parameters, input_dtype), NULL},
         {"output_dtype", "uint32_t", offsetof(Parameters, output_dtype), NULL}
     };
-    static const size_t inputs[] = {2}, outputs[] = {4};
+    static const size_t inputs[] = {8}, outputs[] = {8};
     static const RedwoodParameterSchema schema = {
         sizeof(Parameters), REDWOOD_ALIGNOF(Parameters), 4, fields, 1, 1,
         requirements, NULL, inputs, outputs, 8

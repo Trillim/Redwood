@@ -360,7 +360,11 @@ REDWOOD_KERNEL const char *redwood_metal_conv_transpose_nd_bias_rdl(void) {
            "        raise ValueError('convolution requires contiguous bias')\n"
            "    def axes(name, default):\n"
            "        value = c.attrs.get(name, default)\n"
-           "        return (value,) * n if isinstance(value, int) else value\n"
+           "        values = (value,) * n if isinstance(value, int) else value\n"
+           "        minimum = 0 if name in ('padding', 'output_padding') else 1\n"
+           "        if not isinstance(values, tuple) or len(values) != n or any(not isinstance(v, int) or v < minimum for v in values):\n"
+           "            raise ValueError('invalid convolution ' + name)\n"
+           "        return values\n"
            "    xs = x.strides or _contiguous_strides(x.shape)\n"
            "    return dict(dimensions=n, channels=channels, outputs=out, groups=groups,\n"
            "                input_shape=x.shape[1:], output_shape=y.shape[1:], kernel=k,\n"
@@ -392,7 +396,7 @@ REDWOOD_KERNEL const RedwoodParameterSchema *redwood_metal_conv_transpose_nd_bia
         {"channel_stride", "size_t", offsetof(Parameters, channel_stride), NULL},
         {"input_strides", "size_t", offsetof(Parameters, input_strides), "dimensions"},
     };
-    static const size_t inputs[] = {2, 2, 2}, outputs[] = {2};
+    static const size_t inputs[] = {4, 4, 4}, outputs[] = {4};
     static const RedwoodParameterSchema schema = {
         sizeof(Parameters), REDWOOD_ALIGNOF(Parameters), sizeof(fields) / sizeof(fields[0]), fields,
         3, 1, requirements, NULL, inputs, outputs, 1

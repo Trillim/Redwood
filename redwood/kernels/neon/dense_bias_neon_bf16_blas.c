@@ -50,9 +50,8 @@ typedef struct {
     float *packed;
 } Task;
 
-static bool packed_fp32(const Parameters *p) {
+static bool reserve_packed_fp32(const Parameters *p) {
     return p->batches == 1 && p->rank == 0 && p->m >= 16 && p->n >= 16 && p->k >= 32 &&
-        p->a_col_stride == 1 && p->b_row_stride == 1 &&
         p->a_dtype == REDWOOD_FP32 && p->b_dtype == REDWOOD_FP32 &&
         p->linear_dtype == REDWOOD_FP32 && p->bias_dtype == REDWOOD_FP32 && p->out_dtype == REDWOOD_FP32;
 }
@@ -207,14 +206,15 @@ static RedwoodStatus requirements(const void *parameters, size_t *inputs,
     }
     inputs[2] = p->n * redwood_itemsize(p->bias_dtype);
     outputs[0] = p->batches * p->m * p->n * redwood_itemsize(p->out_dtype);
-    if (packed_fp32(p)) {
+    if (reserve_packed_fp32(p)) {
         if (p->n > SIZE_MAX - 7 || p->k > SIZE_MAX / sizeof(float) / ((p->n + 7) / 8) / 8) {
             return REDWOOD_ERROR;
         }
         *scratch = ((p->n + 7) / 8) * p->k * 8 * sizeof(float);
     }
     if (reserve_blas(p)) {
-        size_t rows = p->m / block_m(p) + (p->m % block_m(p) != 0);
+        // Smaller runtime shapes may switch from tall direct tiles to more packing lanes.
+        size_t rows = p->m / BLOCK_M + (p->m % BLOCK_M != 0);
         size_t columns = p->n / 64 + (p->n % 64 != 0);
         size_t count = p->batches * rows * columns;
         size_t workspace = (count < LANES ? count : LANES) * WORKSPACE * sizeof(float);
@@ -1830,7 +1830,8 @@ REDWOOD_KERNEL RedwoodStatus redwood_neon_dense_bias_bf16_blas(void *const *outp
         }
     }
 #endif
-    if (packed_fp32(p) && !(blas && (direct_weight(p) || context->thread_pool->worker_count == 1))) {
+    if (reserve_packed_fp32(p) && p->a_col_stride == 1 && p->b_row_stride == 1 &&
+        !(blas && (direct_weight(p) || context->thread_pool->worker_count == 1))) {
         size_t blocks = (p->n + 7) / 8;
         RedwoodStatus status = context->thread_pool->run(context->thread_pool->context, blocks, pack_columns, &task);
         if (status != REDWOOD_OK) {
@@ -1915,7 +1916,12 @@ REDWOOD_KERNEL const char *redwood_neon_dense_bias_bf16_blas_rdl(void) {
            "from redwood.compiler.passes.infer import _promote\n"
            "def bind(c):\n"
            "    x, weight, bias = c.inputs['x'], c.inputs['weight'], c.inputs['bias']\n"
-           "    if bias.shape != weight.shape[:1] or bias.dtype not in {'fp16', 'bf16', 'fp32'} or (bias.strides or _contiguous_strides(bias.shape)) != _contiguous_strides(bias.shape):\n"
+           "    y = c.outputs[0]\n"
+           "    if any(t.dtype not in ('fp16', 'bf16', 'fp32') for t in (x, weight, bias, y)):\n"
+           "        raise ValueError('requires floating operands')\n"
+           "    if y.strides and y.strides != _contiguous_strides(y.shape):\n"
+           "        raise ValueError('requires contiguous output')\n"
+           "    if bias.shape != weight.shape[:1] or (bias.strides or _contiguous_strides(bias.shape)) != _contiguous_strides(bias.shape):\n"
            "        raise ValueError('linear bias requires a contiguous channel vector')\n"
            "    result = _linear(c)\n"
            "    result['linear_dtype'] = _DTYPE_IDS[_promote(x.dtype, weight.dtype)]\n"
@@ -1949,8 +1955,8 @@ REDWOOD_KERNEL const RedwoodParameterSchema *redwood_neon_dense_bias_bf16_blas_p
         {"b_storage_rows", "size_t", offsetof(Parameters, b_storage_rows), NULL},
         {"b_storage_columns", "size_t", offsetof(Parameters, b_storage_columns), NULL},
     };
-    static const size_t inputs[] = {1, 1, 1};
-    static const size_t outputs[] = {1};
+    static const size_t inputs[] = {4, 4, 4};
+    static const size_t outputs[] = {4};
     static const RedwoodParameterSchema schema = {
         sizeof(Parameters), REDWOOD_ALIGNOF(Parameters), sizeof(fields) / sizeof(fields[0]),
         fields, 3, 1, requirements, NULL, inputs, outputs, 64

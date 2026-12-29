@@ -65,8 +65,8 @@ REDWOOD_METAL_LIBRARY(redwood_metal_residual_mix);
 
 static RedwoodStatus requirements(const void *parameters, size_t *in, size_t *out, size_t *scratch) {
     const Parameters *p = parameters;
-    if (!p->blocks || p->blocks > 4 || !p->width || p->width % 4 || p->width > UINT32_MAX ||
-        p->tokens > UINT32_MAX || p->queries > UINT32_MAX ||
+    if (!isfinite(p->scale) || !p->blocks || p->blocks > 4 || !p->width || p->width % 4 || p->width > UINT32_MAX ||
+        p->tokens > UINT32_MAX || p->queries > UINT32_MAX / 256 ||
         p->tokens > SIZE_MAX / 4 / p->width || p->queries > SIZE_MAX / 4 / p->width ||
         (p->queries && p->tokens > SIZE_MAX / 4 / p->width / p->queries)) return REDWOOD_ERROR;
     for (size_t i = 0; i < 6; ++i) in[i] = (i == 1 ? p->queries : p->tokens) * p->width * sizeof(float);
@@ -116,6 +116,9 @@ REDWOOD_KERNEL const char *redwood_metal_residual_mix_rdl(void) {
            "            raise ValueError('expected FP32 residual blocks and queries')\n"
            "        if t.strides and t.strides != _contiguous_strides(t.shape):\n"
            "            raise ValueError('expected contiguous rows')\n"
+           "    out = c.outputs[0]\n"
+           "    if out.dtype != 'fp32' or out.strides and out.strides != _contiguous_strides(out.shape):\n"
+           "        raise ValueError('expected contiguous FP32 mixtures')\n"
            "    if not x.shape[1].value or x.shape[1].value % 4:\n"
            "        raise ValueError('expected width divisible by four')\n"
            "    return dict(tokens=x.shape[0], queries=q.shape[0], width=x.shape[1],\n"

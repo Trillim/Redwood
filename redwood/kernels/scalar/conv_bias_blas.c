@@ -467,15 +467,9 @@ static RedwoodStatus convolve_time_major(void *opaque, size_t tile, size_t worke
     size_t first = tile % positions * 512, output = tile / positions * 128;
     size_t rows = p->outputs - output < 128 ? p->outputs - output : 128;
     size_t count = task->output_volume - first < 512 ? task->output_volume - first : 512;
-    unsigned previous = blas->get_threading();
-    if (previous != 1 && blas->set_threading(1) != 0) {
-        return REDWOOD_ERROR;
-    }
-    RedwoodStatus status = REDWOOD_OK;
     for (size_t tap = 0; tap < task->kernel_volume; ++tap) {
         if (task->context->is_cancelled(task->context->cancellation_context)) {
-            status = REDWOOD_CANCELLED;
-            break;
+            return REDWOOD_CANCELLED;
         }
         blas->sgemm(101, 111, 112, (int)rows, (int)count, (int)channels, 1.0f,
                     task->weights + (tap * p->outputs + output) * channels, (int)channels,
@@ -483,10 +477,7 @@ static RedwoodStatus convolve_time_major(void *opaque, size_t tile, size_t worke
                     tap == 0 ? 0.0f : 1.0f,
                     (float *)task->output + output * task->output_volume + first, (int)task->output_volume);
     }
-    if (previous != 1) {
-        (void)blas->set_threading(previous);
-    }
-    return status == REDWOOD_OK ? finish(task, output, rows, first, count) : status;
+    return finish(task, output, rows, first, count);
 }
 #endif
 
@@ -631,10 +622,7 @@ REDWOOD_KERNEL RedwoodStatus redwood_scalar_conv_bias_blas(void *const *outputs,
         }
         size_t rows = p->outputs / 128 + (p->outputs % 128 != 0);
         size_t positions = task.output_volume / 512 + (task.output_volume % 512 != 0);
-        status = pool->run(pool->context, rows * positions, convolve_time_major, &task);
-        if (status != REDWOOD_ERROR) {
-            return status;
-        }
+        return redwood_run_blas(context, rows * positions, convolve_time_major, &task);
     }
 #endif
     if (p->weight_dtype != REDWOOD_FP32) {

@@ -55,8 +55,8 @@ static bool can_alias(const void *parameters, size_t output, size_t input) {
 
 REDWOOD_AVX2 static __m256 exp_reduced8(__m256 x) {
     /* Cody-Waite reduction leaves |r| <= log(2)/2 for the degree-seven series. */
-    __m256i power = _mm256_cvtps_epi32(muln8(x, 1.4426950408889634f));
-    __m256 integer = _mm256_cvtepi32_ps(power);
+    __m256 integer = _mm256_round_ps(muln8(x, 1.4426950408889634f), _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
+    __m256i power = _mm256_cvttps_epi32(integer);
     __m256 r = maddn8(x, integer, -0.693145751953125f);
     r = maddn8(r, integer, -1.428606765330187e-6f);
     __m256 p = _mm256_set1_ps(1.0f / 5040.0f);
@@ -107,6 +107,9 @@ REDWOOD_AVX2 static RedwoodStatus normalize_gate(void *opaque, size_t tile, size
         size_t i = 0;
         __m256 accum = _mm256_setzero_ps();
         for (; i + 8 <= width; i += 8) {
+            if (i && !(i % 4096) && t->context->is_cancelled(t->context->cancellation_context)) {
+                return REDWOOD_CANCELLED;
+            }
             __m256 v = _mm256_loadu_ps(x + i);
             accum = madd8(accum, v, v);
         }
@@ -118,6 +121,9 @@ REDWOOD_AVX2 static RedwoodStatus normalize_gate(void *opaque, size_t tile, size
         }
         float inverse = 1.0f / sqrtf(sum / (float)width + p->eps);
         for (i = 0; i + 8 <= width; i += 8) {
+            if (i && !(i % 4096) && t->context->is_cancelled(t->context->cancellation_context)) {
+                return REDWOOD_CANCELLED;
+            }
             __m256 w = _mm256_add_ps(_mm256_loadu_ps(t->weight + i), _mm256_set1_ps(p->weight_offset));
             __m256 value = _mm256_mul_ps(muln8(_mm256_loadu_ps(x + i), inverse), w);
             __m256 g = _mm256_loadu_ps(gate + i);
@@ -164,9 +170,9 @@ REDWOOD_KERNEL const char *redwood_x86_rmsnorm_gate_avx2_rdl(void) {
            "        raise ValueError('gated RMSNorm requires channel weights and an unbroadcast gate')\n"
            "    if _product(x.shape) != _product(g.shape) or c.outputs[0].dtype != 'fp32':\n"
            "        raise ValueError('gated RMSNorm requires matching element counts and FP32 output')\n"
-           "    for t in (x, w, g):\n"
+           "    for t in (x, w, g, c.outputs[0]):\n"
            "        if t.dtype != 'fp32' or (t.strides and t.strides != _contiguous_strides(t.shape)):\n"
-           "            raise ValueError('gated RMSNorm requires contiguous FP32 inputs')\n"
+           "            raise ValueError('gated RMSNorm requires contiguous FP32 tensors')\n"
            "    return dict(rows=_product(x.shape[:-1]), width=x.shape[-1], silu=int(silu),\n"
            "                eps=float(c.attrs.get('eps', 1e-6)), weight_offset=float(c.attrs.get('weight_offset', 0.0)))\n"
            "def pattern(x: Tensor, weight: Tensor, gate: Tensor, *, eps: float, weight_offset: float = 0.0) -> tuple[Tensor, ...]:\n"

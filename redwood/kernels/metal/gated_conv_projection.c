@@ -28,15 +28,26 @@ static inline float4 load4(device const ushort *x) {
 
 // A Q6 block spans all 32 lanes. Flipping the signed peak flips both the
 // integer codes and the scale, leaving their products unchanged.
-static inline void quantize_q6(thread float4 &a, thread float4 &b) {
+static inline bool quantize_q6(thread float4 &a, thread float4 &b) {
     float4 m = max(abs(a), abs(b));
     float peak = simd_max(max(max(m.x, m.y), max(m.z, m.w)));
-    if (!peak || peak > 0x1p40f) return;
+    if (peak > 0x1p40f || any((as_type<uint4>(a) & 0x7fffffffu) >= 0x7f800000u) ||
+        any((as_type<uint4>(b) & 0x7fffffffu) >= 0x7f800000u)) return false;
+    if (!peak) return true;
     float inv = refined_divide(-127.0f, peak);
-    if (!isfinite(inv) || !inv) return;
+    if (!inv || (as_type<uint>(inv) & 0x7fffffffu) >= 0x7f800000u) return false;
     float scale = refined_divide(1.0f, inv);
     a = rint(a * inv) * scale;
     b = rint(b * inv) * scale;
+    return true;
+}
+
+// Match scalar rounding. Fall back to the original row if any group has an invalid scale.
+static inline bool fallback(bool invalid, threadgroup bool *failed, uint tid, uint lane, uint threads) {
+    bool bad = simd_any(invalid);
+    if (!lane) failed[tid / 32] = bad;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    return simd_any(lane < threads / 32 && failed[lane]);
 }
 
 // Each lane handles four RMS-normalized features. Eight lanes share one
@@ -69,7 +80,10 @@ kernel void normalize(
     peak = max(peak, simd_shuffle_xor(peak, 4));
     float step = refined_divide(peak, 127.0f);
     float scale = float(half(step));
-    if (scale && step <= 65504.0f) v = rint(v * refined_divide(1.0f, step)) * scale;
+    threadgroup bool failed[32];
+    bool invalid = i < p.width / 4 && (any((as_type<uint4>(v) & 0x7fffffffu) >= 0x7f800000u) ||
+                                       (peak != 0 && !scale) || step > 65504.0f);
+    if (!fallback(invalid, failed, i, lane, threads) && scale) v = rint(v * refined_divide(1.0f, step)) * scale;
     if (i < p.width / 4) reinterpret_cast<device packed_float4 *>(prepared)[i] = v;
 }
 
@@ -77,20 +91,36 @@ kernel void normalize(
 template<bool q6>
 kernel void prepare(
     device const ushort *x [[buffer(0)]], device float *prepared [[buffer(1)]],
-    uint i [[thread_position_in_grid]]
+    constant Projection &p [[buffer(2)]], uint tid [[thread_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]], uint threads [[threads_per_threadgroup]]
 ) {
-    if (q6) {
-        uint start = i / 32 * 256 + (i % 32) * 4;
-        float4 a = load4(x + start), b = load4(x + start + 128);
-        quantize_q6(a, b);
-        *reinterpret_cast<device packed_float4 *>(prepared + start) = a;
-        *reinterpret_cast<device packed_float4 *>(prepared + start + 128) = b;
-    } else {
-        float v = as_type<float>(uint(x[i]) << 16);
-        float step = refined_divide(simd_max(abs(v)), 127.0f);
-        float scale = float(half(step));
-        if (scale && step <= 65504.0f) v = rint(v * refined_divide(1.0f, step)) * scale;
-        prepared[i] = v;
+    threadgroup bool failed[32];
+    bool invalid = false;
+    uint count = q6 ? p.width / 8 : p.width;
+    for (uint i = tid; i < count; i += threads) {
+        if (q6) {
+            uint start = i / 32 * 256 + lane * 4;
+            float4 a = load4(x + start), b = load4(x + start + 128);
+            invalid |= !quantize_q6(a, b);
+            *reinterpret_cast<device packed_float4 *>(prepared + start) = a;
+            *reinterpret_cast<device packed_float4 *>(prepared + start + 128) = b;
+        } else {
+            float v = as_type<float>(uint(x[i]) << 16);
+            float peak = simd_max(abs(v));
+            float step = refined_divide(peak, 127.0f);
+            float scale = float(half(step));
+            invalid |= (x[i] & 0x7fffu) >= 0x7f80u || (peak != 0 && !scale) || step > 65504.0f;
+            prepared[i] = scale ? rint(v * refined_divide(1.0f, step)) * scale : v;
+        }
+    }
+    if (fallback(invalid, failed, tid, lane, threads)) {
+        for (uint i = tid; i < count; i += threads) {
+            if (q6) {
+                uint start = i / 32 * 256 + lane * 4;
+                *reinterpret_cast<device packed_float4 *>(prepared + start) = load4(x + start);
+                *reinterpret_cast<device packed_float4 *>(prepared + start + 128) = load4(x + start + 128);
+            } else prepared[i] = as_type<float>(uint(x[i]) << 16);
+        }
     }
 }
 
@@ -289,8 +319,10 @@ REDWOOD_KERNEL RedwoodStatus redwood_metal_gated_conv_projection(
         if (status != REDWOOD_OK) return status;
     } else if (p->format != REDWOOD_BF16) {
         bool q6 = p->format == REDWOOD_DUBGRP_INT6;
-        const RedwoodMetalBinding convert[] = {{inputs[0], 0}, {scratch, 0}};
-        const RedwoodMetalGrid preload = {{q6 ? p->width / 8 : p->width, 1, 1}, {256, 1, 1}};
+        const RedwoodMetalBinding convert[] = {{inputs[0], 0}, {scratch, 0}, {p, sizeof(*p)}};
+        size_t threads = q6 ? p->width / 8 : p->width;
+        if (threads > 1024) threads = 1024;
+        const RedwoodMetalGrid preload = {{threads, 1, 1}, {threads, 1, 1}};
         RedwoodStatus status = REDWOOD_METAL_DISPATCH(
             context, redwood_metal_gated_conv_projection, q6 ? "prepare256" : "prepare32", convert, preload
         );
@@ -344,8 +376,8 @@ REDWOOD_KERNEL const char *redwood_metal_gated_conv_projection_rdl(void) {
            "        tuple(d.value for d in f.shape) != (channels, 1, taps) or\n"
            "        tuple(d.value for d in history.shape) != (channels, taps-1)):\n"
            "        raise ValueError('expected three input projections, depthwise filters and matching history')\n"
-           "    if any(v.strides and v.strides != _contiguous_strides(v.shape) for v in c.inputs.values()):\n"
-           "        raise ValueError('requires contiguous inputs')\n"
+           "    if any(v.strides and v.strides != _contiguous_strides(v.shape) for v in (*c.inputs.values(), *c.outputs)):\n"
+           "        raise ValueError('requires contiguous tensors')\n"
            "    if (tuple(d.value for d in c.outputs[0].shape) != (1, channels) or\n"
            "        c.outputs[1].shape != history.shape):\n"
            "        raise ValueError('expected one output row and updated history')\n"
@@ -371,7 +403,7 @@ REDWOOD_KERNEL const RedwoodParameterSchema *redwood_metal_gated_conv_projection
         {"eps", "float", offsetof(Projection, eps), NULL},
         {"offset", "float", offsetof(Projection, offset), NULL}
     };
-    static const size_t inputs[] = {2, 1, 2, 2, 2}, outputs[] = {2, 2};
+    static const size_t inputs[] = {2, 2, 2, 2, 4}, outputs[] = {2, 2};
     static const RedwoodParameterSchema schema = {
         sizeof(Projection), REDWOOD_ALIGNOF(Projection), 7, fields,
         5, 2, requirements, can_alias, inputs, outputs, 4

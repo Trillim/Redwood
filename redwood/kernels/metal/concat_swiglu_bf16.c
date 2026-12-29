@@ -79,7 +79,7 @@ REDWOOD_KERNEL const char *redwood_metal_concat_swiglu_bf16_rdl(void) {
            "def bind(c):\n"
            "    x = c.inputs['x']\n"
            "    offset, split = c.attrs['offset'], c.attrs['split']\n"
-           "    for v in c.inputs.values():\n"
+           "    for v in (*c.inputs.values(), *c.outputs):\n"
            "        if (len(v.shape) != 2 or v.dtype != 'bf16' or v.shape[0] != x.shape[0] or\n"
            "            not v.shape[1].value or v.shape[1].value % 4 or\n"
            "            v.strides and v.strides != _contiguous_strides(v.shape)):\n"

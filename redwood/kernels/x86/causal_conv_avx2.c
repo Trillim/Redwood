@@ -52,8 +52,9 @@ static inline __m256 silu(__m256 value) {
         e = _mm256_loadu_ps(lanes);
     } else {
         /* Split ln(2) keeps the polynomial argument in [-ln(2)/2, ln(2)/2]. */
-        __m256i power = _mm256_cvtps_epi32(_mm256_mul_ps(x, _mm256_set1_ps(1.4426950408889634f)));
-        __m256 n = _mm256_cvtepi32_ps(power);
+        __m256 n = _mm256_round_ps(_mm256_mul_ps(x, _mm256_set1_ps(1.4426950408889634f)),
+                                   _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
+        __m256i power = _mm256_cvttps_epi32(n);
         __m256 r = _mm256_fnmadd_ps(n, _mm256_set1_ps(0.693145751953125f), x);
         r = _mm256_fnmadd_ps(n, _mm256_set1_ps(1.428606765330187e-6f), r);
         __m256 p = _mm256_set1_ps(1.0f / 5040.0f);
@@ -174,8 +175,8 @@ REDWOOD_KERNEL const char *redwood_x86_causal_conv_avx2_rdl(void) {
            "    for v in (w, previous, c.inputs.get('bias', w)):\n"
            "        if v.dtype != 'fp32' or (v.strides and v.strides != _contiguous_strides(v.shape)):\n"
            "            raise ValueError('expected contiguous FP32 weights and history')\n"
-           "    if any(v.dtype != 'fp32' for v in c.outputs):\n"
-           "        raise ValueError('expected FP32 outputs')\n"
+           "    if any(v.dtype != 'fp32' or (v.strides and v.strides != _contiguous_strides(v.shape)) for v in c.outputs):\n"
+           "        raise ValueError('expected contiguous FP32 outputs')\n"
            "    return dict(tokens=x.shape[0], channels=groups, taps=taps, token_stride=xs[0], biased=int('bias' in c.inputs))\n";
 }
 

@@ -128,7 +128,7 @@ static RedwoodStatus requirements(
     size_t span, positions;
     size_t position_shape[] = {p->tokens, 1};
     size_t position_strides[] = {p->position_stride, p->axis_stride};
-    if (p->axis_count > 1024 || (p->axis_count && p->axis_count != p->rotary_dim / 2) ||
+    if (p->axis_count > 1024 || (p->axis_count && (!p->axes || p->axis_count != p->rotary_dim / 2)) ||
         (p->axis_stride && !p->axis_count)) return REDWOOD_ERROR;
     for (size_t i = 0; i < p->axis_count; ++i) {
         if (p->axes[i] >= position_shape[1]) position_shape[1] = (size_t)p->axes[i] + 1;
@@ -136,6 +136,7 @@ static RedwoodStatus requirements(
     if (p->rank != 3 || !p->rotary_dim || p->rotary_dim % 2 || p->rotary_dim > p->dim ||
         !redwood_float(p->input_dtype) || !redwood_float(p->output_dtype) ||
         !redwood_float(p->weight_dtype) || !isfinite(p->eps) || p->eps < 0.0f ||
+        !isfinite(p->amplitude) || !isfinite(p->weight_offset) ||
         !redwood_itemsize(p->position_dtype) || p->interleaved > 1 ||
         p->dim > UINT32_MAX - 32 || p->heads > UINT32_MAX || p->tokens > UINT32_MAX ||
         p->heads * p->tokens > UINT32_MAX / p->dim ||
@@ -154,7 +155,7 @@ static RedwoodStatus requirements(
 
 static bool can_alias(const void *parameters, size_t output, size_t input) {
     const Parameters *p = parameters;
-    return output == 0 && input == 0 && (!p || (p->input_dtype == p->output_dtype &&
+    return output == 0 && input == 0 && (!p || (p->rank == 3 && p->strides && p->input_dtype == p->output_dtype &&
            p->strides[2] == 1 && (p->heads <= 1 || p->strides[0] == p->dim) &&
            (p->tokens <= 1 || p->strides[1] == p->heads * p->dim)));
 }
@@ -186,6 +187,7 @@ REDWOOD_KERNEL RedwoodStatus redwood_metal_rmsnorm_rotary(
     return REDWOOD_METAL_DISPATCH(context, redwood_metal_rmsnorm_rotary, entry, bindings, grid);
 }
 
+// Require eps so matching captures the inner normalization attributes. Rotary supplies dim.
 REDWOOD_KERNEL const char *redwood_metal_rmsnorm_rotary_rdl(void) {
     return "import math\n"
            "import numpy as np\n"
@@ -208,19 +210,21 @@ REDWOOD_KERNEL const char *redwood_metal_rmsnorm_rotary_rdl(void) {
            "    dim, sections = c.attrs['dim'], c.attrs['sections']\n"
            "    if len(x.shape) != 3 or len(pos.shape) != (2 if sections else 1):\n"
            "        raise ValueError('Rotary requires [tokens, heads, channels] and per-token positions')\n"
-           "    if w.dtype not in ('fp16', 'bf16', 'fp32') or w.shape != x.shape[-1:]:\n"
+           "    if any(t.dtype not in ('fp16', 'bf16', 'fp32') for t in (x, w, c.outputs[0])):\n"
+           "        raise ValueError('expected floating tensors')\n"
+           "    if w.shape != x.shape[-1:]:\n"
            "        raise ValueError('RMSNorm requires a matching channel vector')\n"
-           "    if f.dtype != 'fp32' or len(f.shape) != 1 or f.shape[0].value != c.attrs['dim'] // 2:\n"
+           "    if f.dtype != 'fp32' or len(f.shape) != 1 or f.shape[0].value != dim // 2:\n"
            "        raise ValueError('Rotary needs one FP32 frequency per pair')\n"
-           "    for v in (w, f):\n"
+           "    for v in (w, f, c.outputs[0]):\n"
            "        if v.strides and v.strides != _contiguous_strides(v.shape):\n"
-           "            raise ValueError('weights and frequencies must be contiguous')\n"
+           "            raise ValueError('weights, frequencies and output must be contiguous')\n"
            "    xs = x.strides or _contiguous_strides(x.shape)\n"
            "    ps = pos.strides or _contiguous_strides(pos.shape)\n"
            "    step = _broadcast_strides(pos.shape[:1], x.shape[:1], ps[:1])[0]\n"
            "    axes = ()\n"
            "    if sections:\n"
-           "        if not pos.shape[1].value or pos.shape[1].value < len(sections) or sum(sections) != dim // 2:\n"
+           "        if not pos.shape[1].value or pos.shape[1].value < len(sections) or sum(sections) != dim // 2 or dim > 2048:\n"
            "            raise ValueError('invalid multidimensional rotary partition')\n"
            "        axes = tuple(map(int, _axes(sections, c.attrs['interleaved_frequencies'])))\n"
            "    amp = _amplitude(c.attrs['amplitude'], c.attrs['factor'], c.attrs['attention_factor'])\n"
@@ -230,7 +234,6 @@ REDWOOD_KERNEL const char *redwood_metal_rmsnorm_rotary_rdl(void) {
            "                input_dtype=_native_dtype(x.dtype), output_dtype=_native_dtype(c.outputs[0].dtype),\n"
            "                interleaved=int(c.attrs['interleaved']), amplitude=float(amp), weight_dtype=_native_dtype(w.dtype),\n"
            "                eps=float(c.attrs['eps']), weight_offset=float(c.attrs['weight_offset']))\n"
-           "# Require eps so matching captures the inner normalization attributes. Rotary supplies dim.\n"
            "def pattern(x: Tensor, weight: Tensor, positions: Tensor, frequency: Tensor, *, eps: float, dim: int = 0,\n"
            "            theta: float = 10000.0, interleaved: bool = False, amplitude: float = 1.0,\n"
            "            factor: float | None = None, attention_factor: float | None = None,\n"
@@ -269,7 +272,7 @@ REDWOOD_KERNEL const RedwoodParameterSchema *redwood_metal_rmsnorm_rotary_parame
         {"eps", "float", offsetof(Parameters, eps), NULL},
         {"weight_offset", "float", offsetof(Parameters, weight_offset), NULL}
     };
-    static const size_t inputs[] = {2, 2, 1, 4}, outputs[] = {2};
+    static const size_t inputs[] = {4, 4, 8, 4}, outputs[] = {4};
     static const RedwoodParameterSchema schema = {
         sizeof(Parameters), REDWOOD_ALIGNOF(Parameters), sizeof(fields) / sizeof(fields[0]),
         fields, 4, 1, requirements, can_alias, inputs, outputs, 1

@@ -243,6 +243,8 @@ REDWOOD_KERNEL const char *redwood_metal_attention_heads_bf16_rdl(void) {
            "            raise ValueError('incompatible head or filter shape')\n"
            "        if t.dtype != 'bf16' or t.strides and t.strides != _contiguous_strides(t.shape):\n"
            "            raise ValueError('expected contiguous BF16 inputs')\n"
+           "    if any(t.dtype != 'bf16' or t.strides and t.strides != _contiguous_strides(t.shape) for t in c.outputs):\n"
+           "        raise ValueError('expected contiguous BF16 outputs')\n"
            "    return dict(tokens=rows,heads=heads,kv=kv,projected=int(projected))\n";
 }
 #pragma clang diagnostic pop

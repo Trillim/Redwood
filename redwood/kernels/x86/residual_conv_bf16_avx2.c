@@ -67,13 +67,14 @@ SIMD static RedwoodStatus convolve(void *opaque, size_t tile, size_t worker) {
     (void)worker;
     const Task *task = opaque;
     const Parameters *p = task->p;
+    if (task->context->is_cancelled(task->context->cancellation_context)) return REDWOOD_CANCELLED;
     size_t first = tile * TILE;
     for (size_t c = first; c < first + TILE && c < p->channels; c += 8) {
         __m256 w[4], h[3];
         for (size_t i = 0; i < 4; ++i) w[i] = load_column(task->weight + 4 * c + i, 4);
         for (size_t i = 0; i < 3; ++i) h[i] = load_column(task->previous + 3 * c + i, 3);
         for (size_t t = 0; t < p->tokens; ++t) {
-            if (!(t % 256) && task->context->is_cancelled(task->context->cancellation_context)) return REDWOOD_CANCELLED;
+            if (t && !(t % 256) && task->context->is_cancelled(task->context->cancellation_context)) return REDWOOD_CANCELLED;
             size_t index = t * p->channels + c;
             __m256 x = load8(task->x + index);
             __m256 sum = _mm256_mul_ps(w[0], h[0]);
@@ -168,7 +169,7 @@ REDWOOD_KERNEL const RedwoodParameterSchema *redwood_x86_residual_conv_bf16_avx2
         {"promote", "size_t", offsetof(Parameters, promote), NULL},
         {"skip", "size_t", offsetof(Parameters, skip), NULL}
     };
-    static const size_t inputs[] = {2, 2, 2, 2}, outputs[] = {2, 2};
+    static const size_t inputs[] = {2, 2, 2, 4}, outputs[] = {4, 2};
     static const RedwoodParameterSchema schema = {
         sizeof(Parameters), REDWOOD_ALIGNOF(Parameters), 4, fields, 4, 2,
         requirements, can_alias, inputs, outputs, 1

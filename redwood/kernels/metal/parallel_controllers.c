@@ -325,8 +325,9 @@ REDWOOD_KERNEL const char *redwood_metal_parallel_controllers_rdl(void) {
            "            valid = t.shape == (width, rank)\n"
            "        if not valid:\n"
            "            raise ValueError('controller shape mismatch')\n"
-           "    if any(t.dtype != 'bf16' for t in c.outputs):\n"
-           "        raise ValueError('expected BF16 outputs')\n"
+           "    if any(t.dtype != 'bf16' or t.shape != x.shape or\n"
+           "           t.strides and t.strides != _contiguous_strides(t.shape) for t in c.outputs):\n"
+           "        raise ValueError('expected matching contiguous BF16 outputs')\n"
            "    return dict(rows=rows, width=width, rank=rank)\n";
 }
 
@@ -338,7 +339,7 @@ REDWOOD_KERNEL const RedwoodParameterSchema *redwood_metal_parallel_controllers_
     };
     static const size_t inputs[] = {4, 4, 4, 4, 4, 4, 8, 8, 8, 8, 8, 8, 8, 8, 8, 2, 2, 2}, outputs[] = {2, 2, 2};
     static const RedwoodParameterSchema schema = {
-        sizeof(Parameters), REDWOOD_ALIGNOF(Parameters), 3, fields, 18, 3, requirements, NULL, inputs, outputs, 1
+        sizeof(Parameters), REDWOOD_ALIGNOF(Parameters), 3, fields, 18, 3, requirements, NULL, inputs, outputs, 8
     };
     return &schema;
 }

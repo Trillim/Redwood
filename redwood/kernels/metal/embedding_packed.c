@@ -131,9 +131,9 @@ REDWOOD_KERNEL const char *redwood_metal_embedding_packed_rdl(void) {
            "        or indices.dtype != 'int64' or not indices.shape or indices.shape[-1].value != 1\n"
            "        or out.shape != (*indices.shape[:-1], x.shape[1])):\n"
            "        raise ValueError('expected complete rows and floating output')\n"
-           "    for t in (x, indices):\n"
+           "    for t in (x, indices, out):\n"
            "        if t.strides and t.strides != _contiguous_strides(t.shape):\n"
-           "            raise ValueError('expected contiguous inputs')\n"
+           "            raise ValueError('expected contiguous tensors')\n"
            "    return dict(rows=x.shape[0], width=x.shape[1], tokens=_product(indices.shape[:-1]),\n"
            "                input_dtype=_DTYPE_IDS[x.dtype], output_dtype=_DTYPE_IDS[out.dtype])\n";
 }

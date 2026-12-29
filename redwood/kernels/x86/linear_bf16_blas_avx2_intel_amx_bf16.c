@@ -326,16 +326,16 @@ VECTOR static RedwoodStatus check_activations(void *opaque, size_t lane, size_t 
     (void)worker;
     Task *task = opaque;
     const Parameters *p = task->p;
-    size_t first = p->rows * lane / task->lanes;
-    size_t end = p->rows * (lane + 1) / task->lanes;
+    size_t first = p->rows * lane / task->lanes * p->width;
+    size_t end = p->rows * (lane + 1) / task->lanes * p->width;
     __m256i rejected = _mm256_setzero_si256();
-    for (size_t row = first; row < end; ++row) {
-        if (!(row % 32) && task->context->is_cancelled(task->context->cancellation_context)) {
+    for (size_t start = first; start < end; start += 16384) {
+        if (task->context->is_cancelled(task->context->cancellation_context)) {
             return REDWOOD_CANCELLED;
         }
-        const uint8_t *x = task->input + row * p->width * 2;
-        for (size_t i = 0; i < p->width; i += 16) {
-            __m256i bits = _mm256_loadu_si256((const __m256i *)(x + i * 2));
+        size_t limit = end - start < 16384 ? end : start + 16384;
+        for (size_t i = start; i < limit; i += 16) {
+            __m256i bits = _mm256_loadu_si256((const __m256i *)(task->input + i * 2));
             rejected = _mm256_or_si256(rejected, exceptional(bits));
         }
     }
@@ -613,6 +613,8 @@ REDWOOD_KERNEL const char *redwood_x86_linear_bf16_blas_avx2_intel_amx_bf16_rdl(
            "    x, w, y = context.inputs['x'], context.inputs['weight'], context.outputs[0]\n"
            "    if any(t.dtype != 'bf16' for t in (x, w, y)):\n"
            "        raise ValueError('requires BF16 activations, weights and output')\n"
+           "    if y.strides and y.strides != _contiguous_strides(y.shape):\n"
+           "        raise ValueError('requires contiguous output')\n"
            "    for t in (x, w):\n"
            "        if (t.strides or _contiguous_strides(t.shape)) != _contiguous_strides(t.shape) or _storage_shape(t) != t.shape:\n"
            "            raise ValueError('requires contiguous complete operands')\n"
@@ -638,7 +640,7 @@ REDWOOD_KERNEL const RedwoodCapabilities *redwood_x86_linear_bf16_blas_avx2_inte
     static const RedwoodCapabilities caps = {
         REDWOOD_KERNEL_ABI_VERSION,
         REDWOOD_CAP_X86_AVX2 | REDWOOD_CAP_X86_FMA | REDWOOD_CAP_X86_INTEL |
-        REDWOOD_CAP_X86_AMX_BF16 | REDWOOD_CAP_PLATFORM_BLAS
+        REDWOOD_CAP_X86_AMX_BF16 | REDWOOD_CAP_PLATFORM_BLAS | REDWOOD_CAP_LIBM
     };
     return &caps;
 }

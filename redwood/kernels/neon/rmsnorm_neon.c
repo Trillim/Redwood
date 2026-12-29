@@ -554,7 +554,7 @@ REDWOOD_KERNEL const char *redwood_neon_rmsnorm_rdl(void) {
            "        raise ValueError('RMSNorm weight must be contiguous')\n"
            "    eps, offset = c.attrs.get('eps', 1e-6), c.attrs.get('weight_offset', 0.0)\n"
            "    if not isinstance(eps, (int, float)) or not isinstance(offset, (int, float)):\n"
-           "        raise TypeError('RMSNorm parameters must be numeric')\n"
+           "        raise ValueError('RMSNorm parameters must be numeric')\n"
            "    storage_rows, storage_columns = _storage_shape(x)\n"
            "    return dict(rows=rows, width=width, row_stride=matrix[0], column_stride=matrix[1],\n"
            "                storage_rows=storage_rows, storage_columns=storage_columns,\n"

@@ -1442,7 +1442,14 @@ REDWOOD_KERNEL RedwoodStatus redwood_neon_matmul_blas(void *const *outputs, cons
 
 REDWOOD_KERNEL const char *redwood_neon_matmul_blas_rdl(void) {
     return "from redwood.rdl import *\n"
-           "from redwood.compiler.kernels.bindings import _matmul as bind\n"
+           "from redwood.compiler.kernels.bindings import _matmul, _contiguous_strides\n"
+           "def bind(c):\n"
+           "    y = c.outputs[0]\n"
+           "    if any(t.dtype not in ('fp16', 'bf16', 'fp32') for t in (*c.inputs.values(), y)):\n"
+           "        raise ValueError('requires floating operands')\n"
+           "    if y.strides and y.strides != _contiguous_strides(y.shape):\n"
+           "        raise ValueError('requires contiguous output')\n"
+           "    return _matmul(c)\n"
            "def pattern(a: Tensor, b: Tensor) -> tuple[Tensor, ...]:\n"
            "    return (Matmul(a, b),)\n";
 }
@@ -1469,8 +1476,8 @@ REDWOOD_KERNEL const RedwoodParameterSchema *redwood_neon_matmul_blas_parameters
         {"b_storage_rows", "size_t", offsetof(Parameters, b_storage_rows), NULL},
         {"b_storage_columns", "size_t", offsetof(Parameters, b_storage_columns), NULL},
     };
-    static const size_t inputs[] = {1, 1};
-    static const size_t outputs[] = {1};
+    static const size_t inputs[] = {4, 4};
+    static const size_t outputs[] = {4};
     static const RedwoodParameterSchema schema = {
         sizeof(Parameters), REDWOOD_ALIGNOF(Parameters), sizeof(fields) / sizeof(fields[0]),
         fields, 2, 1, requirements, NULL, inputs, outputs, 64

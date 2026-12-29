@@ -1,5 +1,5 @@
 typedef struct {
-    unsigned int heads, kv_heads, queries, length, key_dim, value_dim;
+    unsigned int heads, kv_heads, queries, length, values, key_dim, value_dim;
     unsigned int q_head, q_token, q_channel;
     unsigned int k_head, k_token, k_channel;
     unsigned int v_head, v_token, v_channel;
@@ -511,7 +511,8 @@ static RedwoodStatus requirements(
 ) {
     const Attention *p = parameters;
     if (!p->kv_heads || p->heads % p->kv_heads || !p->key_dim || !p->value_dim ||
-        p->queries > INT32_MAX || p->length > INT32_MAX || !redwood_float(p->output_dtype) ||
+        p->queries > INT32_MAX || p->length > INT32_MAX || p->values != p->length ||
+        !redwood_float(p->output_dtype) ||
         p->causal > 1 || p->windowed > 1 || p->default_scale > 1 || !isfinite(p->scale)) {
         return REDWOOD_ERROR;
     }
@@ -623,13 +624,18 @@ REDWOOD_KERNEL RedwoodStatus redwood_metal_attention_bf16(
 
 REDWOOD_KERNEL const char *redwood_metal_attention_bf16_rdl(void) {
     return "from redwood.rdl import *\n"
-           "from redwood.compiler.kernels.bindings import _attention\n"
+           "from redwood.compiler.kernels.bindings import _attention, _contiguous_strides\n"
            "def pattern(q: Tensor, k: Tensor, v: Tensor, *, causal: bool = True, scale = None, window = None, dtype: DType = 'fp32') -> tuple[Tensor, ...]:\n"
            "    return (Attention(q, k, v, causal=causal, scale=scale, window=window, dtype=dtype),)\n"
            "def bind(context):\n"
            "    result = _attention(context)\n"
-           "    if context.inputs['v'].shape[1] != context.inputs['k'].shape[1]:\n"
-           "        raise ValueError('expected matching KV head counts')\n"
+           "    q, k, v = (context.inputs[name] for name in ('q', 'k', 'v'))\n"
+           "    if k.shape[1] != v.shape[1] or q.shape[2] != k.shape[2]:\n"
+           "        raise ValueError('expected matching KV heads and query/key widths')\n"
+           "    out = context.outputs[0]\n"
+           "    if out.strides and out.strides != _contiguous_strides(out.shape):\n"
+           "        raise ValueError('expected contiguous attention output')\n"
+           "    result['values'] = v.shape[0]\n"
            "    del result['rank']\n"
            "    for name in ('q', 'k', 'v'):\n"
            "        if context.inputs[name].dtype not in {'fp16', 'bf16', 'fp32'}:\n"
@@ -644,7 +650,7 @@ REDWOOD_KERNEL const char *redwood_metal_attention_bf16_rdl(void) {
 REDWOOD_KERNEL const RedwoodParameterSchema *redwood_metal_attention_bf16_parameters(void) {
 #define FIELD(name) {#name, "uint32_t", offsetof(Attention, name), NULL}
     static const RedwoodParameter fields[] = {
-        FIELD(heads), FIELD(kv_heads), FIELD(queries), FIELD(length), FIELD(key_dim), FIELD(value_dim),
+        FIELD(heads), FIELD(kv_heads), FIELD(queries), FIELD(length), FIELD(values), FIELD(key_dim), FIELD(value_dim),
         FIELD(q_head), FIELD(q_token), FIELD(q_channel),
         FIELD(k_head), FIELD(k_token), FIELD(k_channel),
         FIELD(v_head), FIELD(v_token), FIELD(v_channel),
@@ -653,7 +659,7 @@ REDWOOD_KERNEL const RedwoodParameterSchema *redwood_metal_attention_bf16_parame
         {"scale", "float", offsetof(Attention, scale), NULL}
     };
 #undef FIELD
-    static const size_t inputs[] = {2, 2, 2}, outputs[] = {2};
+    static const size_t inputs[] = {4, 4, 4}, outputs[] = {4};
     static const RedwoodParameterSchema schema = {
         sizeof(Attention), REDWOOD_ALIGNOF(Attention), sizeof(fields) / sizeof(fields[0]),
         fields, 3, 1, requirements, NULL, inputs, outputs, 4

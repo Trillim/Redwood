@@ -40,7 +40,8 @@ static RedwoodStatus requirements(
     const void *parameters, size_t *inputs, size_t *outputs, size_t *scratch
 ) {
     const Parameters *p = parameters;
-    if (!p->groups || p->groups > 64 || !p->width || p->rows > UINT32_MAX / p->groups / p->width) {
+    if (p->gated > 1 || !p->groups || p->groups > 64 || !p->width ||
+        p->rows > UINT32_MAX / p->groups / p->width) {
         return REDWOOD_ERROR;
     }
     inputs[0] = p->rows * p->groups * p->width * sizeof(float);
@@ -77,6 +78,8 @@ REDWOOD_KERNEL const char *redwood_metal_weighted_sum_rdl(void) {
            "    w = c.inputs['gate' if gate else 'weights']\n"
            "    if len(x.shape) != 3 or len(w.shape) != 3 or x.shape[:2] != w.shape[:2]:\n"
            "        raise ValueError('requires matching rank-three operands')\n"
+           "    if not x.maximum_shape[1] or x.maximum_shape[1] > 64 or not x.maximum_shape[2]:\n"
+           "        raise ValueError('requires up to 64 nonempty groups')\n"
            "    if (w.shape != x.shape if gate else w.shape[2].value != 1):\n"
            "        raise ValueError('expected full gates or one scalar per group')\n"
            "    for t in (x, w, *c.outputs):\n"

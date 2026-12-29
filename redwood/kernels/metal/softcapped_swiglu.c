@@ -42,7 +42,8 @@ REDWOOD_METAL_LIBRARY(redwood_metal_softcapped_swiglu);
 
 static RedwoodStatus requirements(const void *parameters, size_t *inputs, size_t *outputs, size_t *scratch) {
     const Parameters *p = parameters;
-    if (p->count > UINT32_MAX) return REDWOOD_ERROR;
+    if (p->count > UINT32_MAX || !isfinite(p->gate_cap) || !p->gate_cap ||
+        !isfinite(p->up_cap) || !p->up_cap) return REDWOOD_ERROR;
     inputs[0] = p->count * 2 * sizeof(uint16_t);
     outputs[0] = p->count * sizeof(uint16_t);
     *scratch = 0;
@@ -79,8 +80,8 @@ REDWOOD_KERNEL const char *redwood_metal_softcapped_swiglu_rdl(void) {
            "    x, out = c.inputs['x'], c.outputs[0]\n"
            "    if len(x.shape) != 3 or x.dtype != 'bf16' or out.dtype != 'bf16':\n"
            "        raise ValueError('expected interleaved BF16 projections')\n"
-           "    if x.strides and x.strides != _contiguous_strides(x.shape):\n"
-           "        raise ValueError('expected contiguous projections')\n"
+           "    if any(t.strides and t.strides != _contiguous_strides(t.shape) for t in (x, out)):\n"
+           "        raise ValueError('expected contiguous projections and output')\n"
            "    if not x.shape[-1].value or x.shape[-1].value % 2:\n"
            "        raise ValueError('expected gate and up pairs')\n"
            "    return dict(count=_product(out.shape), gate_cap=c.attrs['gate_cap'], up_cap=c.attrs['up_cap'])\n";

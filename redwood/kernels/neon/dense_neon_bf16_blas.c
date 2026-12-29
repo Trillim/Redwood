@@ -1955,7 +1955,7 @@ static RedwoodStatus try_wide_bf16(const Task *task, float *scratch, bool *handl
         for (job.row = 0; job.row < p->m; job.row += rows) {
             job.rows = p->m - job.row < rows ? p->m - job.row : rows;
             RedwoodStatus status = lanes == 1 ? direct_bf16(&job, 0, 0) :
-                pool->run(pool->context, lanes, direct_bf16, &job);
+                redwood_run_blas(task->context, lanes, direct_bf16, &job);
             if (status != REDWOOD_OK || !atomic_load_explicit(&job.ordinary, memory_order_relaxed)) {
                 return status;
             }
@@ -2098,7 +2098,14 @@ REDWOOD_KERNEL RedwoodStatus redwood_neon_dense_bf16_blas(void *const *outputs, 
 
 REDWOOD_KERNEL const char *redwood_neon_dense_bf16_blas_rdl(void) {
     return "from redwood.rdl import *\n"
-           "from redwood.compiler.kernels.bindings import _linear as bind\n"
+           "from redwood.compiler.kernels.bindings import _linear, _contiguous_strides\n"
+           "def bind(c):\n"
+           "    y = c.outputs[0]\n"
+           "    if any(t.dtype not in ('fp16', 'bf16', 'fp32') for t in (*c.inputs.values(), y)):\n"
+           "        raise ValueError('requires floating operands')\n"
+           "    if y.strides and y.strides != _contiguous_strides(y.shape):\n"
+           "        raise ValueError('requires contiguous output')\n"
+           "    return _linear(c)\n"
            "def pattern(x: Tensor, weight: Tensor) -> tuple[Tensor, ...]:\n"
            "    return (Linear(x, weight),)\n";
 }
@@ -2125,8 +2132,8 @@ REDWOOD_KERNEL const RedwoodParameterSchema *redwood_neon_dense_bf16_blas_parame
         {"b_storage_rows", "size_t", offsetof(Parameters, b_storage_rows), NULL},
         {"b_storage_columns", "size_t", offsetof(Parameters, b_storage_columns), NULL},
     };
-    static const size_t inputs[] = {1, 1};
-    static const size_t outputs[] = {1};
+    static const size_t inputs[] = {4, 4};
+    static const size_t outputs[] = {4};
     static const RedwoodParameterSchema schema = {
         sizeof(Parameters), REDWOOD_ALIGNOF(Parameters), sizeof(fields) / sizeof(fields[0]),
         fields, 2, 1, requirements, NULL, inputs, outputs, 64

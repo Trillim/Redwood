@@ -244,7 +244,7 @@ REDWOOD_KERNEL const char *redwood_metal_parallel_rmsnorm_rotary_rdl(void) {
            "    for f in (freq, kfreq):\n"
            "        if f.dtype != 'fp32' or len(f.shape) != 1 or f.shape[0].value != dim // 2:\n"
            "            raise ValueError('invalid frequency vector')\n"
-           "    for t in c.inputs.values():\n"
+           "    for t in (*c.inputs.values(), *c.outputs):\n"
            "        if t.strides and t.strides != _contiguous_strides(t.shape):\n"
            "            raise ValueError('requires contiguous operands')\n"
            "    stride = _broadcast_strides(positions.shape, x.shape[:1], positions.strides)[0]\n"
@@ -270,7 +270,7 @@ REDWOOD_KERNEL const RedwoodParameterSchema *redwood_metal_parallel_rmsnorm_rota
         {"weight_offset", "float", offsetof(RotaryParameters, weight_offset), NULL},
         {"amplitude", "float", offsetof(RotaryParameters, amplitude), NULL}
     };
-    static const size_t inputs[] = {2, 2, 2, 2, 8, 4, 4}, outputs[] = {2, 2};
+    static const size_t inputs[] = {4, 4, 4, 4, 8, 4, 4}, outputs[] = {4, 4};
     static const RedwoodParameterSchema schema = {
         sizeof(RotaryParameters), REDWOOD_ALIGNOF(RotaryParameters), sizeof(fields) / sizeof(fields[0]),
         fields, 7, 2, requirements, can_alias, inputs, outputs, 1

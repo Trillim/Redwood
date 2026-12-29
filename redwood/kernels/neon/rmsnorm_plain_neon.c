@@ -234,7 +234,14 @@ REDWOOD_KERNEL RedwoodStatus redwood_neon_rmsnorm_plain(
 
 REDWOOD_KERNEL const char *redwood_neon_rmsnorm_plain_rdl(void) {
     return "from redwood.rdl import *\n"
-           "from redwood.compiler.kernels.bindings import _rmsnorm as bind\n"
+           "from redwood.compiler.kernels.bindings import _rmsnorm, _contiguous_strides\n"
+           "def bind(c):\n"
+           "    y = c.outputs[0]\n"
+           "    if any(t.dtype not in ('fp16', 'bf16', 'fp32') for t in (*c.inputs.values(), y)):\n"
+           "        raise ValueError('requires floating operands')\n"
+           "    if y.strides and y.strides != _contiguous_strides(y.shape):\n"
+           "        raise ValueError('requires contiguous output')\n"
+           "    return _rmsnorm(c)\n"
            "def pattern(x: Tensor, *, eps: float = 1e-6, dtype: DType | None = None) -> tuple[Tensor, ...]:\n"
            "    return (RMSNorm(x, eps=eps, dtype=dtype),)\n";
 }
@@ -251,8 +258,8 @@ REDWOOD_KERNEL const RedwoodParameterSchema *redwood_neon_rmsnorm_plain_paramete
         {"eps", "float", offsetof(RedwoodRMSNormParameters, eps), NULL},
         {"weight_offset", "float", offsetof(RedwoodRMSNormParameters, weight_offset), NULL}
     };
-    static const size_t inputs[] = {1};
-    static const size_t outputs[] = {1};
+    static const size_t inputs[] = {4};
+    static const size_t outputs[] = {4};
     static const RedwoodParameterSchema schema = {
         sizeof(RedwoodRMSNormParameters), REDWOOD_ALIGNOF(RedwoodRMSNormParameters),
         sizeof(fields) / sizeof(fields[0]), fields, 1, 1, redwood_rms_requirements,

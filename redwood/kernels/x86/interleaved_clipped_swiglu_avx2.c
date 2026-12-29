@@ -150,7 +150,7 @@ REDWOOD_KERNEL const char *redwood_x86_interleaved_clipped_swiglu_avx2_rdl(void)
            "    width = output.shape[-1]\n"
            "    if width.value is None or width.value % 4 or x.shape[-1].value != width.value * 2 or x.shape[:-1] != output.shape[:-1]:\n"
            "        raise ValueError('interleaved clipped SwiGLU needs a gate and value per output channel')\n"
-           "    if x.strides and x.strides != _contiguous_strides(x.shape):\n"
+           "    if any(t.strides and t.strides != _contiguous_strides(t.shape) for t in (x, output)):\n"
            "        raise ValueError('interleaved clipped SwiGLU needs contiguous projected rows')\n"
            "    return dict(rows=_product(output.shape[:-1]), width=width)\n"
            "def pattern(x: Tensor) -> tuple[Tensor, ...]:\n"

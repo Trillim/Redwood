@@ -415,11 +415,14 @@ REDWOOD_KERNEL const char *redwood_metal_linear_bias_bf16_rdl(void) {
            "    return (Gelu(Linear(x, weight, bias=gelu_bias)),)\n"
            "pattern_variants = {with_residual: ('x', 'weight', 'residual'), with_gelu: ('x', 'weight', 'gelu_bias')}\n"
            "def bind(context):\n"
-           "    for tensor in context.inputs.values():\n"
+           "    for tensor in (*context.inputs.values(), *context.outputs):\n"
            "        if tensor.dtype not in ('bf16', 'fp16', 'fp32'):\n"
            "            raise ValueError('Metal Linear requires floating tensors')\n"
            "    x, weight = context.inputs['x'], context.inputs['weight']\n"
            "    linear_dtype = _promote(x.dtype, weight.dtype)\n"
+           "    out = context.outputs[0]\n"
+           "    if out.strides and out.strides != _contiguous_strides(out.shape):\n"
+           "        raise ValueError('expected contiguous output rows')\n"
            "    params = _linear(context)\n"
            "    params['gelu'] = int('gelu_bias' in context.inputs)\n"
            "    if 'residual' in context.inputs:\n"
@@ -466,7 +469,7 @@ REDWOOD_KERNEL const RedwoodParameterSchema *redwood_metal_linear_bias_bf16_para
         {"linear_dtype", "uint32_t", offsetof(Parameters, linear_dtype), NULL},
         {"gelu", "uint32_t", offsetof(Parameters, gelu), NULL},
     };
-    static const size_t inputs[] = {2, 2, 2}, outputs[] = {2};
+    static const size_t inputs[] = {4, 4, 4}, outputs[] = {4};
     static const RedwoodParameterSchema schema = {
         sizeof(Parameters), REDWOOD_ALIGNOF(Parameters), sizeof(fields) / sizeof(fields[0]),
         fields, 3, 1, requirements, NULL, inputs, outputs, 1

@@ -127,9 +127,11 @@ REDWOOD_KERNEL const char *redwood_x86_topk_rows_fp32_avx2_rdl(void) {
            "        x.maximum_shape[0] > 65536\n"
            "        or not x.maximum_shape[1]\n"
            "        or x.maximum_shape[1] > 65536\n"
+           "        or ctx.outputs[0].dtype != 'fp32'\n"
            "        or ctx.outputs[1].dtype != 'int64'\n"
+           "        or any(v.strides and v.strides != _contiguous_strides(v.shape) for v in ctx.outputs)\n"
            "    ):\n"
-           "        raise ValueError('row too long or invalid indices')\n"
+           "        raise ValueError('row too long or invalid output layout')\n"
            "    if ctx.outputs[0].shape[-1].value not in range(1, 129):\n"
            "        raise ValueError('supports k from 1 to 128')\n"
            "    k = ctx.outputs[0].shape[-1]\n"
@@ -152,6 +154,6 @@ REDWOOD_KERNEL const RedwoodParameterSchema *redwood_x86_topk_rows_fp32_avx2_par
 }
 
 REDWOOD_KERNEL const RedwoodCapabilities *redwood_x86_topk_rows_fp32_avx2_capabilities(void) {
-    static const RedwoodCapabilities caps = {REDWOOD_KERNEL_ABI_VERSION, REDWOOD_CAP_X86_AVX2};
+    static const RedwoodCapabilities caps = {REDWOOD_KERNEL_ABI_VERSION, REDWOOD_CAP_X86_AVX2 | REDWOOD_CAP_LIBM};
     return &caps;
 }

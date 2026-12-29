@@ -1,7 +1,6 @@
 #include "common.h"
 #include <arm_neon.h>
 #include <math.h>
-#include <stdatomic.h>
 
 /* Gated projection. */
 
@@ -522,7 +521,6 @@ typedef struct {
     size_t count;
     size_t lanes;
     size_t reuse, workspace;
-    atomic_bool single_threaded;
 } DenseGluBlasTask;
 
 #if defined(__APPLE__)
@@ -603,7 +601,7 @@ static RedwoodStatus dense_glu_blas_grouped(const DenseGluBlasTask *job, size_t 
 }
 #endif
 
-static RedwoodStatus dense_glu_blas_project_impl(void *opaque, size_t index, size_t worker) {
+static RedwoodStatus dense_glu_blas_project(void *opaque, size_t index, size_t worker) {
     (void)worker;
     const DenseGluBlasTask *job = opaque;
 #if defined(__APPLE__)
@@ -709,26 +707,6 @@ static RedwoodStatus dense_glu_blas_project_impl(void *opaque, size_t index, siz
 }
 
 #if defined(__APPLE__)
-static RedwoodStatus dense_glu_blas_project(void *opaque, size_t index, size_t worker) {
-    DenseGluBlasTask *job = opaque;
-    const RedwoodBlas *blas = redwood_blas(job->task.context);
-    if (blas->get_threading != NULL && blas->set_threading != NULL) {
-        const unsigned previous = blas->get_threading();
-        if (previous != 1) {
-            if (blas->set_threading(1) == 0) {
-                const RedwoodStatus status = dense_glu_blas_project_impl(opaque, index, worker);
-                (void)blas->set_threading(previous);
-                return status;
-            }
-            if (job->reuse > 1) {
-                atomic_store_explicit(&job->single_threaded, false, memory_order_relaxed);
-                return REDWOOD_OK;
-            }
-        }
-    }
-    return dense_glu_blas_project_impl(opaque, index, worker);
-}
-
 typedef struct {
     const DenseGluTask *task;
     float *packed;
@@ -764,7 +742,7 @@ static RedwoodStatus dense_glu_run(void *const *outputs, const void *const *inpu
         size_t columns = p->n / dense_glu_block_n(p) + (p->n % dense_glu_block_n(p) != 0);
         size_t count = rows * columns;
         size_t lanes = count < DENSE_GLU_LANES ? count : DENSE_GLU_LANES;
-        DenseGluBlasTask job = {task, scratch, count, lanes, 1, DENSE_GLU_WORKSPACE, ATOMIC_VAR_INIT(true)};
+        DenseGluBlasTask job = {task, scratch, count, lanes, 1, DENSE_GLU_WORKSPACE};
 #if defined(__APPLE__)
         const size_t workers = context->thread_pool->worker_count;
         const RedwoodBlas *blas = redwood_blas(context);
@@ -805,20 +783,8 @@ static RedwoodStatus dense_glu_run(void *const *outputs, const void *const *inpu
             job.task.p = &prepacked;
             job.task.a = activations;
         }
-        if (job.reuse > 1) {
-            const RedwoodStatus status = context->thread_pool->run(
-                context->thread_pool->context, job.lanes, dense_glu_blas_project, &job);
-            if (status != REDWOOD_OK || atomic_load_explicit(&job.single_threaded, memory_order_relaxed)) {
-                return status;
-            }
-            job.task = task;
-            job.count = count;
-            job.lanes = lanes;
-            job.reuse = 1;
-            job.workspace = DENSE_GLU_WORKSPACE;
-        }
 #endif
-        return redwood_run_blas(context, lanes, dense_glu_blas_project_impl, &job);
+        return redwood_run_blas(context, job.lanes, dense_glu_blas_project, &job);
     }
     size_t height = dense_glu_tile_rows(p);
     size_t rows = p->m / height + (p->m % height != 0);
@@ -2482,8 +2448,8 @@ REDWOOD_KERNEL const char *redwood_neon_dense_ffn_blas_rdl(void) {
 }
 
 REDWOOD_KERNEL const RedwoodParameterSchema *redwood_neon_dense_ffn_blas_parameters(void) {
-    static const size_t input_alignments[] = {1, 1, 1, 1, 1};
-    static const size_t output_alignments[] = {1};
+    static const size_t input_alignments[] = {4, 4, 4, 4, 4};
+    static const size_t output_alignments[] = {4};
     static const RedwoodParameter fields[] = {
         {"rows", "size_t", offsetof(Parameters, rows), NULL},
         {"input_width", "size_t", offsetof(Parameters, input_width), NULL},

@@ -110,6 +110,6 @@ REDWOOD_KERNEL const RedwoodParameterSchema *redwood_scalar_affine_q4_linear_par
 }
 
 REDWOOD_KERNEL const RedwoodCapabilities *redwood_scalar_affine_q4_linear_capabilities(void) {
-    static const RedwoodCapabilities caps = {REDWOOD_KERNEL_ABI_VERSION, REDWOOD_CAP_LIBM};
+    static const RedwoodCapabilities caps = {REDWOOD_KERNEL_ABI_VERSION, 0};
     return &caps;
 }

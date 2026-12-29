@@ -202,13 +202,13 @@ REDWOOD_KERNEL const char *redwood_metal_causal_conv_rdl(void) {
            "        tuple(d.value for d in w.shape) != (groups, 1, taps) or\n"
            "        tuple(d.value for d in previous.shape) != (groups, taps - 1)):\n"
            "        raise ValueError('expected depthwise weights and a matching history matrix')\n"
-           "    if previous.strides and previous.strides != _contiguous_strides(previous.shape):\n"
-           "        raise ValueError('expected contiguous history')\n"
+           "    if any(t.strides and t.strides != _contiguous_strides(t.shape) for t in (previous, result, tail)):\n"
+           "        raise ValueError('expected contiguous history and outputs')\n"
            "    if any(t.dtype not in ('fp16', 'bf16', 'fp32') for t in (x, w, previous, result)) or tail.dtype != previous.dtype:\n"
            "        raise ValueError('expected floating activations, weights and history')\n"
            "    activation = c.attrs.get('dtype')\n"
-           "    if activation == 'fp32' and previous.dtype == w.dtype != 'fp32':\n"
-           "        raise ValueError('SiLU requires an FP32 convolution result')\n"
+           "    if activation and previous.dtype == w.dtype != 'fp32' and activation != previous.dtype:\n"
+           "        raise ValueError('expected a single rounding step before SiLU')\n"
            "    xs = x.strides or _contiguous_strides(x.shape)\n"
            "    ws = w.strides or _contiguous_strides(w.shape)\n"
            "    return dict(tokens=x.shape[0], channels=groups, taps=taps, token_stride=xs[0],\n"
@@ -233,7 +233,7 @@ REDWOOD_KERNEL const RedwoodParameterSchema *redwood_metal_causal_conv_parameter
         {"output_dtype", "uint32_t", offsetof(Parameters, output_dtype), NULL},
         {"silu_dtype", "uint32_t", offsetof(Parameters, silu_dtype), NULL}
     };
-    static const size_t inputs[] = {2, 2, 2}, outputs[] = {2, 2};
+    static const size_t inputs[] = {4, 4, 4}, outputs[] = {4, 4};
     static const RedwoodParameterSchema schema = {
         sizeof(Parameters), REDWOOD_ALIGNOF(Parameters), sizeof(fields) / sizeof(fields[0]),
         fields, 3, 2, requirements, NULL, inputs, outputs, 1

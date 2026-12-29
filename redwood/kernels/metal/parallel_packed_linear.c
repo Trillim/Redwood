@@ -33,7 +33,7 @@ static inline void quantize_q6(thread float4 &a, thread float4 &b) {
     float peak = simd_max(max(max(m.x, m.y), max(m.z, m.w)));
     if (!peak || peak > 0x1p40f) return;
     float inv = refined_divide(-127.0f, peak);
-    if (!isfinite(inv) || !inv) return;
+    if ((as_type<uint>(inv) & 0x7f800000u) == 0x7f800000u || !inv) return;
     float scale = refined_divide(1.0f, inv);
     a = rint(a * inv) * scale;
     b = rint(b * inv) * scale;
@@ -351,7 +351,7 @@ REDWOOD_KERNEL const RedwoodParameterSchema *redwood_metal_parallel_packed_linea
         {"eps", "float", offsetof(Projections, eps), NULL},
         {"offset", "float", offsetof(Projections, offset), NULL}
     };
-    static const size_t inputs[] = {2, 1, 1, 1, 4, 4, 4, 2}, outputs[] = {2, 2, 2};
+    static const size_t inputs[] = {2, 1, 1, 1, 4, 4, 4, 4}, outputs[] = {2, 2, 2};
     static const RedwoodParameterSchema schema = {
         sizeof(Projections), REDWOOD_ALIGNOF(Projections), sizeof(fields) / sizeof(fields[0]),
         fields, 8, 3, requirements, NULL, inputs, outputs, 4

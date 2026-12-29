@@ -212,7 +212,7 @@ REDWOOD_METAL_LIBRARY(redwood_metal_topk_rows_fp32);
 
 static RedwoodStatus requirements(const void *parameters, size_t *inputs, size_t *outputs, size_t *scratch) {
     const Parameters *p = parameters;
-    if ((p->normalize && (p->width > 512 || p->k > 32)) ||
+    if (p->normalize > 1 || (p->normalize && (p->width > 512 || p->k > 32)) ||
         !p->width || p->width > 65536 || p->rows > 65536 || !p->k || p->k > 128 || p->k > p->width) {
         return REDWOOD_ERROR;
     }
@@ -262,19 +262,20 @@ REDWOOD_KERNEL const char *redwood_metal_topk_rows_fp32_rdl(void) {
            "    if (\n"
            "        len(x.shape) != 2\n"
            "        or x.dtype != 'fp32'\n"
-           "        or x.strides\n"
-           "        and x.strides != _contiguous_strides(x.shape)\n"
+           "        or ctx.outputs[0].dtype != 'fp32'\n"
+           "        or any(t.strides and t.strides != _contiguous_strides(t.shape) for t in (x, *ctx.outputs))\n"
            "    ):\n"
            "        raise ValueError('expected contiguous FP32 rows')\n"
            "    if (\n"
-           "        x.maximum_shape[0] > 65536\n"
+           "        x.maximum_shape[0] is None\n"
+           "        or x.maximum_shape[0] > 65536\n"
            "        or not x.maximum_shape[1]\n"
            "        or x.maximum_shape[1] > 65536\n"
            "        or ctx.outputs[1].dtype != 'int64'\n"
            "    ):\n"
            "        raise ValueError('row too long or invalid indices')\n"
-           "    if ctx.outputs[0].shape[-1].value not in range(1, 129):\n"
-           "        raise ValueError('supports k from 1 to 128')\n"
+           "    if ctx.outputs[0].shape[-1].value not in range(1, min(128, x.maximum_shape[1]) + 1):\n"
+           "        raise ValueError('requires k from 1 to min(128, width)')\n"
            "    k = ctx.outputs[0].shape[-1]\n"
            "    if normalize and (x.maximum_shape[1] > 512 or k.value > 32):\n"
            "        raise ValueError('routing requires up to 512 candidates and 32 winners')\n"

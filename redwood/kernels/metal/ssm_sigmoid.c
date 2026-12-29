@@ -15,7 +15,11 @@ typedef struct {
 enum { FP16 = 9, BF16, FP32 };
 
 static inline float load(device const ushort *data, size_t index, uint dtype) {
-    if (dtype == FP32) return reinterpret_cast<device const float *>(data)[index];
+    // The same schema accepts 16-bit views that only guarantee two-byte alignment.
+    if (dtype == FP32) {
+        auto words = reinterpret_cast<device const packed_ushort2 *>(data);
+        return as_type<float>(ushort2(words[index]));
+    }
     if (dtype == FP16) return float(as_type<half>(data[index]));
     return as_type<float>(uint(data[index]) << 16);
 }
@@ -48,7 +52,7 @@ kernel void apply(
     float gate = sigmoid(x, p.dtype);
     float y = p.value_dtype ? load(value, i, p.value_dtype) * gate : gate;
     if (p.bf16_output) output[i] = to_bf16(y);
-    else reinterpret_cast<device float *>(output)[i] = y;
+    else reinterpret_cast<device packed_ushort2 *>(output)[i] = as_type<ushort2>(y);
 }
 
 #else
@@ -72,8 +76,8 @@ static RedwoodStatus requirements(
 
 static bool can_alias(const void *parameters, size_t output, size_t input) {
     const Parameters *p = parameters;
-    return output == 0 && input == 0 &&
-           (!p || p->dtype == (p->bf16_output ? REDWOOD_BF16 : REDWOOD_FP32));
+    return p && output == 0 && input == 0 &&
+           p->dtype == (p->bf16_output ? REDWOOD_BF16 : REDWOOD_FP32);
 }
 
 REDWOOD_KERNEL RedwoodStatus redwood_metal_sigmoid(
@@ -97,8 +101,8 @@ REDWOOD_KERNEL const char *redwood_metal_sigmoid_rdl(void) {
            "    x, output = context.inputs['x'], context.outputs[0]\n"
            "    if x.dtype not in {'fp16', 'bf16', 'fp32'} or output.dtype not in {'bf16', 'fp32'} or output.shape != x.shape:\n"
            "        raise ValueError('Sigmoid requires native floating tensors')\n"
-           "    if x.strides and x.strides != _contiguous_strides(x.shape):\n"
-           "        raise ValueError('Sigmoid requires contiguous input')\n"
+           "    if any(t.strides and t.strides != _contiguous_strides(t.shape) for t in (x, output)):\n"
+           "        raise ValueError('Sigmoid requires contiguous tensors')\n"
            "    value = context.inputs.get('value')\n"
            "    if value is not None and (value.dtype not in ('fp16', 'bf16', 'fp32') or value.shape != x.shape or\n"
            "            (value.strides and value.strides != _contiguous_strides(value.shape))):\n"

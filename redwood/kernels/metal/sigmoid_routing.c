@@ -78,7 +78,7 @@ REDWOOD_METAL_LIBRARY(redwood_metal_sigmoid_routing);
 static RedwoodStatus requirements(const void *parameters, size_t *inputs, size_t *outputs, size_t *scratch) {
     const Parameters *p = parameters;
     if (!p->routes || p->routes > LANES || p->routes > p->width || p->width > COLUMNS * LANES ||
-        p->rows > UINT32_MAX / LANES) return REDWOOD_ERROR;
+        p->rows > UINT32_MAX / LANES || !isfinite(p->scale)) return REDWOOD_ERROR;
     inputs[0] = p->rows * p->width * sizeof(float);
     inputs[1] = p->width * sizeof(float);
     outputs[0] = p->rows * p->routes * sizeof(int64_t);
@@ -119,9 +119,11 @@ REDWOOD_KERNEL const char *redwood_metal_sigmoid_routing_rdl(void) {
            "    x, bias = c.inputs['logits'], c.inputs['bias']\n"
            "    if len(x.shape) != 2 or bias.shape != x.shape[1:] or x.dtype != 'fp32' or bias.dtype != 'fp32':\n"
            "        raise ValueError('expected FP32 rows and per-expert bias')\n"
-           "    for t in (x, bias):\n"
+           "    if c.outputs[0].dtype != 'int64' or c.outputs[1].dtype != 'fp32':\n"
+           "        raise ValueError('expected INT64 indices and FP32 weights')\n"
+           "    for t in (x, bias, *c.outputs):\n"
            "        if t.strides and t.strides != _contiguous_strides(t.shape):\n"
-           "            raise ValueError('expected contiguous logits and bias')\n"
+           "            raise ValueError('expected contiguous routing tensors')\n"
            "    routes = c.attrs['routes']\n"
            "    width = x.shape[1].value\n"
            "    if width is None or not 1 <= routes <= min(width, 32) or width > 256:\n"

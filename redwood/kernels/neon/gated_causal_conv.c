@@ -118,8 +118,8 @@ REDWOOD_KERNEL const char *redwood_neon_gated_causal_conv_rdl(void) {
            "        tuple(d.value for d in prev.shape) != (groups, 2)):\n"
            "        raise ValueError('expected two gates and a depthwise three-tap filter')\n"
            "    if any(t.dtype != 'bf16' or (t.strides and t.strides != _contiguous_strides(t.shape))\n"
-           "           for t in (x, w, prev)):\n"
-           "        raise ValueError('expected contiguous BF16 inputs')\n"
+           "           for t in (x, w, prev, *c.outputs)):\n"
+           "        raise ValueError('expected contiguous BF16 tensors')\n"
            "    if groups % 4:\n"
            "        raise ValueError('expected four-channel groups')\n"
            "    return dict(tokens=x.shape[0], channels=groups)\n";

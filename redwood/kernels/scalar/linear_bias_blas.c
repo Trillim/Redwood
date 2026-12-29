@@ -501,8 +501,14 @@ static RedwoodStatus project_wide(void *opaque, size_t index, size_t worker) {
     if (p->a_dtype == REDWOOD_BF16) {
         const uint16_t *source = (const uint16_t *)task->a + start;
         float *packed = job->activation + start;
-        for (size_t i = 0; i < rows * p->k; ++i) {
-            packed[i] = redwood_bf16(source[i]);
+        for (size_t first = 0; first < rows * p->k; first += 8192) {
+            if (task->context->is_cancelled(task->context->cancellation_context)) {
+                return REDWOOD_CANCELLED;
+            }
+            size_t end = rows * p->k - first < 8192 ? rows * p->k : first + 8192;
+            for (size_t i = first; i < end; ++i) {
+                packed[i] = redwood_bf16(source[i]);
+            }
         }
         input = packed;
     } else {
@@ -604,6 +610,9 @@ REDWOOD_KERNEL const char *redwood_scalar_blas_linear_bias_rdl(void) {
            "        raise ValueError('linear bias requires a contiguous channel vector')\n"
            "    if c.outputs[0].dtype == 'bf16' and any(t.strides and t.strides != _contiguous_strides(t.shape) for t in (x, weight)):\n"
            "        raise ValueError('BF16 BLAS linear requires contiguous operands')\n"
+           "    out = c.outputs[0]\n"
+           "    if out.strides and out.strides != _contiguous_strides(out.shape):\n"
+           "        raise ValueError('linear bias requires contiguous output')\n"
            "    result = _linear(c)\n"
            "    result['linear_dtype'] = _DTYPE_IDS[_promote(x.dtype, weight.dtype)]\n"
            "    result['bias_dtype'] = _DTYPE_IDS[bias.dtype]\n"
@@ -636,8 +645,8 @@ REDWOOD_KERNEL const RedwoodParameterSchema *redwood_scalar_blas_linear_bias_par
         {"b_storage_rows", "size_t", offsetof(Parameters, b_storage_rows), NULL},
         {"b_storage_columns", "size_t", offsetof(Parameters, b_storage_columns), NULL},
     };
-    static const size_t inputs[] = {1, 1, 1};
-    static const size_t outputs[] = {1};
+    static const size_t inputs[] = {4, 4, 4};
+    static const size_t outputs[] = {4};
     static const RedwoodParameterSchema schema = {
         sizeof(Parameters), REDWOOD_ALIGNOF(Parameters), sizeof(fields) / sizeof(fields[0]),
         fields, 3, 1, requirements, NULL, inputs, outputs, 64

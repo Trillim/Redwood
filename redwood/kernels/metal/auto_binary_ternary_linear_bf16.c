@@ -361,7 +361,7 @@ static RedwoodStatus requirements(
     if ((p->weight_dtype != REDWOOD_GRP_BINARY && p->weight_dtype != REDWOOD_GRP_TERNARY &&
          p->weight_dtype != REDWOOD_MAT_TERNARY) ||
         !redwood_float(p->input_dtype) || !redwood_float(p->output_dtype) ||
-        (p->residual && p->output_dtype == REDWOOD_FP32) ||
+        p->residual > 1 || (p->residual && p->output_dtype == REDWOOD_FP32) ||
         !p->width || p->width > UINT32_MAX - 127 || p->tokens > UINT32_MAX - 63 ||
         p->outputs > UINT32_MAX / 32 - 1 ||
         p->tokens > SIZE_MAX / p->width / redwood_itemsize(p->input_dtype) ||
@@ -460,7 +460,7 @@ REDWOOD_KERNEL const RedwoodParameterSchema *redwood_metal_auto_binary_ternary_l
         {"input_dtype", "uint32_t", offsetof(Parameters, input_dtype), NULL},
         {"residual", "uint32_t", offsetof(Parameters, residual), NULL},
     };
-    static const size_t inputs[] = {2, 4, 2}, outputs[] = {2};
+    static const size_t inputs[] = {4, 4, 2}, outputs[] = {4};
     static const RedwoodParameterSchema schema = {
         sizeof(Parameters), REDWOOD_ALIGNOF(Parameters), 7, fields, 3, 1,
         requirements, NULL, inputs, outputs, 1
