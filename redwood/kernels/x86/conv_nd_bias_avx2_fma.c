@@ -74,25 +74,21 @@ typedef struct {
     size_t first_tile;
 } WinogradTask;
 
+static bool winograd_shape(const Parameters *p) {
+    return p->dimensions == 2 && p->groups == 1 &&
+        p->input_dtype == REDWOOD_FP32 && p->output_dtype == REDWOOD_FP32 &&
+        (p->weight_dtype == REDWOOD_FP32 || p->weight_dtype == REDWOOD_BF16) &&
+        p->bias_dtype == p->weight_dtype &&
+        p->kernel[0] == 3 && p->kernel[1] == 3 &&
+        p->stride[0] == 1 && p->stride[1] == 1 &&
+        p->padding[0] == 1 && p->padding[1] == 1 &&
+        p->dilation[0] == 1 && p->dilation[1] == 1 &&
+        p->channels >= 3 && p->channels <= 8192 && p->outputs >= 16;
+}
+
 static bool winograd_layout(const Parameters *p, WinogradLayout *w) {
-    if (p->dimensions != 2 || p->groups != 1 ||
-        p->input_dtype != REDWOOD_FP32 || p->output_dtype != REDWOOD_FP32 ||
-        (p->weight_dtype != REDWOOD_FP32 && p->weight_dtype != REDWOOD_BF16) ||
-        p->bias_dtype != p->weight_dtype ||
-        p->kernel[0] != 3 || p->kernel[1] != 3 ||
-        p->stride[0] != 1 || p->stride[1] != 1 ||
-        p->padding[0] != 1 || p->padding[1] != 1 ||
-        p->dilation[0] != 1 || p->dilation[1] != 1 ||
-        p->input_strides[0] != p->input_shape[1] || p->input_strides[1] != 1 ||
-        p->output_strides[0] != p->output_shape[1] || p->output_strides[1] != 1 ||
-        p->input_shape[0] > SIZE_MAX - 5 || p->input_shape[1] > SIZE_MAX - 5 ||
-        p->channels > SIZE_MAX - 7 || p->outputs > SIZE_MAX - 5 ||
-        p->channels < 3 || p->outputs < 16) {
-        return false;
-    }
-    size_t image;
-    if (!product(p->input_shape[0], p->input_shape[1], &image) ||
-        p->channel_stride != image || p->output_channel_stride != image || image < 64) {
+    if (p->input_shape[0] > SIZE_MAX - 5 || p->input_shape[1] > SIZE_MAX - 5 ||
+        p->outputs > SIZE_MAX - 5) {
         return false;
     }
     w->tile_rows = (p->input_shape[0] + 3) / 4;
@@ -208,8 +204,12 @@ static RedwoodStatus requirements(const void *parameters, size_t *inputs, size_t
         size_t lanes = tiles < DENSE_LANES ? tiles : DENSE_LANES;
         *scratch = width * DENSE_POSITIONS * lanes * sizeof(float);
     }
-    WinogradLayout layout;
-    if (winograd_layout(p, &layout)) {
+    // A strided view at the maximum shape may be contiguous at a smaller size.
+    if (winograd_shape(p) && input_volume >= 64) {
+        WinogradLayout layout;
+        if (!winograd_layout(p, &layout)) {
+            return REDWOOD_ERROR;
+        }
         *scratch = layout.count * sizeof(float);
     }
     return REDWOOD_OK;
@@ -594,7 +594,7 @@ __attribute__((target("avx2"))) static __m256 load8(const void *data, size_t pos
     }
     float values[8];
     for (size_t lane = 0; lane < 8; ++lane) {
-        values[lane] = redwood_fp16(source[lane]);
+        values[lane] = redwood_load(data, position + lane, REDWOOD_FP16).f;
     }
     return _mm256_loadu_ps(values);
 }
@@ -1006,7 +1006,11 @@ REDWOOD_KERNEL RedwoodStatus redwood_x86_conv_nd_bias_fma(void *const *outputs, 
     }
     task.output_contiguous = task.output_contiguous && p->output_channel_stride == output_stride;
     WinogradLayout layout;
-    if (winograd_layout(p, &layout)) {
+    if (winograd_shape(p) && task.input_volume >= 64 && task.output_contiguous &&
+        p->input_strides[0] == p->input_shape[1] && p->input_strides[1] == 1 &&
+        p->channel_stride == task.input_volume &&
+        ((uintptr_t)task.input | (uintptr_t)task.output) % sizeof(float) == 0 &&
+        winograd_layout(p, &layout)) {
         return winograd(&task, scratch, &layout);
     }
     size_t width = dense_conv_width(p);
@@ -1088,7 +1092,7 @@ REDWOOD_KERNEL const char *redwood_x86_conv_nd_bias_fma_rdl(void) {
            "        raise ValueError('convolution bias shape differs')\n"
            "    if x.dtype not in ('fp16','bf16','fp32'):\n"
            "        raise ValueError('convolution requires floating input')\n"
-           "    if _DTYPE_IDS[w.dtype]<_DTYPE_IDS['fp16'] or o.dtype not in ('fp16','bf16','fp32'):\n"
+           "    if not _DTYPE_IDS['fp16'] <= _DTYPE_IDS[w.dtype] <= _DTYPE_IDS['mxfp4'] or o.dtype not in ('fp16','bf16','fp32'):\n"
            "        raise ValueError('convolution requires floating outputs and floating or packed weights')\n"
            "    ws=w.strides or _contiguous_strides(w.shape)\n"
            "    if any(size!=_constant_expression(1) and stride!=expected for size,stride,expected in zip(w.shape,ws,_contiguous_strides(w.shape),strict=True)) or (_DTYPE_IDS[w.dtype]>=_DTYPE_IDS['row_int8'] and _storage_shape(w)!=(w.shape[0],_product(w.shape[1:]))):\n"

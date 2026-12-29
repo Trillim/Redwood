@@ -391,7 +391,6 @@ static inline RedwoodStatus redwood_attention_requirements(const void *parameter
     }
     outputs[0] = p->heads * p->queries * p->value_dim * redwood_itemsize(p->output_dtype);
     *scratch = p->heads * tiles * (p->value_dim + 64) * sizeof(float);
-    size_t fallback_bytes = *scratch;
     if (p->q_dtype == REDWOOD_BF16 && attention_16bit_types(p) && grouped_decode_parts(p->length) > 1) {
         /* Each partial stores a maximum, a denominator and up to 256 channels. */
         size_t parts = grouped_decode_parts(p->length);
@@ -440,10 +439,6 @@ static inline RedwoodStatus redwood_attention_requirements(const void *parameter
                 size_t groups = p->queries / queries + (p->queries % queries != 0);
                 size_t slots = p->heads * groups < 128 ? p->heads * groups : 128;
                 size_t bytes = slots * queries * (blas_value_dim + keys) * sizeof(float);
-                if (bytes > SIZE_MAX - fallback_bytes) {
-                    return REDWOOD_ERROR;
-                }
-                bytes += fallback_bytes;
                 if (bytes > *scratch) {
                     *scratch = bytes;
                 }
@@ -2443,13 +2438,10 @@ static RedwoodStatus blas_tile(const RedwoodAttentionTask *task, size_t index, s
     size_t head = index / groups, kv_head = head / (p->heads / p->kv_heads);
     size_t first = index % groups * task->blas_queries;
     size_t rows = p->queries - first < task->blas_queries ? p->queries - first : task->blas_queries;
-    size_t fallback_groups = p->queries / 16 + (p->queries % 16 != 0);
-    size_t fallback_size = p->heads * fallback_groups * (p->value_dim + 64);
     bool packed = p->q_dtype != REDWOOD_FP32;
     size_t stride = packed ? blas_16bit_stride(p->key_dim, p->value_dim, task->blas_queries, task->blas_keys) :
         task->blas_queries * (p->value_dim + task->blas_keys);
-    float *workspace = task->scratch + (packed ? 0 : fallback_size);
-    float *scores = workspace + slot * stride;
+    float *scores = task->scratch + slot * stride;
     float shifted[BLAS_EXP_KEYS];
     float *accumulator = scores + task->blas_queries * task->blas_keys;
     float *packed_query = accumulator + task->blas_queries * p->value_dim;
@@ -2681,22 +2673,6 @@ static RedwoodStatus blas_tile(const RedwoodAttentionTask *task, size_t index, s
     return REDWOOD_OK;
 }
 
-static RedwoodStatus fallback_blas_tile(void *opaque, size_t index, size_t worker) {
-    const RedwoodAttentionTask *task = opaque;
-    const RedwoodAttentionParameters *p = task->parameters;
-    size_t groups = p->queries / task->blas_queries + (p->queries % task->blas_queries != 0);
-    size_t fallback_groups = p->queries / 16 + (p->queries % 16 != 0);
-    size_t head = index / groups, first = index % groups * task->blas_queries;
-    size_t last = p->queries - first < task->blas_queries ? p->queries : first + task->blas_queries;
-    for (size_t query = first; query < last; query += 16) {
-        RedwoodStatus status = redwood_attention_task(opaque, head * fallback_groups + query / 16, worker);
-        if (status != REDWOOD_OK) {
-            return status;
-        }
-    }
-    return REDWOOD_OK;
-}
-
 static RedwoodStatus blas_task(void *opaque, size_t slot, size_t worker) {
     const RedwoodAttentionTask *task = opaque;
     const RedwoodAttentionParameters *p = task->parameters;
@@ -2704,34 +2680,20 @@ static RedwoodStatus blas_task(void *opaque, size_t slot, size_t worker) {
     size_t tiles = p->heads * groups;
     size_t slots = task->blas_jobs;
     size_t workspace = slots >= task->context->thread_pool->worker_count ? worker : slot;
-    bool enabled = true;
     bool packed = p->q_dtype != REDWOOD_FP32;
-    const RedwoodBlas *blas = redwood_blas(task->context);
-    unsigned previous = blas->get_threading && blas->set_threading ? blas->get_threading() : 1;
-    if (previous != 1) {
-        enabled = blas->set_threading(1) == 0;
-    }
-    if (packed && !enabled) {
-        atomic_store_explicit(task->ordinary, false, memory_order_relaxed);
-        return REDWOOD_OK;
-    }
-    RedwoodStatus status = REDWOOD_OK;
     for (size_t index = slot; index < tiles;) {
         if (packed && !atomic_load_explicit(task->ordinary, memory_order_relaxed)) {
             break;
         }
         /* Schedule longer causal rows first to balance the final tasks. */
         size_t tile = p->causal && slots > 1 ? (index % p->heads) * groups + (groups - 1 - index / p->heads) : index;
-        status = enabled ? blas_tile(task, tile, workspace) : fallback_blas_tile(opaque, tile, worker);
+        RedwoodStatus status = blas_tile(task, tile, workspace);
         if (status != REDWOOD_OK || tiles - index <= slots) {
-            break;
+            return status;
         }
         index += slots;
     }
-    if (enabled && previous != 1) {
-        (void)blas->set_threading(previous);
-    }
-    return status;
+    return REDWOOD_OK;
 }
 
 static size_t decode_group_width(const RedwoodAttentionParameters *p, size_t workers) {
@@ -3046,9 +3008,7 @@ REDWOOD_KERNEL RedwoodStatus redwood_neon_attention_bf16_blas(
                 }
                 task.blas_jobs = workers == 1 ? 1 : p->heads * groups;
             }
-            status = threading ?
-                context->thread_pool->run(context->thread_pool->context, task.blas_jobs, blas_task, &task) :
-                redwood_run_blas(context, task.blas_jobs, blas_task, &task);
+            status = redwood_run_blas(context, task.blas_jobs, blas_task, &task);
             if (status != REDWOOD_OK || !blas_16bit ||
                 atomic_load_explicit(&ordinary, memory_order_relaxed)) {
                 return status;
@@ -3098,7 +3058,16 @@ REDWOOD_KERNEL RedwoodStatus redwood_neon_attention_bf16_blas(
 
 REDWOOD_KERNEL const char *redwood_neon_attention_bf16_blas_rdl(void) {
     return "from redwood.rdl import *\n"
-           "from redwood.compiler.kernels.bindings import _attention as bind\n"
+           "from redwood.compiler.kernels.bindings import _attention, _contiguous_strides\n"
+           "def bind(c):\n"
+           "    y = c.outputs[0]\n"
+           "    if y.strides and y.strides != _contiguous_strides(y.shape):\n"
+           "        raise ValueError('requires contiguous output')\n"
+           "    params = _attention(c)\n"
+           "    q, k, v = c.inputs['q'], c.inputs['k'], c.inputs['v']\n"
+           "    if q.shape[2] != k.shape[2] or k.shape[1] != v.shape[1]:\n"
+           "        raise ValueError('incompatible attention dimensions')\n"
+           "    return params\n"
            "def pattern(q: Tensor, k: Tensor, v: Tensor, *, causal: bool = True, scale = None, window = None, dtype: DType = 'fp32') -> tuple[Tensor, ...]:\n"
            "    return (Attention(q, k, v, causal=causal, scale=scale, window=window, dtype=dtype),)\n";
 }
@@ -3131,8 +3100,8 @@ REDWOOD_KERNEL const RedwoodParameterSchema *redwood_neon_attention_bf16_blas_pa
         {"default_scale", "uint32_t", offsetof(RedwoodAttentionParameters, default_scale), NULL},
         {"scale", "float", offsetof(RedwoodAttentionParameters, scale), NULL},
     };
-    static const size_t inputs[] = {1, 1, 1};
-    static const size_t outputs[] = {1};
+    static const size_t inputs[] = {4, 4, 4};
+    static const size_t outputs[] = {4};
     static const RedwoodParameterSchema schema = {
         sizeof(RedwoodAttentionParameters), REDWOOD_ALIGNOF(RedwoodAttentionParameters),
         sizeof(fields) / sizeof(fields[0]), fields, 3, 1,

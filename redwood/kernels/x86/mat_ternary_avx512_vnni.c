@@ -148,9 +148,12 @@ REDWOOD_KERNEL RedwoodStatus redwood_x86_mat_ternary_avx512_vnni(
 
 REDWOOD_KERNEL const char *redwood_x86_mat_ternary_avx512_vnni_rdl(void) {
     return "from redwood.rdl import *\n"
-           "from redwood.compiler.kernels.bindings import _quantized_linear as _bind, _storage_shape\n"
+           "from redwood.compiler.kernels.bindings import _quantized_linear as _bind, _storage_shape, _contiguous_strides\n"
            "def bind(context):\n"
            "    weight = context.inputs['weight']\n"
+           "    y = context.outputs[0]\n"
+           "    if y.strides and y.strides != _contiguous_strides(y.shape):\n"
+           "        raise ValueError('requires contiguous output')\n"
            "    if _storage_shape(weight) != weight.shape:\n"
            "        raise ValueError('projection requires a complete packed weight matrix')\n"
            "    outputs, width = (d.value for d in weight.shape)\n"

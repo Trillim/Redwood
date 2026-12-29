@@ -114,7 +114,7 @@ REDWOOD_KERNEL const char *redwood_metal_gated_causal_conv_rdl(void) {
            "        tuple(d.value for d in w.shape) != (channels, 1, taps) or\n"
            "        tuple(d.value for d in history.shape) != (channels, taps-1)):\n"
            "        raise ValueError('expected depthwise weights with matching gates and history')\n"
-           "    if any(t.strides and t.strides != _contiguous_strides(t.shape) for t in (x, w, history)):\n"
+           "    if any(t.strides and t.strides != _contiguous_strides(t.shape) for t in (x, w, history, *c.outputs)):\n"
            "        raise ValueError('requires contiguous tensors')\n"
            "    if (x.dtype not in ('fp16', 'bf16', 'fp32') or w.dtype not in (x.dtype, 'fp32') or\n"
            "        x.dtype != c.attrs.get('dtype', 'bf16') or any(t.dtype != x.dtype for t in (history, *c.outputs))):\n"
@@ -131,7 +131,7 @@ REDWOOD_KERNEL const RedwoodParameterSchema *redwood_metal_gated_causal_conv_par
         {"dtype", "uint32_t", offsetof(Parameters, dtype), NULL},
         {"weight_dtype", "uint32_t", offsetof(Parameters, weight_dtype), NULL}
     };
-    static const size_t inputs[] = {2, 2, 2}, outputs[] = {2, 2};
+    static const size_t inputs[] = {4, 4, 4}, outputs[] = {4, 4};
     static const RedwoodParameterSchema schema = {
         sizeof(Parameters), REDWOOD_ALIGNOF(Parameters), sizeof(fields) / sizeof(fields[0]),
         fields, 3, 2, requirements, NULL, inputs, outputs, 1

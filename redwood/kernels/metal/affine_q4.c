@@ -360,7 +360,7 @@ static RedwoodStatus requirements(const void *parameters, size_t *inputs, size_t
     const size_t shape[] = {p->tokens, p->x_routes, p->k};
     const size_t strides[] = {p->x_stride, p->k, 1};
     size_t span;
-    if (p->gated > 1 || p->k > UINT32_MAX - MAX_SPLITS * 32 ||
+    if (p->gated > 1 || p->k > UINT32_MAX - MAX_SPLITS * 64 ||
         p->n > UINT32_MAX / 128 || p->experts > UINT32_MAX / 32 ||
         !p->k || p->k % 64 || !p->n || !p->routes || (!p->experts && p->routes != 1) ||
         (p->x_routes != 1 && p->x_routes != p->routes) ||

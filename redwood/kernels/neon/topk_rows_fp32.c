@@ -121,12 +121,12 @@ REDWOOD_KERNEL const char *redwood_neon_topk_rows_fp32_rdl(void) {
            "    if (\n"
            "        len(x.shape) != 2\n"
            "        or x.dtype != 'fp32'\n"
-           "        or x.strides\n"
-           "        and x.strides != _contiguous_strides(x.shape)\n"
+           "        or ctx.outputs[0].dtype != 'fp32'\n"
+           "        or any(v.strides and v.strides != _contiguous_strides(v.shape) for v in (x, *ctx.outputs))\n"
            "    ):\n"
            "        raise ValueError('expected contiguous FP32 rows')\n"
            "    if (\n"
-           "        x.maximum_shape[0] > 65536\n"
+           "        x.maximum_shape[0] is None or x.maximum_shape[0] > 65536\n"
            "        or not x.maximum_shape[1]\n"
            "        or x.maximum_shape[1] > 65536\n"
            "        or ctx.outputs[1].dtype != 'int64'\n"
@@ -154,6 +154,6 @@ REDWOOD_KERNEL const RedwoodParameterSchema *redwood_neon_topk_rows_fp32_paramet
 }
 
 REDWOOD_KERNEL const RedwoodCapabilities *redwood_neon_topk_rows_fp32_capabilities(void) {
-    static const RedwoodCapabilities caps = {REDWOOD_KERNEL_ABI_VERSION, REDWOOD_CAP_NEON};
+    static const RedwoodCapabilities caps = {REDWOOD_KERNEL_ABI_VERSION, REDWOOD_CAP_NEON | REDWOOD_CAP_LIBM};
     return &caps;
 }

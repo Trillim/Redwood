@@ -239,12 +239,12 @@ REDWOOD_KERNEL const char *redwood_x86_dense_bias_blocked_avx2_rdl(void) {
            "        raise ValueError('requires aligned input, matrix weights and channel bias')\n"
            "    if x.dtype not in ('bf16','fp16') or w.dtype != x.dtype or b.dtype != x.dtype or c.outputs[0].dtype != x.dtype:\n"
            "        raise ValueError('requires matching half or BF16 tensors')\n"
-           "    for t in c.inputs.values():\n"
+           "    for t in (*c.inputs.values(), c.outputs[0]):\n"
            "        if (t.strides or _contiguous_strides(t.shape)) != _contiguous_strides(t.shape):\n"
            "            raise ValueError('requires contiguous tensors')\n"
            "    n, k = w.shape\n"
            "    rows = _product(x.shape[:-1])\n"
-           "    if rows.maximum < 24 or not k.value or k.value % 8 or not n.value or n.value % 16:\n"
+           "    if (rows.maximum or 0) < 24 or not k.value or k.value % 8 or not n.value or n.value % 16:\n"
            "        raise ValueError('requires aligned matrix tiles')\n"
            "    return dict(rows=rows, width=k, outputs=n, dtype=_native_dtype(x.dtype))\n";
 }

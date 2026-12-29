@@ -168,7 +168,7 @@ static RedwoodStatus requirements(
 ) {
     const Parameters *p = parameters;
     if (!p->width || p->width > UINT32_MAX || p->rows > UINT32_MAX / p->width ||
-        !isfinite(p->eps) || p->eps < 0.0f ||
+        !isfinite(p->eps) || p->eps < 0.0f || !isfinite(p->weight_offset) || p->residual > 1 ||
         !redwood_float(p->input_dtype) || !redwood_float(p->weight_dtype) ||
         !redwood_float(p->output_dtype) || (p->residual && p->output_dtype != REDWOOD_BF16)) {
         return REDWOOD_ERROR;
@@ -237,8 +237,8 @@ REDWOOD_KERNEL const char *redwood_metal_rmsnorm_rdl(void) {
            "        raise ValueError('RMSNorm requires a matching channel vector')\n"
            "    if any(t.dtype not in ('fp16', 'bf16', 'fp32') for t in (x, weight, output)):\n"
            "        raise ValueError('RMSNorm requires floating tensors')\n"
-           "    if weight.strides and weight.strides != _contiguous_strides(weight.shape):\n"
-           "        raise ValueError('RMSNorm requires contiguous weights')\n"
+           "    if any(t.strides and t.strides != _contiguous_strides(t.shape) for t in (weight, output)):\n"
+           "        raise ValueError('RMSNorm requires contiguous weights and output')\n"
            "    residual = c.inputs.get('residual')\n"
            "    if residual is not None and (residual.dtype != 'bf16' or residual.shape != x.shape or\n"
            "            (residual.strides and residual.strides != _contiguous_strides(residual.shape))):\n"
@@ -279,7 +279,7 @@ REDWOOD_KERNEL const RedwoodParameterSchema *redwood_metal_rmsnorm_parameters(vo
         {"eps", "float", offsetof(Parameters, eps), NULL},
         {"weight_offset", "float", offsetof(Parameters, weight_offset), NULL}
     };
-    static const size_t inputs[] = {2, 2, 2}, outputs[] = {2};
+    static const size_t inputs[] = {4, 4, 4}, outputs[] = {4};
     static const RedwoodParameterSchema schema = {
         sizeof(Parameters), REDWOOD_ALIGNOF(Parameters), sizeof(fields) / sizeof(fields[0]),
         fields, 3, 1, requirements, can_alias, inputs, outputs, 1

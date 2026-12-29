@@ -1167,7 +1167,7 @@ static bool blas_thread_limit(size_t workers) {
 }
 
 typedef struct {
-    const BlasTask *job;
+    BlasTask *job;
     pthread_mutex_t mutex;
     pthread_cond_t changed;
     uint64_t deadline;
@@ -1175,7 +1175,7 @@ typedef struct {
     bool declined, done;
 } SharedBlas;
 
-static RedwoodStatus multiply_blas(const BlasTask *job) {
+static RedwoodStatus multiply_blas(BlasTask *job) {
     const Parameters *p = job->p;
     const RedwoodKernelContext *context = job->context;
     const RedwoodBlas *blas = redwood_blas(context);
@@ -1209,7 +1209,8 @@ static RedwoodStatus multiply_blas(const BlasTask *job) {
             ssize_t needed = matmul_workspace(false, true, 1.0f, &a, &b, &c, &options);
             if (needed < 0 || (size_t)needed > job->workspace_size ||
                 matmul(false, true, 1.0f, &a, &b, &c, job->workspace, &options) != 0) {
-                return REDWOOD_ERROR;
+                atomic_store_explicit(&job->ordinary, false, memory_order_relaxed);
+                return REDWOOD_OK;
             }
         } else {
             blas->sgemm(101, 111, 112, (int)job->rows, (int)count, (int)p->width, 1.0f,
@@ -1269,11 +1270,12 @@ static RedwoodStatus run_shared_blas(void *opaque, size_t tile, size_t worker) {
     return status;
 }
 
-static RedwoodStatus try_shared_blas(const BlasTask *job, bool *completed) {
+static RedwoodStatus try_shared_blas(BlasTask *job, bool *completed) {
     const RedwoodThreadPool *pool = job->context->thread_pool;
     if (job->compact || pool->worker_count == 1) {
-        *completed = true;
-        return multiply_blas(job);
+        RedwoodStatus status = multiply_blas(job);
+        *completed = atomic_load_explicit(&job->ordinary, memory_order_relaxed);
+        return status;
     }
     uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
     if (!now) {
@@ -1344,7 +1346,7 @@ static RedwoodStatus try_blas(
         bool completed;
         status = try_shared_blas(&job, &completed);
         if (status != REDWOOD_OK || !completed) {
-            return compact && status == REDWOOD_ERROR ? REDWOOD_OK : status;
+            return status;
         }
         status = pool->run(pool->context, job.rows, finish_output, &job);
         if (status != REDWOOD_OK) {
@@ -1470,7 +1472,7 @@ REDWOOD_KERNEL const char *redwood_neon_auto_ternary_linear_i8mm_rdl(void) {
            "    x, weight, output = context.inputs['x'], context.inputs['weight'], context.outputs[0]\n"
            "    if weight.dtype != 'grp_ternary' or x.dtype not in {'fp16', 'bf16', 'fp32'} or output.dtype not in {'fp16', 'bf16', 'fp32'}:\n"
            "        raise ValueError('requires grouped ternary weights and floating activations')\n"
-           "    for tensor in (x, weight):\n"
+           "    for tensor in (x, weight, output):\n"
            "        if (tensor.strides or _contiguous_strides(tensor.shape)) != _contiguous_strides(tensor.shape):\n"
            "            raise ValueError('requires contiguous operands')\n"
            "    if _storage_shape(weight) != weight.shape:\n"

@@ -272,7 +272,7 @@ REDWOOD_KERNEL const RedwoodParameterSchema *redwood_x86_conv2d_bias_blas_avx512
         {"pad_x", "size_t", offsetof(Parameters, pad_x), NULL},
         {"weight_dtype", "uint32_t", offsetof(Parameters, weight_dtype), NULL},
     };
-    static const size_t inputs[] = {4, 2, 2}, outputs[] = {4};
+    static const size_t inputs[] = {4, 4, 4}, outputs[] = {4};
     static const RedwoodParameterSchema schema = {sizeof(Parameters),
                                                   REDWOOD_ALIGNOF(Parameters),
                                                   sizeof(fields) / sizeof(fields[0]),

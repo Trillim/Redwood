@@ -130,7 +130,7 @@ REDWOOD_KERNEL const char *redwood_metal_rms_projected_causal_rdl(void) {
            "    channels, kernel = ctx.attrs['groups'], ctx.attrs['kernel']\n"
            "    if channels <= 0 or len(kernel) != 1 or not 2 <= kernel[0] <= 32:\n"
            "        raise ValueError('requires a short depthwise filter')\n"
-           "    width = x.shape[-1].value\n"
+           "    width = x.shape[-1].value if len(x.shape) == 2 else None\n"
            "    if not width or width % 4 or width > 1024:\n"
            "        raise ValueError('requires 4-aligned projection width up to 1024')\n"
            "    taps = kernel[0]\n"
@@ -141,8 +141,8 @@ REDWOOD_KERNEL const char *redwood_metal_rms_projected_causal_rdl(void) {
            "            raise ValueError('incompatible projected causal convolution dimensions')\n"
            "        if t.dtype != 'fp32' or (t.strides and t.strides != _contiguous_strides(t.shape)):\n"
            "            raise ValueError('requires contiguous FP32 operands')\n"
-           "    if any(out.dtype != \"fp32\" for out in ctx.outputs):\n"
-           "        raise ValueError(\"requires FP32 outputs\")\n"
+           "    if any(t.dtype != 'fp32' or t.strides and t.strides != _contiguous_strides(t.shape) for t in ctx.outputs):\n"
+           "        raise ValueError(\"requires contiguous FP32 outputs\")\n"
            "    return dict(channels=channels, width=width, taps=taps, eps=ctx.attrs[\"eps\"])\n";
 }
 

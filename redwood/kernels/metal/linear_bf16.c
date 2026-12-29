@@ -295,8 +295,9 @@ REDWOOD_KERNEL RedwoodStatus redwood_metal_linear_bf16(
         }
         const RedwoodMetalGrid grid = {{p->n * width, p->m, 1}, {width == 32 ? 128 : width, 1, 1}};
         const char *name = width == 32 ? "project_vector" : "project_split";
-        if (width == 512 && p->a_dtype == REDWOOD_BF16 && p->b_col_stride == p->k &&
-            p->k % 4 == 0 && p->n * p->k <= UINT32_MAX && (((uintptr_t)inputs[0] | (uintptr_t)inputs[1]) & 15) == 0) {
+        if (width == 512 && p->a_dtype == REDWOOD_BF16 && p->b_dtype == REDWOOD_BF16 &&
+            p->b_col_stride == p->k && p->k % 4 == 0 && p->n * p->k <= UINT32_MAX &&
+            (((uintptr_t)inputs[0] | (uintptr_t)inputs[1]) & 15) == 0) {
             name = "compact_split";
         }
         return REDWOOD_METAL_DISPATCH(context, redwood_metal_linear_bf16, name, bindings, grid);
@@ -321,16 +322,19 @@ REDWOOD_KERNEL RedwoodStatus redwood_metal_linear_bf16(
 
 REDWOOD_KERNEL const char *redwood_metal_linear_bf16_rdl(void) {
     return "from redwood.rdl import Cast, Linear, Tensor\n"
-           "from redwood.compiler.kernels.bindings import _linear\n"
+           "from redwood.compiler.kernels.bindings import _linear, _contiguous_strides\n"
            "def pattern(x: Tensor, weight: Tensor) -> tuple[Tensor, ...]:\n"
            "    return (Linear(x, weight),)\n"
            "def promoted(x: Tensor, weight: Tensor) -> tuple[Tensor, ...]:\n"
            "    return (Linear(Cast(x, 'fp32'), weight),)\n"
            "pattern_variants = {promoted: ('x', 'weight')}\n"
            "def bind(context):\n"
-           "    for tensor in context.inputs.values():\n"
+           "    for tensor in (*context.inputs.values(), *context.outputs):\n"
            "        if tensor.dtype not in ('bf16', 'fp16', 'fp32'):\n"
            "            raise ValueError('Metal Linear requires floating tensors')\n"
+           "    out = context.outputs[0]\n"
+           "    if out.strides and out.strides != _contiguous_strides(out.shape):\n"
+           "        raise ValueError('expected contiguous output rows')\n"
            "    params = _linear(context)\n"
            "    return {k: v for k, v in params.items() if k.endswith(('_stride', '_dtype')) or k in ('m', 'n', 'k')}\n";
 }
@@ -348,7 +352,7 @@ REDWOOD_KERNEL const RedwoodParameterSchema *redwood_metal_linear_bf16_parameter
         {"b_dtype", "uint32_t", offsetof(Parameters, b_dtype), NULL},
         {"out_dtype", "uint32_t", offsetof(Parameters, out_dtype), NULL},
     };
-    static const size_t inputs[] = {2, 2}, outputs[] = {2};
+    static const size_t inputs[] = {4, 4}, outputs[] = {4};
     static const RedwoodParameterSchema schema = {
         sizeof(Parameters), REDWOOD_ALIGNOF(Parameters), sizeof(fields) / sizeof(fields[0]),
         fields, 2, 1, requirements, NULL, inputs, outputs, 1

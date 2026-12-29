@@ -251,12 +251,15 @@ REDWOOD_KERNEL RedwoodStatus redwood_metal_matmul(
 
 REDWOOD_KERNEL const char *redwood_metal_matmul_rdl(void) {
     return "from redwood.rdl import Matmul, Tensor\n"
-           "from redwood.compiler.kernels.bindings import _matmul\n"
+           "from redwood.compiler.kernels.bindings import _matmul, _contiguous_strides\n"
            "def pattern(a: Tensor, b: Tensor) -> tuple[Tensor, ...]:\n"
            "    return (Matmul(a, b),)\n"
            "def bind(context):\n"
            "    if any(x.dtype not in ('bf16', 'fp16', 'fp32') for x in (*context.inputs.values(), *context.outputs)):\n"
            "        raise ValueError('Metal Matmul requires floating matrices')\n"
+           "    out = context.outputs[0]\n"
+           "    if out.strides and out.strides != _contiguous_strides(out.shape):\n"
+           "        raise ValueError('Metal Matmul requires contiguous output')\n"
            "    params = _matmul(context)\n"
            "    if params['rank'] > 8:\n"
            "        raise ValueError('Metal Matmul supports at most eight batch axes')\n"
@@ -281,8 +284,8 @@ REDWOOD_KERNEL const RedwoodParameterSchema *redwood_metal_matmul_parameters(voi
         {"b_dtype", "uint32_t", offsetof(Parameters, b_dtype), NULL},
         {"out_dtype", "uint32_t", offsetof(Parameters, out_dtype), NULL},
     };
-    static const size_t inputs[] = {2, 2};
-    static const size_t outputs[] = {2};
+    static const size_t inputs[] = {4, 4};
+    static const size_t outputs[] = {4};
     static const RedwoodParameterSchema schema = {
         sizeof(Parameters), REDWOOD_ALIGNOF(Parameters),
         sizeof(fields) / sizeof(fields[0]), fields, 2, 1, requirements, NULL, inputs, outputs, 1

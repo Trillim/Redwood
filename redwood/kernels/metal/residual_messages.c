@@ -55,7 +55,7 @@ REDWOOD_METAL_LIBRARY(redwood_metal_residual_messages);
 
 static RedwoodStatus requirements(const void *parameters, size_t *inputs, size_t *outputs, size_t *scratch) {
     const Parameters *p = parameters;
-    if (!p->width || p->width % 4 || p->width > UINT32_MAX || p->tokens > UINT32_MAX ||
+    if (!isfinite(p->scale) || !p->width || p->width % 4 || p->width > UINT32_MAX || p->tokens > UINT32_MAX ||
         p->tokens > SIZE_MAX / 4 / p->width || p->start > SIZE_MAX / 4 / p->width - 2) return REDWOOD_ERROR;
     inputs[0] = p->tokens * p->width * 2;
     inputs[1] = p->tokens * p->width * 4;
@@ -101,7 +101,7 @@ REDWOOD_KERNEL const char *redwood_metal_residual_messages_rdl(void) {
            "    x, block, left, right = (c.inputs[k] for k in ('x','block','left','right'))\n"
            "    if x.dtype != 'bf16' or any(t.dtype != 'fp32' for t in (block,left,right)):\n"
            "        raise ValueError('expected BF16 current state and FP32 queries and saved block')\n"
-           "    for t in c.inputs.values():\n"
+           "    for t in (*c.inputs.values(), *c.outputs):\n"
            "        if len(t.shape) != 2 or t.strides and t.strides != _contiguous_strides(t.shape):\n"
            "            raise ValueError('expected contiguous matrices')\n"
            "    if x.shape != block.shape or left.shape != right.shape or left.shape[1] != x.shape[1]:\n"

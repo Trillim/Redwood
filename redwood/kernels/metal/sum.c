@@ -16,7 +16,8 @@ using namespace metal;
 enum { BF16 = 10, FP32 = 11 };
 
 static float load_value(device const uchar *input, ulong index, uint dtype) {
-    if (dtype == FP32) return ((device const float *)input)[index];
+    // All dtypes share the two-byte alignment of FP16 views.
+    if (dtype == FP32) return as_type<float>(ushort2(((device const packed_ushort2 *)input)[index]));
     if (dtype == BF16) return as_type<float>(uint(((device const ushort *)input)[index]) << 16);
     return float(((device const half *)input)[index]);
 }
@@ -28,7 +29,7 @@ static ushort bf16(float value) {
 }
 
 static void store_value(device uchar *output, ulong index, uint dtype, float value) {
-    if (dtype == FP32) ((device float *)output)[index] = value;
+    if (dtype == FP32) ((device packed_ushort2 *)output)[index] = as_type<ushort2>(value);
     else if (dtype == BF16) ((device ushort *)output)[index] = bf16(value);
     else ((device half *)output)[index] = half(value);
 }
@@ -132,11 +133,13 @@ REDWOOD_KERNEL RedwoodStatus redwood_metal_sum(
 
 REDWOOD_KERNEL const char *redwood_metal_sum_rdl(void) {
     return "from redwood.rdl import *\n"
-           "from redwood.compiler.kernels.bindings import _bind_reduction\n"
+           "from redwood.compiler.kernels.bindings import _bind_reduction, _contiguous_strides\n"
            "def bind(context):\n"
-           "    x = context.inputs['x']\n"
-           "    if len(x.shape) > 8 or x.dtype not in ('fp16', 'bf16', 'fp32') or context.outputs[0].dtype not in ('fp16', 'bf16', 'fp32'):\n"
+           "    x, output = context.inputs['x'], context.outputs[0]\n"
+           "    if len(x.shape) > 8 or x.dtype not in ('fp16', 'bf16', 'fp32') or output.dtype not in ('fp16', 'bf16', 'fp32'):\n"
            "        raise ValueError('Metal reduction requires native floats and rank at most eight')\n"
+           "    if output.strides and output.strides != _contiguous_strides(output.shape):\n"
+           "        raise ValueError('Metal reduction requires contiguous output')\n"
            "    p = _bind_reduction(context)\n"
            "    del p['storage_rows'], p['storage_columns']\n"
            "    return p\n"

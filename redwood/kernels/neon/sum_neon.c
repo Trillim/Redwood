@@ -275,7 +275,14 @@ REDWOOD_KERNEL RedwoodStatus redwood_neon_reduce_sum(
 
 REDWOOD_KERNEL const char *redwood_neon_reduce_sum_rdl(void) {
     return "from redwood.rdl import *\n"
-           "from redwood.compiler.kernels.bindings import _bind_reduction as bind\n"
+           "from redwood.compiler.kernels.bindings import _bind_reduction, _contiguous_strides\n"
+           "def bind(c):\n"
+           "    y = c.outputs[0]\n"
+           "    if any(t.dtype not in ('fp16', 'bf16', 'fp32') for t in (*c.inputs.values(), y)):\n"
+           "        raise ValueError('requires floating operands')\n"
+           "    if y.strides and y.strides != _contiguous_strides(y.shape):\n"
+           "        raise ValueError('requires contiguous output')\n"
+           "    return _bind_reduction(c)\n"
            "def pattern(x: Tensor, *, axes: tuple[int, ...], keepdims: bool = False) -> tuple[Tensor, ...]:\n"
            "    return (Sum(x, axes=axes, keepdims=keepdims),)\n";
 }
@@ -295,8 +302,8 @@ REDWOOD_KERNEL const RedwoodParameterSchema *redwood_neon_reduce_sum_parameters(
         {"input_dtype", "uint32_t", offsetof(RedwoodReductionParameters, input_dtype), NULL},
         {"output_dtype", "uint32_t", offsetof(RedwoodReductionParameters, output_dtype), NULL}
     };
-    static const size_t inputs[] = {1};
-    static const size_t outputs[] = {1};
+    static const size_t inputs[] = {4};
+    static const size_t outputs[] = {4};
     static const RedwoodParameterSchema schema = {
         sizeof(RedwoodReductionParameters), REDWOOD_ALIGNOF(RedwoodReductionParameters),
         sizeof(fields) / sizeof(fields[0]), fields, 1, 1,

@@ -551,6 +551,7 @@ REDWOOD_KERNEL RedwoodStatus redwood_x86_attention_16bit_blas_avx2(
     if (context->is_cancelled(context->cancellation_context)) return REDWOOD_CANCELLED;
     const RedwoodAttentionParameters *p = parameters;
     if (!p->heads || !p->queries) return REDWOOD_OK;
+    if (!context->thread_pool->worker_count) return REDWOOD_ERROR;
     bool single_query = p->queries == 1 && p->key_dim % 16 == 0 && p->value_dim % 8 == 0;
     bool decode_bf16 = single_query && p->q_dtype == REDWOOD_BF16;
     AttentionTile tile = use_long_tile(p) ? long_tile : short_tile;
@@ -600,7 +601,10 @@ REDWOOD_KERNEL const char *redwood_x86_attention_16bit_blas_avx2_rdl(void) {
            "from redwood.compiler.kernels.bindings import _attention, _contiguous_strides\n"
            "def bind(context):\n"
            "    q, k, v = (context.inputs[name] for name in ('q', 'k', 'v'))\n"
-           "    dtype = context.outputs[0].dtype\n"
+           "    y, = context.outputs\n"
+           "    if y.strides and y.strides != _contiguous_strides(y.shape):\n"
+           "        raise ValueError('requires contiguous attention output')\n"
+           "    dtype = y.dtype\n"
            "    if dtype not in {'bf16', 'fp16'} or any(t.dtype != dtype for t in (q, k, v)):\n"
            "        raise ValueError('16-bit attention requires one floating dtype for all tensors')\n"
            "    if dtype == 'bf16' and all(t.shape[-1].value in (64, 128) for t in (q, k, v)):\n"
@@ -642,8 +646,8 @@ REDWOOD_KERNEL const RedwoodParameterSchema *redwood_x86_attention_16bit_blas_av
         {"default_scale", "uint32_t", offsetof(RedwoodAttentionParameters, default_scale), NULL},
         {"scale", "float", offsetof(RedwoodAttentionParameters, scale), NULL},
     };
-    static const size_t inputs[] = {1, 1, 1};
-    static const size_t outputs[] = {1};
+    static const size_t inputs[] = {2, 2, 2};
+    static const size_t outputs[] = {2};
     static const RedwoodParameterSchema schema = {sizeof(RedwoodAttentionParameters),
                                                   REDWOOD_ALIGNOF(RedwoodAttentionParameters),
                                                   sizeof(fields) / sizeof(fields[0]),

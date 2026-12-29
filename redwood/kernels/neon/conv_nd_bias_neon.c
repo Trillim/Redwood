@@ -61,24 +61,20 @@ typedef struct {
     float *weights, *inputs, *products, *padded;
 } WinogradTask;
 
+static bool winograd_shape(const Parameters *p) {
+    return p->dimensions == 2 && p->groups == 1 &&
+        p->input_dtype == REDWOOD_FP32 && p->weight_dtype == REDWOOD_FP32 &&
+        p->bias_dtype == REDWOOD_FP32 && p->output_dtype == REDWOOD_FP32 &&
+        p->kernel[0] == 3 && p->kernel[1] == 3 &&
+        p->stride[0] == 1 && p->stride[1] == 1 &&
+        p->padding[0] == 1 && p->padding[1] == 1 &&
+        p->dilation[0] == 1 && p->dilation[1] == 1 &&
+        p->channels >= 3 && p->channels <= 8192 && p->outputs >= 16;
+}
+
 static bool winograd_layout(const Parameters *p, WinogradLayout *w) {
-    if (p->dimensions != 2 || p->groups != 1 ||
-        p->input_dtype != REDWOOD_FP32 || p->weight_dtype != REDWOOD_FP32 ||
-        p->bias_dtype != REDWOOD_FP32 || p->output_dtype != REDWOOD_FP32 ||
-        p->kernel[0] != 3 || p->kernel[1] != 3 ||
-        p->stride[0] != 1 || p->stride[1] != 1 ||
-        p->padding[0] != 1 || p->padding[1] != 1 ||
-        p->dilation[0] != 1 || p->dilation[1] != 1 ||
-        p->input_strides[0] != p->input_shape[1] || p->input_strides[1] != 1 ||
-        p->output_strides[0] != p->output_shape[1] || p->output_strides[1] != 1 ||
-        p->input_shape[0] > SIZE_MAX - 5 || p->input_shape[1] > SIZE_MAX - 5 ||
-        p->channels > SIZE_MAX - 7 || p->outputs > SIZE_MAX - 5 ||
-        p->channels < 3 || p->outputs < 16) {
-        return false;
-    }
-    size_t image;
-    if (!product(p->input_shape[0], p->input_shape[1], &image) ||
-        p->channel_stride != image || p->output_channel_stride != image || image < 64) {
+    if (p->input_shape[0] > SIZE_MAX - 5 || p->input_shape[1] > SIZE_MAX - 5 ||
+        p->outputs > SIZE_MAX - 5) {
         return false;
     }
     w->tile_rows = (p->input_shape[0] + 3) / 4;
@@ -98,7 +94,7 @@ static bool winograd_layout(const Parameters *p, WinogradLayout *w) {
         !product(w->inputs, 36, &w->inputs) ||
         !product(w->output_channels, w->tile_capacity, &w->products) ||
         !product(w->products, 36, &w->products) ||
-        !product(w->padded_height, w->padded_width, &padded_image) || padded_image > INT32_MAX ||
+        !product(w->padded_height, w->padded_width, &padded_image) ||
         !product(p->channels, padded_image, &w->padded)) {
         return false;
     }
@@ -253,11 +249,6 @@ static RedwoodStatus image_tiles(void *opaque, size_t lane, size_t worker) {
     }
     float *packed = job->weights + (p->outputs + lane * width) * k;
     const RedwoodBlas *blas = redwood_blas(task->context);
-    unsigned previous = blas->get_threading();
-    if (previous != 1 && blas->set_threading(1) != 0) {
-        return REDWOOD_ERROR;
-    }
-    RedwoodStatus status = REDWOOD_OK;
     for (size_t first = lane * width; first < task->output_volume; first += width * job->lanes) {
         size_t n = task->output_volume - first;
         if (n > width) {
@@ -265,15 +256,13 @@ static RedwoodStatus image_tiles(void *opaque, size_t lane, size_t worker) {
         }
         for (size_t c = 0; c < p->channels; ++c) {
             if ((c & 31) == 0 && task->context->is_cancelled(task->context->cancellation_context)) {
-                status = REDWOOD_CANCELLED;
-                goto done;
+                return REDWOOD_CANCELLED;
             }
             pack_image(task, c, first, n, packed + c * task->kernel_volume * n);
         }
         for (size_t output = 0; output < p->outputs; output += 128) {
             if (task->context->is_cancelled(task->context->cancellation_context)) {
-                status = REDWOOD_CANCELLED;
-                goto done;
+                return REDWOOD_CANCELLED;
             }
             size_t m = p->outputs - output < 128 ? p->outputs - output : 128;
             float *target = (float *)task->output + output * task->output_volume + first;
@@ -287,11 +276,7 @@ static RedwoodStatus image_tiles(void *opaque, size_t lane, size_t worker) {
             }
         }
     }
-done:
-    if (previous != 1) {
-        (void)blas->set_threading(previous);
-    }
-    return status;
+    return REDWOOD_OK;
 }
 
 // F(4,3) in planar layout for SGEMM. Bound the transformed images independently
@@ -310,16 +295,12 @@ static size_t image_tiles_count(const Parameters *p) {
 static bool image_winograd(const Parameters *p, size_t pixels) {
     return p->kernel[0] == 3 && p->channels >= 64 && p->channels % 4 == 0 &&
         p->outputs >= 64 && p->channels <= 512 && p->outputs <= 512 &&
-        p->input_shape[1] >= 16 && pixels >= 768 && pixels <= INT_MAX;
+        p->input_shape[1] >= 16 && pixels >= 768;
 }
 
 static RedwoodStatus transform_image(ImageJob *job);
 
 static RedwoodStatus convolve_image(const Task *task, float *scratch) {
-    const RedwoodBlas *blas = redwood_blas(task->context);
-    if (!blas->get_threading || !blas->set_threading) {
-        return REDWOOD_ERROR;
-    }
     ImageJob job = {.task = task, .weights = scratch};
     if (image_winograd(task->p, task->output_volume)) {
         return transform_image(&job);
@@ -337,11 +318,10 @@ static RedwoodStatus convolve_image(const Task *task, float *scratch) {
     job.lanes = lanes;
     RedwoodStatus status = lanes == 1 ? image_weights(&job, 0, 0) :
         pool->run(pool->context, lanes, image_weights, &job);
-    if (status == REDWOOD_OK) {
-        status = lanes == 1 ? image_tiles(&job, 0, 0) :
-            pool->run(pool->context, lanes, image_tiles, &job);
+    if (status != REDWOOD_OK) {
+        return status;
     }
-    return status;
+    return redwood_run_blas(task->context, lanes, image_tiles, &job);
 }
 #endif
 
@@ -452,8 +432,12 @@ static RedwoodStatus requirements(const void *parameters, size_t *inputs, size_t
         }
     }
 #endif
-    WinogradLayout layout;
-    if (winograd_layout(p, &layout)) {
+    // A smaller runtime image can become contiguous even when the bound is strided.
+    if (winograd_shape(p) && input_volume >= 64 && p->channel_stride >= 64 && p->output_channel_stride >= 64) {
+        WinogradLayout layout;
+        if (!winograd_layout(p, &layout)) {
+            return REDWOOD_ERROR;
+        }
         *scratch = layout.count * sizeof(float);
     }
     size_t lanes = tiled_lanes(p);
@@ -657,7 +641,8 @@ static RedwoodStatus winograd_products(void *opaque, size_t job, size_t worker) 
     for (size_t tile = first; tile < end; tile += 16) {
         const float *input = w->inputs + plane * l->input_channels * l->tile_capacity + tile / 16 * l->input_channels * 16;
         for (size_t output = 0; output < l->output_channels; output += 6) {
-            if (output % 48 == 0 && w->task->context->is_cancelled(w->task->context->cancellation_context)) {
+            if ((l->input_channels >= 512 || output % 48 == 0) &&
+                w->task->context->is_cancelled(w->task->context->cancellation_context)) {
                 return REDWOOD_CANCELLED;
             }
             const float *weight = w->weights + plane * l->output_channels * l->input_channels + output * l->input_channels;
@@ -790,18 +775,11 @@ static RedwoodStatus image_planes(void *opaque, size_t plane, size_t worker) {
         return REDWOOD_CANCELLED;
     }
     const RedwoodBlas *blas = redwood_blas(task->context);
-    unsigned previous = blas->get_threading();
-    if (previous != 1 && blas->set_threading(1) != 0) {
-        return REDWOOD_ERROR;
-    }
     size_t m = task->p->outputs, n = t->tiles, k = task->p->channels;
     blas->sgemm(101, 111, 111, (int)m, (int)n, (int)k, 1.0f,
                 job->weights + plane * plane_stride(m * k), (int)k,
                 t->inputs + plane * plane_stride(k * n), (int)n, 0.0f,
                 t->products + plane * plane_stride(m * n), (int)n);
-    if (previous != 1) {
-        (void)blas->set_threading(previous);
-    }
     return REDWOOD_OK;
 }
 
@@ -866,7 +844,7 @@ static RedwoodStatus transform_image(ImageJob *job) {
     for (t.first = 0; status == REDWOOD_OK && t.first < tiles; t.first += t.tiles) {
         t.tiles = tiles - t.first < IMAGE_TILES ? tiles - t.first : IMAGE_TILES;
         status = pool->run(pool->context, p->channels, image_inputs, &t);
-        if (status == REDWOOD_OK) status = pool->run(pool->context, 36, image_planes, &t);
+        if (status == REDWOOD_OK) status = redwood_run_blas(task->context, 36, image_planes, &t);
         if (status == REDWOOD_OK) status = pool->run(pool->context, p->outputs, image_outputs, &t);
     }
     return status;
@@ -1610,16 +1588,9 @@ REDWOOD_KERNEL RedwoodStatus redwood_neon_conv_nd_bias(void *const *outputs, con
     if (context->thread_pool->worker_count && task.output_contiguous && image_convolution(p) &&
         task.output_volume <= INT_MAX && scratch && (uintptr_t)scratch % sizeof(float) == 0 &&
         (uintptr_t)task.input % sizeof(float) == 0 && (uintptr_t)task.output % sizeof(float) == 0) {
-        RedwoodStatus status = convolve_image(&task, scratch);
-        if (status != REDWOOD_ERROR) {
-            return status;
-        }
+        return convolve_image(&task, scratch);
     }
 #endif
-    WinogradLayout layout;
-    if (winograd_layout(p, &layout)) {
-        return winograd(&task, scratch, &layout);
-    }
     task.spatial_contiguous = true;
     size_t spacing = 1;
     for (size_t axis = p->dimensions; axis-- > 0;) {
@@ -1627,6 +1598,13 @@ REDWOOD_KERNEL RedwoodStatus redwood_neon_conv_nd_bias(void *const *outputs, con
             task.spatial_contiguous = false;
         }
         spacing *= p->input_shape[axis];
+    }
+    WinogradLayout layout;
+    if (winograd_shape(p) && task.input_volume >= 64 && task.spatial_contiguous &&
+        p->channel_stride == task.input_volume && task.output_contiguous &&
+        ((uintptr_t)task.input | (uintptr_t)task.output | (uintptr_t)task.weight |
+         (uintptr_t)task.bias) % sizeof(float) == 0 && winograd_layout(p, &layout)) {
+        return winograd(&task, scratch, &layout);
     }
     if (p->dimensions == 2 && p->groups == p->channels && p->outputs == p->channels &&
         p->input_dtype == REDWOOD_FP32 && p->weight_dtype == REDWOOD_FP32 &&
@@ -1715,7 +1693,7 @@ REDWOOD_KERNEL const char *redwood_neon_conv_nd_bias_rdl(void) {
            "    if x.dtype not in ('fp16','bf16','fp32'):\n"
            "        raise ValueError('convolution requires floating input')\n"
            "    ws=w.strides or _contiguous_strides(w.shape)\n"
-           "    if _DTYPE_IDS[w.dtype]<_DTYPE_IDS['fp16'] or any(size!=_constant_expression(1) and stride!=expected for size,stride,expected in zip(w.shape,ws,_contiguous_strides(w.shape),strict=True)):\n"
+           "    if not _DTYPE_IDS['fp16'] <= _DTYPE_IDS[w.dtype] <= _DTYPE_IDS['mxfp4'] or any(size!=_constant_expression(1) and stride!=expected for size,stride,expected in zip(w.shape,ws,_contiguous_strides(w.shape),strict=True)):\n"
            "        raise ValueError('convolution requires contiguous floating or packed weights')\n"
            "    if _DTYPE_IDS[w.dtype]>=_DTYPE_IDS['row_int8'] and _storage_shape(w)!=(w.shape[0],_product(w.shape[1:])):\n"
            "        raise ValueError('convolution requires a complete packed weight tensor')\n"

@@ -593,7 +593,7 @@ REDWOOD_KERNEL RedwoodStatus redwood_metal_conv_nd_bias(
         layout.taps *= layout.window[d];
     }
     const RedwoodMetalBinding bindings[] = {
-        {inputs[0], 0}, {inputs[1], 0}, {outputs[0], 0}, {&layout, sizeof(layout)}, {inputs[2], 0}, {inputs[3], 0}
+        {inputs[0], 0}, {inputs[1], 0}, {outputs[0], 0}, {&layout, sizeof(layout)}, {inputs[2], 0}
     };
     if (layout.rank == 2 && layout.in_group == 1 && layout.out_group == 1 &&
         layout.channel_stride == 1 && layout.window[0] == 7 && layout.window[1] == 7 &&
@@ -625,6 +625,9 @@ REDWOOD_KERNEL RedwoodStatus redwood_metal_conv_nd_bias(
         };
         return REDWOOD_METAL_DISPATCH(context, redwood_metal_conv_nd_bias, "grouped", bindings, grouped);
     }
+    const RedwoodMetalBinding temporal_bindings[] = {
+        bindings[0], bindings[1], bindings[2], bindings[3], bindings[4], {inputs[3], 0}
+    };
     bool temporal = temporal_layout(p) && (p->post || layout.positions >= 8);
     bool interleaved = layout.rank == 1 && layout.stride[0] == 1 && layout.channel_stride == 1 &&
         layout.in_group % 8 == 0 && layout.out_group % 8 == 0 && !layout.channels_last &&
@@ -639,14 +642,14 @@ REDWOOD_KERNEL RedwoodStatus redwood_metal_conv_nd_bias(
             {32, 1, 1}
         };
         const char *entry = small ? "short_time" : "long_time";
-        return REDWOOD_METAL_DISPATCH(context, redwood_metal_conv_nd_bias, entry, bindings, grid);
+        return REDWOOD_METAL_DISPATCH(context, redwood_metal_conv_nd_bias, entry, temporal_bindings, grid);
     }
     if (temporal) {
         const RedwoodMetalGrid grid = {
             {((layout.positions + 63ULL) / 64) * 128, layout.out_group / 32, p->groups},
             {128, 1, 1}
         };
-        return REDWOOD_METAL_DISPATCH(context, redwood_metal_conv_nd_bias, "temporal", bindings, grid);
+        return REDWOOD_METAL_DISPATCH(context, redwood_metal_conv_nd_bias, "temporal", temporal_bindings, grid);
     }
     if (layout.out_group >= 16 && layout.in_group >= 8 && layout.positions >= 8) {
         const RedwoodMetalGrid grid = {
@@ -745,7 +748,11 @@ REDWOOD_KERNEL const char *redwood_metal_conv_nd_bias_rdl(void) {
            "        raise ValueError('convolution requires contiguous bias')\n"
            "    def axes(name, default):\n"
            "        value = c.attrs.get(name, default)\n"
-           "        return (value,) * n if isinstance(value, int) else value\n"
+           "        values = (value,) * n if isinstance(value, int) else value\n"
+           "        minimum = 0 if name in ('padding', 'output_padding') else 1\n"
+           "        if not isinstance(values, tuple) or len(values) != n or any(not isinstance(v, int) or v < minimum for v in values):\n"
+           "            raise ValueError('invalid convolution ' + name)\n"
+           "        return values\n"
            "    xs = x.strides or _contiguous_strides(x.shape)\n"
            "    post = 1 if 'slope' in c.inputs else 2 if 'residual' in c.inputs else 0\n"
            "    if post:\n"
@@ -792,7 +799,7 @@ REDWOOD_KERNEL const RedwoodParameterSchema *redwood_metal_conv_nd_bias_paramete
         {"channel_stride", "size_t", offsetof(Parameters, channel_stride), NULL},
         {"input_strides", "size_t", offsetof(Parameters, input_strides), "dimensions"},
     };
-    static const size_t inputs[] = {2, 2, 2, 2}, outputs[] = {2};
+    static const size_t inputs[] = {4, 4, 4, 4}, outputs[] = {4};
     static const RedwoodParameterSchema schema = {
         sizeof(Parameters), REDWOOD_ALIGNOF(Parameters), sizeof(fields) / sizeof(fields[0]), fields,
         4, 1, requirements, NULL, inputs, outputs, 1

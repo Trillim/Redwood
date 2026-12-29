@@ -74,11 +74,17 @@ SIMD static RedwoodStatus prepare(void *opaque, size_t row, size_t worker) {
         if (t->context->is_cancelled(t->context->cancellation_context)) return REDWOOD_CANCELLED;
         const float *x = input + k;
         Group *g = t->groups + row * (p->k / 64) + k / 64;
-        __m256 peak = _mm256_set1_ps(1e-5f);
+        // Compare magnitudes as bits so a later finite value cannot hide a NaN.
+        __m256i peak = _mm256_castps_si256(_mm256_set1_ps(1e-5f));
         for (int i = 0; i < 64; i += 8) {
-            peak = _mm256_max_ps(peak, _mm256_andnot_ps(_mm256_set1_ps(-0.0f), _mm256_loadu_ps(x + i)));
+            __m256i bits = _mm256_castps_si256(_mm256_loadu_ps(x + i));
+            peak = _mm256_max_epi32(peak, _mm256_and_si256(bits, _mm256_set1_epi32(INT32_MAX)));
         }
-        __m128 m = _mm_max_ps(_mm256_castps256_ps128(peak), _mm256_extractf128_ps(peak, 1));
+        __m256 largest = _mm256_castsi256_ps(peak);
+        if (_mm256_movemask_ps(_mm256_cmp_ps(largest, _mm256_set1_ps(INFINITY), _CMP_NLT_UQ))) {
+            return REDWOOD_ERROR;
+        }
+        __m128 m = _mm_max_ps(_mm256_castps256_ps128(largest), _mm256_extractf128_ps(largest, 1));
         m = _mm_max_ps(m, _mm_movehl_ps(m, m));
         float factor = 127.0f / _mm_cvtss_f32(_mm_max_ss(m, _mm_movehdup_ps(m)));
         g->inverse = 1.0f / factor;
@@ -110,11 +116,11 @@ SIMD static RedwoodStatus project(void *opaque, size_t tile, size_t worker) {
     size_t groups = p->k / 64;
     const Group *x = t->groups + row * groups;
     for (size_t col = first; col < end; ++col) {
-        if (t->context->is_cancelled(t->context->cancellation_context)) return REDWOOD_CANCELLED;
         size_t base = (expert * p->n + col) * groups;
         __m256 acc = _mm256_setzero_ps();
         float bias = 0;
         for (size_t i = 0; i < groups; ++i) {
+            if (!(i % 256) && t->context->is_cancelled(t->context->cancellation_context)) return REDWOOD_CANCELLED;
             size_t g = base + i;
             __m256i w = _mm256_loadu_si256((const __m256i *)(t->weight + g * 32));
             __m256i lo = _mm256_and_si256(w, _mm256_set1_epi8(15));

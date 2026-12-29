@@ -31,12 +31,12 @@ static RedwoodStatus pack(void *opaque, size_t tile, size_t worker) {
     const Parameters *p = t->p;
     size_t channels = p->channels;
     size_t pixels = 2 * p->cols * channels;
-    if (t->context->is_cancelled(t->context->cancellation_context)) {
-        return REDWOOD_CANCELLED;
-    }
     const float *src = t->input + (tile / p->cols * p->cols + tile) * 2 * channels;
     float *dst = t->output + tile * 4 * channels;
     for (size_t c = 0; c < channels; c += 8) {
+        if (!(c % 2048) && t->context->is_cancelled(t->context->cancellation_context)) {
+            return REDWOOD_CANCELLED;
+        }
         __m256 a = _mm256_loadu_ps(src + c);
         __m256 b = _mm256_loadu_ps(src + c + channels);
         __m256 d = _mm256_loadu_ps(src + c + pixels);
@@ -57,6 +57,7 @@ REDWOOD_KERNEL RedwoodStatus redwood_x86_reshape_patches_avx2(void *const *outpu
                                                               void *scratch, const void *parameters,
                                                               const RedwoodKernelContext *context) {
     (void)scratch;
+    if (context->is_cancelled(context->cancellation_context)) return REDWOOD_CANCELLED;
     Task t = {parameters, context, inputs[0], outputs[0]};
     const RedwoodThreadPool *pool = context->thread_pool;
     return pool->run(pool->context, t.p->rows * t.p->cols, pack, &t);

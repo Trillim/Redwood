@@ -96,7 +96,7 @@ REDWOOD_KERNEL const char *redwood_metal_l2_clip_bf16_rdl(void) {
            "        raise ValueError('expected a scalar FP32 limit and matching rows')\n"
            "    if x.dtype != 'bf16' or out.dtype != 'bf16' or not x.shape[-1].value:\n"
            "        raise ValueError('expected fixed-width BF16 rows')\n"
-           "    if x.strides and x.strides != _contiguous_strides(x.shape):\n"
+           "    if any(v.strides and v.strides != _contiguous_strides(v.shape) for v in (x, out)):\n"
            "        raise ValueError('expected contiguous rows')\n"
            "    scale = c.inputs.get('scale')\n"
            "    n = 0\n"

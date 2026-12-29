@@ -351,7 +351,7 @@ REDWOOD_KERNEL const RedwoodParameterSchema *redwood_metal_gated_relative_attent
         FIELD(queries), FIELD(length), FIELD(values), FIELD(heads), FIELD(kv), FIELD(window), FIELD(full)
     };
 #undef FIELD
-    static const size_t inputs[] = {2, 2, 2, 2, 2, 2}, outputs[] = {2};
+    static const size_t inputs[] = {2, 2, 2, 2, 2, 2}, outputs[] = {4};
     static const RedwoodParameterSchema schema = {
         sizeof(Parameters), REDWOOD_ALIGNOF(Parameters), sizeof(fields) / sizeof(fields[0]),
         fields, 6, 1, requirements, NULL, inputs, outputs, 16

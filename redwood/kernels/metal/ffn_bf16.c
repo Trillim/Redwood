@@ -387,7 +387,7 @@ REDWOOD_KERNEL const RedwoodParameterSchema *redwood_metal_ffn_bf16_parameters(v
         {"residual", "uint32_t", offsetof(Parameters, residual), NULL},
         {"biased", "uint32_t", offsetof(Parameters, biased), NULL}
     };
-    static const size_t inputs[] = {2, 2, 2, 2, 2, 2}, outputs[] = {2};
+    static const size_t inputs[] = {4, 4, 4, 4, 4, 4}, outputs[] = {4};
     static const RedwoodParameterSchema schema = {
         sizeof(Parameters), REDWOOD_ALIGNOF(Parameters), sizeof(fields) / sizeof(fields[0]),
         fields, 6, 1, requirements, NULL, inputs, outputs, 4

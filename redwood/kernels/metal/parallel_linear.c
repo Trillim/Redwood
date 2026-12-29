@@ -260,7 +260,7 @@ REDWOOD_KERNEL const RedwoodParameterSchema *redwood_metal_parallel_linear_param
         {"biases", "uint32_t", offsetof(Projections, biases), NULL},
         {"fp32", "uint32_t", offsetof(Projections, fp32), NULL}
     };
-    static const size_t inputs[] = {2, 2, 2, 2, 2, 2, 2}, outputs[] = {2, 2, 2};
+    static const size_t inputs[] = {4, 4, 4, 4, 4, 4, 4}, outputs[] = {4, 4, 4};
     static const RedwoodParameterSchema schema = {
         sizeof(Projections), REDWOOD_ALIGNOF(Projections), sizeof(fields) / sizeof(fields[0]),
         fields, 7, 3, requirements, NULL, inputs, outputs, 1

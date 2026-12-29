@@ -272,6 +272,9 @@ static RedwoodStatus attend_sparse(void *data, size_t lane, size_t worker) {
             }
             if (!pass) {
                 for (size_t head = 0; head < p->heads; ++head) {
+                    if (cancelled(task)) {
+                        return REDWOOD_CANCELLED;
+                    }
                     normalize(scores + head * length, mask, scale, length, NULL);
                 }
             }
@@ -525,14 +528,14 @@ REDWOOD_KERNEL const char *redwood_neon_block_attention_rdl(void) {
            "def bind(ctx):\n"
            "    q, k, v, scores = (ctx.inputs[name] for name in ('q', 'k', 'v', 'scores'))\n"
            "    block, keep = ctx.attrs['block'], ctx.attrs['keep']\n"
-           "    if any(x.dtype != 'fp32' for x in (q, k, v, scores)):\n"
-           "        raise ValueError('expected FP32 attention inputs')\n"
-           "    if any(x.strides and x.strides != _contiguous_strides(x.shape) for x in (k, v, scores)):\n"
-           "        raise ValueError('expected contiguous KV tensors and block scores')\n"
+           "    if any(x.dtype != 'fp32' for x in (q, k, v, scores, ctx.outputs[0])):\n"
+           "        raise ValueError('expected FP32 attention tensors')\n"
+           "    if any(x.strides and x.strides != _contiguous_strides(x.shape) for x in (k, v, scores, ctx.outputs[0])):\n"
+           "        raise ValueError('expected contiguous KV tensors, block scores and output')\n"
            "    if (len(q.shape) != 3 or len(k.shape) != 3 or len(scores.shape) != 2 or\n"
            "        k.shape[1:] != v.shape[1:] or q.shape[2] != k.shape[2] or\n"
            "        q.shape[2].value not in (64, 128, 256) or block != 4 or not 1 <= keep <= 2048 or\n"
-           "        k.maximum_shape[0] > 131072 or q.maximum_shape[0] > 131072):\n"
+           "        any(x.maximum_shape[0] is None or x.maximum_shape[0] > 131072 for x in (q, k))):\n"
            "        raise ValueError('expected four-token blocks and equal head widths')\n"
            "    strides = q.strides or _contiguous_strides(q.shape)\n"
            "    return dict(q_token=strides[0], q_head=strides[1], q_channel=strides[2], queries=q.shape[0], length=k.shape[0], heads=q.shape[1], kv_heads=k.shape[1],\n"

@@ -167,6 +167,8 @@ REDWOOD_KERNEL const char *redwood_metal_residual_conv_bf16_rdl(void) {
            "    output = 'fp32' if mode in (1, 2) else 'bf16'\n"
            "    if len(x.shape) != 2 or result.dtype != output or tail.dtype != 'bf16':\n"
            "        raise ValueError('expected token rows and matching history')\n"
+           "    if any(t.strides and t.strides != _contiguous_strides(t.shape) for t in c.outputs):\n"
+           "        raise ValueError('requires contiguous outputs')\n"
            "    channels = x.shape[1].value\n"
            "    if not channels or tuple(d.value for d in previous.shape) != (channels, 3):\n"
            "        raise ValueError('expected three history values per channel')\n"
@@ -192,7 +194,7 @@ REDWOOD_KERNEL const RedwoodParameterSchema *redwood_metal_residual_conv_bf16_pa
         {"dim", "uint32_t", offsetof(Parameters, dim), NULL},
         {"mode", "uint32_t", offsetof(Parameters, mode), NULL},
     };
-    static const size_t inputs[] = {2, 2, 2, 2}, outputs[] = {2, 2};
+    static const size_t inputs[] = {2, 2, 2, 4}, outputs[] = {4, 2};
     static const RedwoodParameterSchema schema = {
         sizeof(Parameters), REDWOOD_ALIGNOF(Parameters), 4, fields, 4, 2,
         requirements, can_alias, inputs, outputs, 1

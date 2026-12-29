@@ -63,6 +63,7 @@ kernel void prepare_groups(
     bool invalid = false;
     for (uint j = pos.x; j < width; j += workers.x) {
         float4 v = activation(input, row + j, p.input_dtype);
+        invalid |= any((as_type<uint4>(v) & 0x7f800000u) == 0x7f800000u);
         float4 m = abs(v);
         float peak = max(max(m.x, m.y), max(m.z, m.w));
         peak = max(peak, simd_shuffle_xor(peak, 1));
@@ -120,7 +121,8 @@ kernel void prepare(
     if (peak > 0 && peak <= 0x1p40f && index < 256) {
         float signed_peak = load_value(input, base + first - lane + index, p.input_dtype);
         inverse = refined_divide(-127.0f, signed_peak);
-        scale = refined_divide(1.0f, inverse);
+        if ((as_type<uint>(inverse) & 0x7f800000u) == 0x7f800000u) inverse = 0;
+        else scale = refined_divide(1.0f, inverse);
     }
     for (uint j = 0; j < 8; ++j) {
         x[first + j * 32] = inverse == 0 ? values[j] : rint(values[j] * inverse) * scale;
@@ -533,10 +535,14 @@ REDWOOD_KERNEL RedwoodStatus redwood_metal_packed_grouped_linear(
             ? (RedwoodMetalGrid){{p->outputs * 32, layout.rows, 1}, {p->outputs >= 8192 ? 512 : 256, 1, 1}}
             : (RedwoodMetalGrid){{(p->outputs + columns - 1) / columns * 128,
                                   (layout.rows + tile - 1) / tile, 1}, {128, 1, 1}};
-        status = REDWOOD_METAL_DISPATCH(
-            context, redwood_metal_packed_grouped_linear, entry,
-            projection, grid
-        );
+        if (vector) {
+            const RedwoodMetalBinding bindings[] = {
+                projection[0], projection[1], projection[2], projection[3], projection[4]
+            };
+            status = REDWOOD_METAL_DISPATCH(context, redwood_metal_packed_grouped_linear, entry, bindings, grid);
+        } else {
+            status = REDWOOD_METAL_DISPATCH(context, redwood_metal_packed_grouped_linear, entry, projection, grid);
+        }
         if (status != REDWOOD_OK) return status;
     }
     return REDWOOD_OK;
@@ -563,8 +569,10 @@ REDWOOD_KERNEL const char *redwood_metal_packed_grouped_linear_rdl(void) {
            "        raise ValueError('requires floating activations and output')\n"
            "    if weight.dtype not in {'grp_int4', 'grp_int5', 'dubgrp_int6', 'grp_int8', 'row_int8', 'mxfp4'}:\n"
            "        raise ValueError('requires packed projection weights')\n"
-           "    if any(v.strides and v.strides != _contiguous_strides(v.shape) for v in c.inputs.values()):\n"
-           "        raise ValueError('requires contiguous inputs')\n"
+           "    if any(v.strides and v.strides != _contiguous_strides(v.shape) for v in (*c.inputs.values(), *c.outputs)):\n"
+           "        raise ValueError('requires contiguous tensors')\n"
+           "    if not x.shape or len(weight.shape) != 2 or weight.shape[1] != x.shape[-1]:\n"
+           "        raise ValueError('requires compatible projection dimensions')\n"
            "    if _storage_shape(weight) != weight.shape:\n"
            "        raise ValueError('requires a complete packed matrix')\n"
            "    p = _linear(c)\n"
@@ -598,7 +606,7 @@ REDWOOD_KERNEL const RedwoodParameterSchema *redwood_metal_packed_grouped_linear
         {"bias_dtype", "uint32_t", offsetof(Parameters, bias_dtype), NULL},
         {"gated", "uint32_t", offsetof(Parameters, gated), NULL}
     };
-    static const size_t inputs[] = {2, 1, 2}, outputs[] = {2};
+    static const size_t inputs[] = {4, 1, 4}, outputs[] = {4};
     static const RedwoodParameterSchema schema = {
         sizeof(Parameters), REDWOOD_ALIGNOF(Parameters), 8, fields,
         3, 1, requirements, NULL, inputs, outputs, 16

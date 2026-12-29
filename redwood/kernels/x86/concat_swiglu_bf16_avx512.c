@@ -122,7 +122,7 @@ REDWOOD_KERNEL const char *redwood_x86_concat_swiglu_bf16_avx512_rdl(void) {
            "pattern_variants = {plain: ('projected', 'projected')}\n"
            "def bind(c):\n"
            "    p = c.inputs['projected']\n"
-           "    for v in c.inputs.values():\n"
+           "    for v in (*c.inputs.values(), *c.outputs):\n"
            "        if (\n"
            "            len(v.shape) != 2\n"
            "            or not v.shape[1].value\n"

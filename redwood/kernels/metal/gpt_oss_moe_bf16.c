@@ -42,6 +42,7 @@ static inline float refined_divide(float a, float b) {
 
 // Retain the scalar grouped projection's signed INT8 rounding and FP16 step.
 static inline float2 quantize(float value) {
+    if (simd_any((as_type<uint>(value) & 0x7fffffffu) >= 0x7f800000u)) return float2(value, 1.0f);
     float step = refined_divide(simd_max(abs(value)), 127.0f);
     float scale = float(half(step));
     if (scale == 0.0f || step > 65504.0f) return float2(value, 1.0f);
@@ -94,6 +95,10 @@ kernel void logits(
     if (lane == 0) values[token * p.experts + expert] = rounded(rounded(sum) + bf16(bias[expert]));
 }
 
+static inline bool nan_logit(float x) {
+    return (as_type<uint>(x) & 0x7fffffffu) > 0x7f800000u;
+}
+
 kernel void choose(
     device Route *selected [[buffer(0)]],
     device const float *values [[buffer(1)]],
@@ -103,31 +108,47 @@ kernel void choose(
 ) {
     auto logits = values + token * p.experts;
     selected += token * p.routes;
-    float maximum = 0, mass = 0;
-    float score = 0;
-    uint id = 0, taken = 0;
+    float maximum = -INFINITY, mass = 0, score = 0;
+    uint id = 0, taken = 0, nan = 0;
+    for (uint e = lane; e < p.experts; e += 32) {
+        if (nan_logit(logits[e])) nan |= 1u << (e / 32);
+    }
+    bool ordered = !simd_any(nan != 0);
     for (uint r = 0; r < p.routes; ++r) {
+        // Argmax resets at each NaN. Rank its suffix before the NaN itself.
+        uint lower = 0;
+        if (!ordered) {
+            uint mask = nan & ~taken;
+            lower = simd_max(mask ? lane + 32 * (31 - clz(mask)) + 1 : 0u);
+        }
         uint index = p.experts;
         float best = -INFINITY;
         for (uint e = lane; e < p.experts; e += 32) {
-            if (!(taken & (1u << (e / 32))) && (index == p.experts || logits[e] > best)) {
+            if (e >= lower && !(taken & (1u << (e / 32))) && (index == p.experts || logits[e] > best)) {
                 best = logits[e];
                 index = e;
             }
         }
         float top = simd_max(best);
         uint expert = simd_min(best == top ? index : p.experts);
-        if (expert == p.experts) expert = simd_min(index);
+        if (expert == p.experts) {
+            expert = lower ? lower - 1 : simd_min(index);
+            top = logits[expert];
+        }
         if (lane == expert % 32) taken |= 1u << (expert / 32);
-        if (r == 0) maximum = top;
-        float weight = rounded(exp(rounded(top - maximum)));
-        mass += weight;
+        if (!r || (!ordered && (nan_logit(maximum) || nan_logit(top) || top > maximum))) {
+            maximum = top;
+        }
         if (lane == r) {
             id = expert;
-            score = weight;
+            score = top;
         }
     }
-    if (lane < p.routes) selected[lane] = {id, rounded(precise::divide(score, rounded(mass)))};
+    if (as_type<uint>(maximum) == 0xff800000u) maximum = 0;
+    score = rounded(exp(rounded(score - maximum)));
+    for (uint r = 0; r < p.routes; ++r) mass += simd_shuffle(score, r);
+    float denominator = rounded(mass);
+    if (lane < p.routes) selected[lane] = {id, rounded(precise::divide(score, denominator > 0 ? denominator : 1))};
 }
 
 // Each token selects an expert at most once. Compact the expert's slots into
@@ -668,7 +689,7 @@ REDWOOD_KERNEL const char *redwood_metal_gpt_oss_moe_bf16_rdl(void) {
            "    if hidden.value is None or doubled.value != 2 * hidden.value or x.shape[-1] != width:\n"
            "        raise ValueError('incompatible expert projection widths')\n"
            "    out = c.outputs[0]\n"
-           "    if len(out.shape) != 2 or out.shape[-1] != width or out.dtype != ('bf16' if residual is not None else 'fp32'):\n"
+           "    if out.shape != x.shape or out.dtype != ('bf16' if residual is not None else 'fp32'):\n"
            "        raise ValueError('incompatible MoE output')\n"
            "    if out.strides and out.strides != _contiguous_strides(out.shape):\n"
            "        raise ValueError('expected contiguous output rows')\n"

@@ -94,7 +94,7 @@ static RedwoodStatus requirements(
     const Parameters *p = parameters;
     if (!p->width || p->width > UINT32_MAX || p->rows > UINT32_MAX ||
         p->rows > SIZE_MAX / sizeof(float) / p->width ||
-        !isfinite(p->eps) || p->eps < 0.0f ||
+        !isfinite(p->eps) || p->eps < 0.0f || !isfinite(p->weight_offset) ||
         !redwood_float(p->input_dtype) || !redwood_float(p->weight_dtype) ||
         !redwood_float(p->cast_dtype) || p->sigmoid > 1 ||
         !redwood_float(p->norm_dtype) || !redwood_float(p->gate_dtype)) {
@@ -157,9 +157,9 @@ REDWOOD_KERNEL const char *redwood_metal_rmsnorm_silu_rdl(void) {
            "        raise ValueError('gated RMSNorm requires matching rows and a channel vector')\n"
            "    if dtype not in ('fp16', 'bf16', 'fp32') or c.outputs[0].dtype != 'fp32':\n"
            "        raise ValueError('gated RMSNorm requires a floating norm and FP32 output')\n"
-           "    for t in (x, w, g):\n"
+           "    for t in (x, w, g, *c.outputs):\n"
            "        if t.dtype not in ('fp16', 'bf16', 'fp32') or (t.strides and t.strides != _contiguous_strides(t.shape)):\n"
-           "            raise ValueError('gated RMSNorm requires contiguous floating inputs')\n"
+           "            raise ValueError('gated RMSNorm requires contiguous floating tensors')\n"
            "    return dict(rows=_product(x.shape[:-1]), width=x.shape[-1], input_dtype=_DTYPE_IDS[x.dtype],\n"
            "                cast_dtype=_DTYPE_IDS[dtype if cast else 'fp32'],\n"
            "                weight_dtype=_DTYPE_IDS[w.dtype], norm_dtype=_DTYPE_IDS[dtype], gate_dtype=_DTYPE_IDS[g.dtype],\n"
@@ -202,7 +202,7 @@ REDWOOD_KERNEL const RedwoodParameterSchema *redwood_metal_rmsnorm_silu_paramete
         {"eps", "float", offsetof(Parameters, eps), NULL},
         {"weight_offset", "float", offsetof(Parameters, weight_offset), NULL}
     };
-    static const size_t inputs[] = {2, 2, 2}, outputs[] = {4};
+    static const size_t inputs[] = {4, 4, 4}, outputs[] = {4};
     static const RedwoodParameterSchema schema = {
         sizeof(Parameters), REDWOOD_ALIGNOF(Parameters), sizeof(fields) / sizeof(fields[0]),
         fields, 3, 1, requirements, can_alias, inputs, outputs, 1

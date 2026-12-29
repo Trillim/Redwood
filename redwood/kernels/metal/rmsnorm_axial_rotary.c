@@ -135,7 +135,7 @@ REDWOOD_KERNEL const char *redwood_metal_rmsnorm_axial_rotary_rdl(void) {
            "        or pos.shape[1].value != 4\n"
            "    ):\n"
            "        raise ValueError('expected BF16 normalization and four rotary coordinates')\n"
-           "    if pos.maximum_shape[0] > 65536 or c.outputs[0].maximum_shape[0] > 65536:\n"
+           "    if any(n is None or n > 65536 for n in (pos.maximum_shape[0], c.outputs[0].maximum_shape[0])):\n"
            "        raise ValueError('sequence exceeds index range')\n"
            "    prefix = 0\n"
            "    if 'text' in c.inputs:\n"
@@ -149,7 +149,7 @@ REDWOOD_KERNEL const char *redwood_metal_rmsnorm_axial_rotary_rdl(void) {
            "        ):\n"
            "            raise ValueError('expected a nonempty prefix with matching heads')\n"
            "        prefix = text.shape[0]\n"
-           "    for z in c.inputs.values():\n"
+           "    for z in (*c.inputs.values(), *c.outputs):\n"
            "        if z.strides and z.strides != _contiguous_strides(z.shape):\n"
            "            raise ValueError('expected contiguous tensors')\n"
            "    return dict(rows=c.outputs[0].shape[0], heads=x.shape[1], prefix=prefix, positions=pos.shape[0], eps=float(c.attrs['eps']))\n";

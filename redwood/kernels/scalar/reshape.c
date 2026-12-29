@@ -399,7 +399,8 @@ static inline RedwoodStatus redwood_cast_task(void *opaque, size_t tile, size_t 
             size_t count = width - i % width;
             if (count > end - i) count = end - i;
             size_t source = p->source_offset + redwood_offset(i, p->rank, p->shape, p->strides);
-            memcpy((float *)task->output + i, (const float *)task->input + source, count * sizeof(float));
+            memcpy((uint8_t *)task->output + i * sizeof(float),
+                   (const uint8_t *)task->input + source * sizeof(float), count * sizeof(float));
             i += count;
         }
         return REDWOOD_OK;
@@ -587,7 +588,12 @@ REDWOOD_KERNEL RedwoodStatus redwood_scalar_reshape(
 
 REDWOOD_KERNEL const char *redwood_scalar_reshape_rdl(void) {
     return "from redwood.rdl import *\n"
-           "from redwood.compiler.kernels.bindings import _cast as bind\n"
+           "from redwood.compiler.kernels.bindings import _cast, _contiguous_strides\n"
+           "def bind(c):\n"
+           "    y = c.outputs[0]\n"
+           "    if y.strides and y.strides != _contiguous_strides(y.shape):\n"
+           "        raise ValueError('requires contiguous output')\n"
+           "    return _cast(c)\n"
            "physical_inputs = ('x',)\n"
            "def pattern(x: Tensor, *, shape) -> tuple[Tensor, ...]:\n"
            "    return (Reshape(x, shape),)\n";

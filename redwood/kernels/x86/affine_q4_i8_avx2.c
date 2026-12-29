@@ -66,6 +66,7 @@ SIMD static RedwoodStatus prepare(void *opaque, size_t row, size_t worker) {
         __m128i halves = _mm_max_epu16(_mm256_castsi256_si128(peak), _mm256_extracti128_si256(peak, 1));
         __m128i diff = _mm_sub_epi16(_mm_set1_epi16(0x7fff), halves);
         uint16_t maximum = 0x7fff - _mm_extract_epi16(_mm_minpos_epu16(diff), 0);
+        if (maximum >= 0x7f80) return REDWOOD_ERROR;
         float multiplier = 127.0f / fmaxf(1e-5f, redwood_bf16(maximum));
         a->inverse = 1.0f / multiplier;
         __m256 factor = _mm256_set1_ps(multiplier);

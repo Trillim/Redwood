@@ -17,41 +17,53 @@ static inline float read_activation(device const uchar *x, uint i, uint bf) {
     return reinterpret_cast<device const float *>(x)[i];
 }
 
-// Q6 uses a signed scale for a 256-value block. On ties the first maximum determines its sign.
+// One invalid group disables activation rounding for the entire row.
 template<bool q6>
 kernel void prepare(
     device const uchar *input [[buffer(0)]], device float *output [[buffer(1)]],
-    constant Projection &p [[buffer(2)]], uint i [[thread_position_in_grid]],
-    uint lane [[thread_index_in_simdgroup]]
+    constant Projection &p [[buffer(2)]], uint tid [[thread_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]], uint threads [[threads_per_threadgroup]]
 ) {
-    if (!q6) {
-        float x = read_activation(input, i, p.input_bf16);
-        float step = refined_divide(simd_max(abs(x)), 127.0f);
-        float scale = float(half(step));
-        if (scale && step <= 65504.0f) x = rint(x * refined_divide(1.0f, step)) * scale;
-        output[i] = x;
-        return;
+    constexpr uint count = q6 ? 8 : 1;
+    bool invalid = false;
+    for (uint i = tid; i < p.width / count; i += threads) {
+        uint start = i / 32 * (32 * count) + lane;
+        float values[count], peak = 0;
+        for (uint j = 0; j < count; ++j) {
+            float x = read_activation(input, start + j * 32, p.input_bf16);
+            invalid |= (as_type<uint>(x) & 0x7fffffffu) >= 0x7f800000u;
+            values[j] = x;
+            peak = max(peak, abs(x));
+        }
+        peak = simd_max(peak);
+        float scale = 0, inv = 0;
+        if (peak) {
+            if (q6) {
+                // Flipping the sign of both codes and scale preserves the product.
+                inv = refined_divide(-127.0f, peak);
+                invalid |= peak > 0x1p40f || !inv || (as_type<uint>(inv) & 0x7fffffffu) >= 0x7f800000u;
+                scale = refined_divide(1.0f, inv);
+            } else {
+                float step = refined_divide(peak, 127.0f);
+                scale = float(half(step));
+                invalid |= !scale || step > 65504.0f;
+                inv = refined_divide(1.0f, step);
+            }
+        }
+        for (uint j = 0; j < count; ++j) output[start + j * 32] = rint(values[j] * inv) * scale;
     }
-    uint start = i / 32 * 256;
-    float values[8], peak = 0.0f;
-    for (uint j = 0; j < 8; ++j) {
-        values[j] = read_activation(input, start + j * 32 + lane, p.input_bf16);
-        peak = max(peak, abs(values[j]));
-    }
-    peak = simd_max(peak);
-    uint index = 256;
-    for (uint j = 0; j < 8; ++j) {
-        if (abs(values[j]) == peak) index = min(index, j * 32 + lane);
-    }
-    index = simd_min(index);
-    float inv = 0.0f, scale = 0.0f;
-    if (peak > 0.0f && peak <= 0x1p40f && index < 256) {
-        float signed_peak = read_activation(input, start + index, p.input_bf16);
-        inv = refined_divide(-127.0f, signed_peak);
-        if (isfinite(inv) && inv) scale = refined_divide(1.0f, inv);
-    }
-    for (uint j = 0; j < 8; ++j) {
-        output[start + j * 32 + lane] = scale ? rint(values[j] * inv) * scale : values[j];
+    threadgroup bool failed[32];
+    bool bad = simd_any(invalid);
+    if (!lane) failed[tid / 32] = bad;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (simd_any(lane < threads / 32 && failed[lane])) {
+        for (uint i = tid; i < p.width / count; i += threads) {
+            uint start = i / 32 * (32 * count) + lane;
+            for (uint j = 0; j < count; ++j) {
+                uint index = start + j * 32;
+                output[index] = read_activation(input, index, p.input_bf16);
+            }
+        }
     }
 }
 
@@ -236,7 +248,9 @@ REDWOOD_KERNEL RedwoodStatus redwood_metal_ffn_packed(
                 {source, 0}, {x, 0}, {&layout, sizeof(layout)}
             };
             bool q6 = type == REDWOOD_DUBGRP_INT6;
-            RedwoodMetalGrid grid = {{q6 ? width / 8 : width, 1, 1}, {256, 1, 1}};
+            size_t threads = q6 ? width / 8 : width;
+            if (threads > 1024) threads = 1024;
+            RedwoodMetalGrid grid = {{threads, 1, 1}, {threads, 1, 1}};
             RedwoodStatus status = REDWOOD_METAL_DISPATCH(
                 context, redwood_metal_ffn_packed, q6 ? "prepare256" : "prepare32", activation, grid
             );
@@ -293,7 +307,8 @@ REDWOOD_KERNEL const char *redwood_metal_ffn_packed_rdl(void) {
            "    if any(v.strides and v.strides != _contiguous_strides(v.shape) for v in (*c.inputs.values(), y)):\n"
            "        raise ValueError('requires contiguous FFN operands')\n"
            "    hidden, width = up.shape\n"
-           "    if gate.shape != up.shape or down.shape[1] != hidden or x.shape[-1] != width:\n"
+           "    if (gate.shape != up.shape or down.shape[1] != hidden or x.shape[-1] != width or\n"
+           "        y.shape != x.shape[:-1] + down.shape[:1]):\n"
            "        raise ValueError('incompatible FFN dimensions')\n"
            "    for w, d in ((up, width), (down, hidden)):\n"
            "        group = 256 if w.dtype == 'dubgrp_int6' else 32\n"
@@ -315,7 +330,7 @@ REDWOOD_KERNEL const RedwoodParameterSchema *redwood_metal_ffn_packed_parameters
         {"output_dtype", "uint32_t", offsetof(Parameters, output_dtype), NULL},
         {"residual", "uint32_t", offsetof(Parameters, residual), NULL}
     };
-    static const size_t inputs[] = {2, 2, 2, 2, 2}, outputs[] = {2};
+    static const size_t inputs[] = {4, 2, 2, 2, 2}, outputs[] = {4};
     static const RedwoodParameterSchema schema = {
         sizeof(Parameters), REDWOOD_ALIGNOF(Parameters), 8, fields,
         5, 1, requirements, NULL, inputs, outputs, 16

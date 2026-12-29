@@ -260,7 +260,7 @@ REDWOOD_KERNEL const char *redwood_x86_auto_grouped_ternary_avx512_vnni_rdl(void
            "    x, weight, output = context.inputs['x'], context.inputs['weight'], context.outputs[0]\n"
            "    if weight.dtype != 'grp_ternary' or x.dtype not in {'fp16', 'bf16', 'fp32'} or output.dtype not in {'fp16', 'bf16', 'fp32'}:\n"
            "        raise ValueError('requires grouped ternary weights and floating activations')\n"
-           "    for tensor in (x, weight):\n"
+           "    for tensor in (x, weight, output):\n"
            "        if (tensor.strides or _contiguous_strides(tensor.shape)) != _contiguous_strides(tensor.shape):\n"
            "            raise ValueError('requires contiguous operands')\n"
            "    if _storage_shape(weight) != weight.shape:\n"

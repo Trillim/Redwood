@@ -207,8 +207,8 @@ REDWOOD_KERNEL const char *redwood_neon_causal_conv_rdl(void) {
            "    for v in (w, previous, c.inputs.get('bias', w)):\n"
            "        if v.dtype != 'fp32' or (v.strides and v.strides != _contiguous_strides(v.shape)):\n"
            "            raise ValueError('expected contiguous FP32 weights and history')\n"
-           "    if any(v.dtype != 'fp32' for v in c.outputs):\n"
-           "        raise ValueError('expected FP32 outputs')\n"
+           "    if any(v.dtype != 'fp32' or v.strides and v.strides != _contiguous_strides(v.shape) for v in c.outputs):\n"
+           "        raise ValueError('expected contiguous FP32 outputs')\n"
            "    return dict(tokens=x.shape[0], channels=groups, taps=taps, token_stride=xs[0], biased=int('bias' in c.inputs))\n";
 }
 

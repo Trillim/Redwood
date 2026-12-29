@@ -145,7 +145,7 @@ REDWOOD_KERNEL const char *redwood_metal_gated_message_rdl(void) {
            "        raise ValueError('expected FP32 residuals')\n"
            "    if any(t.dtype != 'bf16' for t in (h, f, g)):\n"
            "        raise ValueError('expected BF16 projections')\n"
-           "    if any(t.strides and t.strides != _contiguous_strides(t.shape) for t in c.inputs.values()):\n"
+           "    if any(t.strides and t.strides != _contiguous_strides(t.shape) for t in (*c.inputs.values(), *c.outputs)):\n"
            "        raise ValueError('expected contiguous matrices')\n"
            "    return dict(rows=x.shape[0], width=x.shape[1], rank=h.shape[1])\n";
 }

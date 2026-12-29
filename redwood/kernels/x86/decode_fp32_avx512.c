@@ -58,6 +58,7 @@ REDWOOD_KERNEL RedwoodStatus redwood_x86_decode_fp32_avx512(
     const void *parameters, const RedwoodKernelContext *context
 ) {
     (void)scratch;
+    if (context->is_cancelled(context->cancellation_context)) return REDWOOD_CANCELLED;
     const Parameters *p = parameters;
     size_t sizes[2], bytes, workspace;
     RedwoodStatus status = requirements(p, sizes, &bytes, &workspace);
@@ -76,6 +77,8 @@ REDWOOD_KERNEL const char *redwood_x86_decode_fp32_avx512_rdl(void) {
            "    x, w, y = context.inputs['x'], context.inputs['weight'], context.outputs[0]\n"
            "    if any(t.dtype != 'fp32' for t in (x, w, y)):\n"
            "        raise ValueError('requires FP32 activations, weights and output')\n"
+           "    if y.strides and y.strides != _contiguous_strides(y.shape):\n"
+           "        raise ValueError('requires contiguous output')\n"
            "    for t in (x, w):\n"
            "        if (t.strides or _contiguous_strides(t.shape)) != _contiguous_strides(t.shape) or _storage_shape(t) != t.shape:\n"
            "            raise ValueError('requires contiguous complete operands')\n"

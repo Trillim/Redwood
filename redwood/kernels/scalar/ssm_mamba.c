@@ -49,11 +49,14 @@ static RedwoodStatus scan(void *opaque, size_t tile, size_t worker) {
     const size_t first = tile * TILE;
     const size_t end = p->channels - first < TILE ? p->channels : first + TILE;
     const size_t width = p->width;
+    if (s->context->is_cancelled(s->context->cancellation_context)) {
+        return REDWOOD_CANCELLED;
+    }
     if (s->state != s->initial) {
         memcpy(s->state + first * width, s->initial + first * width, (end - first) * width * sizeof(float));
     }
     for (size_t t = 0; t < p->tokens; ++t) {
-        if (s->context->is_cancelled(s->context->cancellation_context)) return REDWOOD_CANCELLED;
+        if (t && s->context->is_cancelled(s->context->cancellation_context)) return REDWOOD_CANCELLED;
         const float *b = s->b + t * p->b_stride;
         const float *c = s->c + t * p->c_stride;
         for (size_t d = first; d < end; ++d) {
@@ -77,6 +80,9 @@ REDWOOD_KERNEL RedwoodStatus redwood_scalar_ssm_mamba(
     const void *parameters, const RedwoodKernelContext *context
 ) {
     (void)scratch;
+    if (context->is_cancelled(context->cancellation_context)) {
+        return REDWOOD_CANCELLED;
+    }
     const Parameters *p = parameters;
     *(int64_t *)outputs[0] = (int64_t)p->tokens;
     Scan task = {p, context, inputs[0], inputs[1], inputs[2], inputs[3], inputs[4], inputs[5],

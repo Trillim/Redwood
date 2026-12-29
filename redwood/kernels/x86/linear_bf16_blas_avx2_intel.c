@@ -461,6 +461,8 @@ REDWOOD_KERNEL const char *redwood_x86_linear_bf16_blas_avx2_intel_rdl(void) {
            "    x, w, y = context.inputs['x'], context.inputs['weight'], context.outputs[0]\n"
            "    if any(t.dtype != 'bf16' for t in (x, w, y)):\n"
            "        raise ValueError('requires BF16 activations, weights and output')\n"
+           "    if y.strides and y.strides != _contiguous_strides(y.shape):\n"
+           "        raise ValueError('requires contiguous output')\n"
            "    for t in (x, w):\n"
            "        if (t.strides or _contiguous_strides(t.shape)) != _contiguous_strides(t.shape) or _storage_shape(t) != t.shape:\n"
            "            raise ValueError('requires contiguous complete operands')\n"
@@ -485,7 +487,7 @@ REDWOOD_KERNEL const RedwoodParameterSchema *redwood_x86_linear_bf16_blas_avx2_i
 REDWOOD_KERNEL const RedwoodCapabilities *redwood_x86_linear_bf16_blas_avx2_intel_capabilities(void) {
     static const RedwoodCapabilities caps = {
         REDWOOD_KERNEL_ABI_VERSION,
-        REDWOOD_CAP_X86_AVX2 | REDWOOD_CAP_X86_FMA | REDWOOD_CAP_X86_INTEL | REDWOOD_CAP_PLATFORM_BLAS
+        REDWOOD_CAP_X86_AVX2 | REDWOOD_CAP_X86_FMA | REDWOOD_CAP_X86_INTEL | REDWOOD_CAP_PLATFORM_BLAS | REDWOOD_CAP_LIBM
     };
     return &caps;
 }

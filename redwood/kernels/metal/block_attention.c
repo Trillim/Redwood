@@ -243,7 +243,7 @@ REDWOOD_METAL_LIBRARY(redwood_metal_block_attention);
 static RedwoodStatus requirements(const void *parameters, size_t *inputs, size_t *outputs, size_t *scratch) {
     const Parameters *p = parameters;
     if (!p->kv_heads || !p->heads || p->heads > 1024 || p->heads % p->kv_heads ||
-        !p->keep || p->keep > 2048 || p->shift > 8 || p->queries > p->length ||
+        !p->keep || p->keep > 2048 || p->kv_half > 1 || p->shift > 8 || p->queries > p->length ||
         p->length > (32768u << p->shift) || p->blocks != (p->length + (1u << p->shift) - 1) >> p->shift ||
         (size_t)p->queries * (p->keep + 1) > UINT32_MAX ||
         p->queries != p->rows || p->values != p->length || p->length > UINT32_MAX / p->heads / 256 ||
@@ -267,7 +267,7 @@ REDWOOD_KERNEL RedwoodStatus redwood_metal_block_attention(
     const Parameters *p = parameters;
     if (!p->queries) return REDWOOD_OK;
     const RedwoodMetalBinding pick[] = {{inputs[3], 0}, {scratch, 0}, {p, sizeof(*p)}};
-    const RedwoodMetalGrid rows = {{p->queries * 512, 1, 1}, {512, 1, 1}};
+    const RedwoodMetalGrid rows = {{p->queries * 512ULL, 1, 1}, {512, 1, 1}};
     const char *selector = p->blocks <= 8192 ? "select_short" : "select_long";
     RedwoodStatus status = REDWOOD_METAL_DISPATCH(context, redwood_metal_block_attention, selector, pick, rows);
     if (status != REDWOOD_OK) return status;
@@ -323,12 +323,12 @@ REDWOOD_KERNEL const char *redwood_metal_block_attention_rdl(void) {
            "    block, keep = ctx.attrs['block'], ctx.attrs['keep']\n"
            "    if (q.dtype != 'fp32' or scores.dtype != 'fp32' or k.dtype != v.dtype or k.dtype not in ('fp16', 'fp32')):\n"
            "        raise ValueError('expected FP32 queries and scores with FP16 or FP32 KV')\n"
-           "    if any(x.strides and x.strides != _contiguous_strides(x.shape) for x in (k, v, scores)):\n"
-           "        raise ValueError('expected contiguous KV tensors and block scores')\n"
+           "    if any(x.strides and x.strides != _contiguous_strides(x.shape) for x in (k, v, scores, *ctx.outputs)):\n"
+           "        raise ValueError('expected contiguous KV tensors, block scores and output')\n"
            "    if (len(q.shape) != 3 or len(k.shape) != 3 or len(scores.shape) != 2 or\n"
            "        k.shape[1:] != v.shape[1:] or q.shape[2] != k.shape[2] or\n"
            "        q.shape[2].value not in (64, 128, 256) or not 1 <= block <= 256 or block & (block - 1) or\n"
-           "        not 1 <= keep <= 2048 or k.maximum_shape[0] > block * 32768):\n"
+           "        not 1 <= keep <= 2048 or k.maximum_shape[0] is None or k.maximum_shape[0] > block * 32768):\n"
            "        raise ValueError('expected power-of-two blocks and equal head widths')\n"
            "    strides = q.strides or _contiguous_strides(q.shape)\n"
            "    return dict(q_token=strides[0], q_head=strides[1], q_channel=strides[2],\n"
@@ -344,7 +344,7 @@ REDWOOD_KERNEL const RedwoodParameterSchema *redwood_metal_block_attention_param
         FIELD(keep), FIELD(shift), FIELD(blocks), FIELD(rows), FIELD(values), FIELD(q_token), FIELD(q_head), FIELD(q_channel), FIELD(kv_half)
     };
 #undef FIELD
-    static const size_t inputs[] = {4, 2, 2, 4}, outputs[] = {4};
+    static const size_t inputs[] = {4, 4, 4, 4}, outputs[] = {4};
     static const RedwoodParameterSchema schema = {
         sizeof(Parameters), REDWOOD_ALIGNOF(Parameters), sizeof(fields) / sizeof(fields[0]),
         fields, 4, 1, requirements, NULL, inputs, outputs, 4

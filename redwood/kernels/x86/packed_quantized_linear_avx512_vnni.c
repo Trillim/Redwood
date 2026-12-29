@@ -454,11 +454,16 @@ REDWOOD_KERNEL RedwoodStatus redwood_x86_packed_quantized_linear_avx512_vnni(
 
 REDWOOD_KERNEL const char *redwood_x86_packed_quantized_linear_avx512_vnni_rdl(void) {
     return "from redwood.rdl import *\n"
-           "from redwood.compiler.kernels.bindings import _DTYPE_IDS, _quantized_linear, _storage_shape\n"
+           "from redwood.compiler.kernels.bindings import _DTYPE_IDS, _quantized_linear, _storage_shape, _contiguous_strides\n"
            "def bind(context):\n"
            "    weight = context.inputs['weight']\n"
+           "    y = context.outputs[0]\n"
+           "    if y.strides and y.strides != _contiguous_strides(y.shape):\n"
+           "        raise ValueError('requires contiguous output')\n"
            "    if weight.dtype not in {'grp_int4', 'grp_int5'}:\n"
            "        raise ValueError('projection requires grouped Q4 or Q5 weights')\n"
+           "    if len(weight.shape) != 2:\n"
+           "        raise ValueError('requires matrix weights')\n"
            "    width = weight.shape[1].value\n"
            "    if not width or width % 32 or width > 32768:\n"
            "        raise ValueError('expected aligned width')\n"

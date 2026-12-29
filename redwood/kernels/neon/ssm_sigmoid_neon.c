@@ -229,8 +229,8 @@ REDWOOD_KERNEL const char *redwood_neon_activation_sigmoid_rdl(void) {
            "    x, output = context.inputs['x'], context.outputs[0]\n"
            "    if x.dtype not in {'fp16', 'bf16', 'fp32'} or output.dtype != 'fp32' or output.shape != x.shape:\n"
            "        raise ValueError('Sigmoid requires native floating tensors')\n"
-           "    if x.strides and x.strides != _contiguous_strides(x.shape):\n"
-           "        raise ValueError('Sigmoid requires contiguous input')\n"
+           "    if any(t.strides and t.strides != _contiguous_strides(t.shape) for t in (x, output)):\n"
+           "        raise ValueError('Sigmoid requires contiguous tensors')\n"
            "    return {'count': _product(x.shape), 'dtype': _native_dtype(x.dtype)}\n"
            "\n"
            "def pattern(x: Tensor) -> tuple[Tensor, ...]:\n"
@@ -238,8 +238,8 @@ REDWOOD_KERNEL const char *redwood_neon_activation_sigmoid_rdl(void) {
 }
 
 static bool can_alias(const void *parameters, size_t output, size_t input) {
-    (void)parameters;
-    return output == 0 && input == 0;
+    const Parameters *p = parameters;
+    return output == 0 && input == 0 && p && p->dtype == REDWOOD_FP32;
 }
 
 REDWOOD_KERNEL const RedwoodParameterSchema *redwood_neon_activation_sigmoid_parameters(void) {

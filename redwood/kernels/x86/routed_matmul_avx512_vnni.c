@@ -437,9 +437,6 @@ static inline RedwoodStatus routed_matmul(
     void *output, const void *activation, const uint8_t *weight, const void *indices,
     const RoutedParameters *p, RoutedQ8Pair *scratch, const RedwoodKernelContext *context
 ) {
-    if (context->is_cancelled(context->cancellation_context)) {
-        return REDWOOD_CANCELLED;
-    }
     if (!p->tokens || !p->routes) {
         return REDWOOD_OK;
     }
@@ -515,6 +512,9 @@ REDWOOD_KERNEL RedwoodStatus redwood_x86_routed_matmul_avx512_vnni(
     void *const *outputs, const void *const *inputs, void *scratch,
     const void *parameters, const RedwoodKernelContext *context
 ) {
+    if (context->is_cancelled(context->cancellation_context)) {
+        return REDWOOD_CANCELLED;
+    }
     const RoutedParameters *p = parameters;
     if (p->tokens && p->a_token_stride && p->routes && p->routes <= ROUTED_MAX_ITEMS &&
         p->n >= 16 && p->k >= Q8_GROUP && p->k <= Q8_MAX_WIDTH && !(p->k % Q8_GROUP)) {
@@ -530,7 +530,7 @@ REDWOOD_KERNEL RedwoodStatus redwood_x86_routed_matmul_avx512_vnni(
                 part.tokens = p->tokens - base < rows ? p->tokens - base : rows;
                 const uint8_t *x = (const uint8_t *)inputs[0] + base * p->a_token_stride * redwood_itemsize(p->a_dtype);
                 const uint8_t *idx = (const uint8_t *)inputs[2] + base * p->index_token_stride * sizeof(int64_t);
-                float *out = (float *)outputs[0] + base * p->routes * p->n;
+                uint8_t *out = (uint8_t *)outputs[0] + base * p->routes * p->n * sizeof(float);
                 RedwoodStatus status = routed_matmul(out, x, inputs[1], idx, &part, scratch, context);
                 if (status != REDWOOD_OK) {
                     return status;
@@ -564,8 +564,8 @@ REDWOOD_KERNEL const char *redwood_x86_routed_matmul_avx512_vnni_rdl(void) {
            "        raise ValueError('routed matmul requires contiguous expert-major weights')\n"
            "    ast = a.strides or _contiguous_strides(a.shape)\n"
            "    ist = _contiguous_strides(indices.shape)\n"
-           "    if ast[3].value != 1 or (indices.strides or ist) != ist:\n"
-           "        raise ValueError('routed matmul requires contiguous activation rows and indices')\n"
+           "    if ast[3].value != 1 or (indices.strides or ist) != ist or (out.strides and out.strides != _contiguous_strides(out.shape)):\n"
+           "        raise ValueError('routed matmul requires contiguous activation rows, indices and output')\n"
            "    at, ar = _broadcast_strides(a.shape[:2], out.shape[:2], ast[:2])\n"
            "    it, ir = _broadcast_strides(indices.shape[:2], out.shape[:2], ist[:2])\n"
            "    return dict(tokens=out.shape[0], routes=out.shape[1], experts=experts, n=n, k=k,\n"
