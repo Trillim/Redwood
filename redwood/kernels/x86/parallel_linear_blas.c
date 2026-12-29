@@ -91,6 +91,12 @@ REDWOOD_KERNEL RedwoodStatus redwood_x86_parallel_linear_blas(
         return REDWOOD_OK;
     }
     size_t panel = p->rows < 32 ? 32 : 192;
+    size_t total = p->a + p->b + p->c;
+    size_t workers = context->thread_pool->worker_count;
+    if (p->rows <= ROWS && total / (2 * panel) < workers) {
+        size_t width = 1 + (total - 1) / workers;
+        panel = width <= 32 ? 32 : width <= 64 ? 64 : 128;
+    }
     size_t groups = (p->rows + ROWS - 1) / ROWS;
     if (groups > 2 && groups * ((p->a + p->b + p->c) / 384) >= 2 * context->thread_pool->worker_count) {
         panel = 384;

@@ -179,6 +179,17 @@ static inline bool redwood_attention_span(const size_t *shape, const size_t *str
         redwood_span(3, shape, strides, &span) && span <= rows * columns;
 }
 
+static bool direct_projection(const RedwoodAttentionParameters *p) {
+    return p->output_dtype == REDWOOD_FP32 && p->q_dtype == REDWOOD_FP32 &&
+        p->k_dtype == REDWOOD_FP32 && p->v_dtype == REDWOOD_FP32 &&
+        !p->causal && !p->windowed && !p->softcapped && p->length && p->length <= 8192 &&
+        p->key_dim <= BLAS_ROW_WORK_LIMIT / p->length &&
+        p->value_dim <= BLAS_ROW_WORK_LIMIT / p->length &&
+        p->heads <= INT32_MAX / p->value_dim &&
+        direct_rows(p->q_strides, p->key_dim) && direct_rows(p->k_strides, p->key_dim) &&
+        direct_rows(p->v_strides, p->value_dim);
+}
+
 static inline RedwoodStatus redwood_attention_requirements(const void *parameters, size_t *inputs, size_t *outputs, size_t *scratch) {
     const RedwoodAttentionParameters *p = (const RedwoodAttentionParameters *)parameters;
     for (size_t index = 0; index < INPUT_COUNT; ++index) {
@@ -234,6 +245,13 @@ static inline RedwoodStatus redwood_attention_requirements(const void *parameter
     }
     outputs[0] = p->heads * p->queries * p->value_dim * redwood_itemsize(p->output_dtype);
     *scratch = p->heads * tiles * (p->value_dim + 64) * sizeof(float);
+    if (p->output_dtype == REDWOOD_FP32 && p->length) {
+        size_t length = p->length < 8192 ? p->length : 8192;
+        if (length > BLAS_ROW_WORK_LIMIT / p->key_dim) length = BLAS_ROW_WORK_LIMIT / p->key_dim;
+        if (length > BLAS_ROW_WORK_LIMIT / p->value_dim) length = BLAS_ROW_WORK_LIMIT / p->value_dim;
+        size_t bytes = blas_slots(p) * BLAS_QUERY_TILE * length * sizeof(float);
+        if (bytes > *scratch) *scratch = bytes;
+    }
     /* Keep the arena bound valid if runtime lengths qualify for BLAS. */
     if (p->output_dtype == REDWOOD_BF16 && p->queries >= BLAS_QUERY_TILE && p->length >= BLAS_QUERY_TILE) {
         size_t workspace;
@@ -498,6 +516,38 @@ REDWOOD_AVX2 static RedwoodStatus normalize_scores(float *scores, size_t mask_of
     return REDWOOD_OK;
 }
 
+// Dense FP32 channels can go straight to BLAS without packing Q, K or V.
+REDWOOD_AVX2 static RedwoodStatus direct_tile(void *opaque, size_t slot, size_t worker) {
+    (void)worker;
+    const RedwoodAttentionTask *task = opaque;
+    const RedwoodAttentionParameters *p = task->parameters;
+    const RedwoodKernelContext *ctx = task->context;
+    const RedwoodBlas *blas = redwood_blas(ctx);
+    size_t n = p->length, d = p->key_dim, width = p->value_dim;
+    float *scores = task->scratch + slot * BLAS_QUERY_TILE * n;
+    float scale = p->default_scale ? 1.0f / sqrtf((float)d) : p->scale;
+    for (size_t tile = slot; tile < p->heads * blas_tiles(p); tile += BLAS_SLOTS) {
+        if (ctx->is_cancelled(ctx->cancellation_context)) return REDWOOD_CANCELLED;
+        size_t head = tile % p->heads, kv = head / (p->heads / p->kv_heads);
+        size_t first = tile / p->heads * BLAS_QUERY_TILE;
+        size_t rows = p->queries - first < BLAS_QUERY_TILE ? p->queries - first : BLAS_QUERY_TILE;
+        const float *q = (const float *)task->query + head * p->q_strides[0] + first * p->q_strides[1];
+        const float *k = (const float *)task->keys + kv * p->k_strides[0];
+        const float *v = (const float *)task->values + kv * p->v_strides[0];
+        blas->sgemm(101, 111, 112, (int)rows, (int)n, (int)d, 1, q, (int)p->q_strides[1],
+                    k, (int)p->k_strides[1], 0, scores, (int)n);
+        for (size_t row = 0; row < rows; ++row) {
+            size_t offset = head * p->mask_strides[0] + (first + row) * p->mask_strides[1];
+            RedwoodStatus status = normalize_scores(scores + row * n, offset, task, scale);
+            if (status != REDWOOD_OK) return status;
+        }
+        float *out = (float *)task->output + (first * p->heads + head) * width;
+        blas->sgemm(101, 111, 111, (int)rows, (int)width, (int)n, 1, scores, (int)n,
+                    v, (int)p->v_strides[1], 0, out, (int)(p->heads * width));
+    }
+    return REDWOOD_OK;
+}
+
 REDWOOD_AVX2 static RedwoodStatus blas_tile(const RedwoodAttentionTask *task, size_t index, float *packed_q,
                               float *scores, float *result) {
     const RedwoodBlas *blas = redwood_blas(task->context);
@@ -588,6 +638,9 @@ REDWOOD_AVX2 REDWOOD_KERNEL RedwoodStatus redwood_x86_attention_mask_blas(
         outputs[0], inputs[0], inputs[1], inputs[2], HAS_MASK ? inputs[3] : NULL,
         HAS_SINKS ? inputs[3 + HAS_MASK] : NULL, scratch, p, context
     };
+    if (p->queries && p->heads && direct_projection(p)) {
+        return redwood_run_blas(context, blas_slots(p), direct_tile, &task);
+    }
     size_t workspace;
     if (p->heads && blas_shape(p) && blas_workspace(p, false, &workspace)) {
         const RedwoodThreadPool *pool = context->thread_pool;
@@ -624,10 +677,15 @@ REDWOOD_KERNEL const char *redwood_x86_attention_mask_blas_rdl(void) {
            "    result = _attention(context)\n"
            "    softcap = context.attrs.get('softcap')\n"
            "    if (\n"
-           "        context.outputs[0].dtype != 'bf16' or result['causal'] or result['windowed'] or softcap is not None or\n"
-           "        tuple(context.inputs[name].dtype for name in ('q', 'k', 'v')) != ('fp32', 'fp32', 'bf16')\n"
+           "        context.outputs[0].dtype not in {'fp32', 'bf16'} or result['causal'] or result['windowed'] or softcap is not None or\n"
+           "        tuple(context.inputs[name].dtype for name in ('q', 'k', 'v')) != ('fp32', 'fp32', context.outputs[0].dtype)\n"
            "    ):\n"
            "        raise ValueError('unsupported masked attention precision or window')\n"
+           "    if context.outputs[0].dtype == 'fp32':\n"
+           "        if not all(result[key].value and result[key].value <= 256 for key in ('key_dim', 'value_dim')):\n"
+           "            raise ValueError('expected bounded head dimensions')\n"
+           "        if not result['length'].maximum or result['length'].maximum > 8192:\n"
+           "            raise ValueError('expected bounded masked attention length')\n"
            "    if softcap is not None and (not isinstance(softcap, (int, float)) or not math.isfinite(softcap) or softcap <= 0):\n"
            "        raise ValueError('attention softcap must be finite and positive')\n"
            "    result.update(softcapped=int(softcap is not None), softcap=float(softcap) if softcap is not None else 1.0,\n"
