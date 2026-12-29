@@ -88,6 +88,16 @@ SIMD static inline float reduce(__m256 sum) {
     return _mm_cvtss_f32(_mm_add_ss(pairs, _mm_shuffle_ps(pairs, pairs, 1)));
 }
 
+// Four independent pair loads avoid a gather when only one route uses this row.
+SIMD static inline __m256 load_pairs(const float *values, const uint8_t *ids) {
+    __m128i a = _mm_loadl_epi64((const __m128i *)(values + 2 * ids[0]));
+    __m128i b = _mm_loadl_epi64((const __m128i *)(values + 2 * ids[1]));
+    __m128i c = _mm_loadl_epi64((const __m128i *)(values + 2 * ids[2]));
+    __m128i d = _mm_loadl_epi64((const __m128i *)(values + 2 * ids[3]));
+    __m256i lo = _mm256_castsi128_si256(_mm_unpacklo_epi64(a, b));
+    return _mm256_castsi256_ps(_mm256_inserti128_si256(lo, _mm_unpacklo_epi64(c, d), 1));
+}
+
 SIMD static inline __attribute__((always_inline)) RedwoodStatus rows(
     const Task *task, size_t tile, size_t count
 ) {
@@ -155,6 +165,19 @@ SIMD static inline __attribute__((always_inline)) RedwoodStatus rows(
                     sums[j] = _mm256_fmadd_ps(odd, b, sums[j]);
                 }
             }
+        } else if (count == 1 && p->pack == 2) {
+            __m256 a = _mm256_setzero_ps();
+            for (size_t k = 0; k < p->k; k += 16) {
+                if (!(k % 2048) && task->context->is_cancelled(task->context->cancellation_context)) {
+                    return REDWOOD_CANCELLED;
+                }
+                __m256 scale = _mm256_set1_ps(task->factors[scales[k / 16]]);
+                __m256 lo = load_pairs(task->values, codes + k / 2);
+                __m256 hi = load_pairs(task->values, codes + k / 2 + 4);
+                a = _mm256_fmadd_ps(load8(x[0] + k), _mm256_mul_ps(scale, lo), a);
+                a = _mm256_fmadd_ps(load8(x[0] + k + 8), _mm256_mul_ps(scale, hi), a);
+            }
+            sums[0] = a;
         } else {
             for (size_t k = 0; k < p->k; k += group) {
                 if (!(k % 2048) && task->context->is_cancelled(task->context->cancellation_context)) {
