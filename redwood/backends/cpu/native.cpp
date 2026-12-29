@@ -55,8 +55,9 @@ static uint64_t hardware_features() {
         if (b & (1U << 31)) features |= REDWOOD_CAP_X86_AVX512VL;
         if (c & (1U << 11)) features |= REDWOOD_CAP_X86_AVX512_VNNI;
     }
-    if (a >= 1 && __get_cpuid_count(7, 1, &a, &b, &c, &d) && (a & (1U << 4))) {
-        features |= REDWOOD_CAP_X86_AVX_VNNI;
+    if (a >= 1 && __get_cpuid_count(7, 1, &a, &b, &c, &d)) {
+        if (a & (1U << 4)) features |= REDWOOD_CAP_X86_AVX_VNNI;
+        if ((features & REDWOOD_CAP_X86_AVX512F) && (a & (1U << 5))) features |= REDWOOD_CAP_X86_AVX512_BF16;
     }
 #elif defined(__aarch64__)
 #if defined(__APPLE__)

@@ -54,6 +54,7 @@ _CAPABILITY_FLAGS: dict[_Backend, dict[str, int]] = {
         "amx_bf16": 1 << 11,
         "intel": 1 << 12,
         "amd": 1 << 13,
+        "avx512_bf16": 1 << 14,
         "openblas_packed": 1 << 35,
     },
     "neon": {
