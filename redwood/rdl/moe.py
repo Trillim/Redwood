@@ -6,6 +6,7 @@ from typing import Literal
 from .activation import Sigmoid
 from .core import (
     Add,
+    Cast,
     Compare,
     Construct,
     Div,
@@ -31,6 +32,31 @@ from .math import (
     _tensor,
     _Value,
 )
+
+
+@Construct
+def RoutedLookup(
+    x: Tensor,
+    indices: Tensor,
+    codes: Tensor,
+    scales: Tensor,
+    values: Tensor,
+    factors: Tensor | None = None,
+) -> Tensor:
+    """Project each route using codebook weights and per-group scales."""
+    tokens, routes = Dim(indices, 0), Dim(indices, 1)
+    rows, groups = Dim(codes, 1), Dim(scales, 2)
+    selected = Gather(codes, indices=indices)
+    scale_ids = Gather(scales, indices=indices)
+    decoded = Gather(values, indices=Reshape(Cast(selected, "int64"), (-1, 1)))
+    if factors is None:
+        scale = Cast(scale_ids, "fp32")
+    else:
+        scale = Gather(factors, indices=Reshape(Cast(scale_ids, "int64"), (-1, 1)))
+    blocks = Reshape(decoded, (tokens, routes, rows, groups, -1))
+    scaled = Mul(blocks, Reshape(scale, (tokens, routes, rows, groups, 1)))
+    weights = Reshape(scaled, (tokens, routes, rows, Dim(x, 3)))
+    return Matmul(x, Permute(weights, (0, 1, 3, 2)))
 
 
 @Construct
