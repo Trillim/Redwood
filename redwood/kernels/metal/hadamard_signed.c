@@ -1,5 +1,5 @@
 typedef struct {
-    unsigned int width, row_stride, blocks, input_dtype;
+    unsigned int width, row_stride, blocks, input_dtype, output_dtype;
     float scale;
 } SignedLayout;
 
@@ -10,7 +10,7 @@ using namespace metal;
 kernel void signed_hadamard(
     device const uchar *input [[buffer(0)]],
     device const float *signs [[buffer(1)]],
-    device float *output [[buffer(2)]],
+    device uchar *output [[buffer(2)]],
     constant SignedLayout &p [[buffer(3)]],
     uint2 block [[threadgroup_position_in_grid]],
     uint lane [[thread_index_in_threadgroup]]
@@ -34,16 +34,27 @@ kernel void signed_hadamard(
         float4 other = simd_shuffle_xor(x, ushort(step));
         x = lane & step ? other - x : x + other;
     }
+    // Transpose once so each remaining butterfly stays within one SIMD group.
     threadgroup float4 shared[1024];
-    for (uint step = 32; step < lanes; step *= 2) {
+    if (lanes > 32) {
         shared[lane] = x;
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        float4 other = shared[lane ^ step];
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        x = lane & step ? other - x : x + other;
+        uint groups = lanes / 32;
+        uint source = (lane % groups) * 32 + lane / groups;
+        x = shared[source];
+        for (uint step = 1; step < groups; step *= 2) {
+            float4 other = simd_shuffle_xor(x, ushort(step));
+            x = lane & step ? other - x : x + other;
+        }
+        column = block.x * p.width + 4 * source;
     }
     uint destination = block.y * p.blocks * p.width + column;
-    *reinterpret_cast<device packed_float4 *>(output + destination) = x * p.scale;
+    x *= p.scale;
+    if (p.output_dtype == 9) {
+        reinterpret_cast<device packed_half4 *>(output)[destination / 4] = half4(x);
+    } else {
+        reinterpret_cast<device packed_float4 *>(output)[destination / 4] = x;
+    }
 }
 
 #else
@@ -53,7 +64,7 @@ REDWOOD_METAL_LIBRARY(redwood_metal_hadamard_signed);
 
 typedef struct {
     size_t rows, channels, row_stride, width;
-    uint32_t input_dtype;
+    uint32_t input_dtype, output_dtype;
     float scale;
 } Parameters;
 
@@ -63,22 +74,23 @@ static RedwoodStatus requirements(
     const Parameters *p = parameters;
     const size_t shape[] = {p->rows, p->channels}, strides[] = {p->row_stride, 1};
     size_t span;
-    if (p->width < 4 || p->width > 4096 || (p->width & (p->width - 1)) ||
+    if ((p->output_dtype != REDWOOD_FP16 && p->output_dtype != REDWOOD_FP32) ||
+        p->width < 4 || p->width > 4096 || (p->width & (p->width - 1)) ||
         !redwood_float(p->input_dtype) || !p->channels || p->channels > UINT32_MAX ||
         p->channels % p->width || p->rows > UINT32_MAX / p->channels ||
         !redwood_span(2, shape, strides, &span) ||
         span > UINT32_MAX) return REDWOOD_ERROR;
     inputs[0] = span * redwood_itemsize(p->input_dtype);
     inputs[1] = p->channels * sizeof(float);
-    outputs[0] = p->rows * p->channels * sizeof(float);
+    outputs[0] = p->rows * p->channels * redwood_itemsize(p->output_dtype);
     *scratch = 0;
     return REDWOOD_OK;
 }
 
 static bool can_alias(const void *parameters, size_t output, size_t input) {
     const Parameters *p = parameters;
-    return output == 0 && input == 0 && (!p || (p->input_dtype == REDWOOD_FP32 &&
-           (p->rows <= 1 || p->row_stride == p->channels)));
+    return p && output == 0 && input == 0 && p->input_dtype == p->output_dtype &&
+           (p->rows <= 1 || p->row_stride == p->channels);
 }
 
 REDWOOD_KERNEL RedwoodStatus redwood_metal_hadamard_signed(
@@ -88,7 +100,7 @@ REDWOOD_KERNEL RedwoodStatus redwood_metal_hadamard_signed(
     (void)scratch;
     const Parameters *p = parameters;
     size_t blocks = p->channels / p->width, threads = p->width / 4;
-    SignedLayout layout = {p->width, p->row_stride, blocks, p->input_dtype, p->scale};
+    SignedLayout layout = {p->width, p->row_stride, blocks, p->input_dtype, p->output_dtype, p->scale};
     const RedwoodMetalBinding bindings[] = {
         {inputs[0], 0}, {inputs[1], 0}, {outputs[0], 0}, {&layout, sizeof(layout)}
     };
@@ -98,14 +110,15 @@ REDWOOD_KERNEL RedwoodStatus redwood_metal_hadamard_signed(
 
 REDWOOD_KERNEL const char *redwood_metal_hadamard_signed_rdl(void) {
     return "import numpy as np\n"
-           "from redwood.rdl import Cast, Matmul, Mul, Reshape, Tensor\n"
+           "from redwood.rdl import Cast, DType, Matmul, Mul, Reshape, Tensor\n"
            "from redwood.compiler.kernels.bindings import _contiguous_strides, _native_dtype\n"
            "physical_inputs = ('x', 'signs')\n"
-           "def pattern(x: Tensor, signs: Tensor, matrix: Tensor, multiplier: Tensor, *, shape: tuple) -> tuple[Tensor, ...]:\n"
+           "def pattern(x: Tensor, signs: Tensor, matrix: Tensor, multiplier: Tensor, *, shape: tuple, dtype: DType | None = None) -> tuple[Tensor, ...]:\n"
            "    if len(shape) != 2 or not isinstance(shape[0], int) or shape[0] != -1 or not isinstance(shape[1], int):\n"
            "        raise ValueError('requires equal-width transform blocks')\n"
            "    blocks = Reshape(Mul(Cast(x, 'fp32'), signs), shape)\n"
-           "    return (Mul(Matmul(blocks, matrix), multiplier),)\n"
+           "    result = Mul(Matmul(blocks, matrix), multiplier)\n"
+           "    return (Cast(result, dtype) if dtype else result,)\n"
            "def bind(c):\n"
            "    x, signs = c.inputs['x'], c.inputs['signs']\n"
            "    width = c.attrs['shape'][1]\n"
@@ -124,8 +137,8 @@ REDWOOD_KERNEL const char *redwood_metal_hadamard_signed_rdl(void) {
            "    if not origin or origin.op != 'constant' or not isinstance(origin.args.value, np.ndarray):\n"
            "        raise ValueError('requires a constant Sylvester matrix')\n"
            "    h = origin.args.value\n"
-           "    if c.inputs['matrix'].dtype != 'fp32' or h.shape != (width, width) or c.outputs[0].dtype != 'fp32':\n"
-           "        raise ValueError('requires a square FP32 transform and FP32 output')\n"
+           "    if c.inputs['matrix'].dtype != 'fp32' or h.shape != (width, width) or c.outputs[0].dtype not in ('fp16', 'fp32'):\n"
+           "        raise ValueError('requires a square FP32 transform and FP16 or FP32 output')\n"
            "    while h.shape[0] > 1:\n"
            "        n = h.shape[0] // 2\n"
            "        quadrant = h[:n, :n]\n"
@@ -137,7 +150,7 @@ REDWOOD_KERNEL const char *redwood_metal_hadamard_signed_rdl(void) {
            "    if h[0, 0] != 1 or strides[1].value != 1:\n"
            "        raise ValueError('requires Sylvester matrix and contiguous channels')\n"
            "    return dict(rows=x.shape[0], channels=channels, row_stride=strides[0], width=width,\n"
-           "                input_dtype=_native_dtype(x.dtype), scale=scale)\n";
+           "                input_dtype=_native_dtype(x.dtype), output_dtype=_native_dtype(c.outputs[0].dtype), scale=scale)\n";
 }
 
 REDWOOD_KERNEL const RedwoodParameterSchema *redwood_metal_hadamard_signed_parameters(void) {
@@ -147,6 +160,7 @@ REDWOOD_KERNEL const RedwoodParameterSchema *redwood_metal_hadamard_signed_param
         {"row_stride", "size_t", offsetof(Parameters, row_stride), NULL},
         {"width", "size_t", offsetof(Parameters, width), NULL},
         {"input_dtype", "uint32_t", offsetof(Parameters, input_dtype), NULL},
+        {"output_dtype", "uint32_t", offsetof(Parameters, output_dtype), NULL},
         {"scale", "float", offsetof(Parameters, scale), NULL}
     };
     static const size_t inputs[] = {2, 4}, outputs[] = {4};
