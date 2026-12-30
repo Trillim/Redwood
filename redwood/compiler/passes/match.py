@@ -1024,21 +1024,15 @@ def _binding(tensor: Tensor, state: _MatchingState) -> _TensorBinding:
     return result
 
 
-def _output_binding(
-    tensor: Tensor, scope: _Region, state: _MatchingState
-) -> _TensorBinding:
+def _output_binding(tensor: Tensor, state: _MatchingState) -> _TensorBinding:
     binding = _binding(tensor, state)
-    # A fused writer materializes the result. A cache assignment reads that
-    # buffer directly, while other consumers may have bound the original view.
-    if (
-        tensor._consumers
-        and tensor not in scope.outputs
-        and all(node.op == "cache_assign" for node in tensor._consumers)
-    ):
-        return replace(
-            binding, strides=_contiguous_strides(binding.shape), storage_shape=None
-        )
-    return binding
+    # Preserve zero-stride broadcasts as views. A fused writer replacing a
+    # permutation writes a dense result instead of inheriting the view layout.
+    if not binding.strides or any(stride.value == 0 for stride in binding.strides):
+        return binding
+    return replace(
+        binding, strides=_contiguous_strides(binding.shape), storage_shape=None
+    )
 
 
 def _tensor_binding(tensor: Tensor, state: _MatchingState) -> _TensorBinding:
@@ -1579,9 +1573,7 @@ def _match(
                             name: _binding(tensor, state)
                             for name, tensor in bindings.items()
                         },
-                        tuple(
-                            _output_binding(tensor, scope, state) for tensor in targets
-                        ),
+                        tuple(_output_binding(tensor, state) for tensor in targets),
                         attributes,
                     )
                     parameters = kernel.bind(context)
