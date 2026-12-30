@@ -8,6 +8,8 @@ from .core import (
     Construct,
     Div,
     DType,
+    Gather,
+    Iota,
     Matmul,
     Mod,
     Mul,
@@ -19,7 +21,7 @@ from .core import (
     Sub,
     Tensor,
 )
-from .math import Abs, Clip, Dim, Max, Maximum, Stack, Take, _tensor, _Value
+from .math import Abs, Clip, Dim, Max, Maximum, _tensor, _Value
 
 
 @Construct
@@ -85,12 +87,15 @@ def SignedHadamard(x: Tensor, signs: Tensor, *, block_size: int) -> Tensor:
     if block_size <= 0 or block_size & (block_size - 1):
         raise ValueError("Hadamard block size must be a positive power of two")
     value = Reshape(Mul(x, signs), (-1, block_size))
+    first = Reshape(Constant(0), (1,))
+    second = Reshape(Constant(1), (1,))
+    plus = Reshape(Compare(Iota(2), 0, predicate="eq"), (2, 1, 1))
     half = 1
     while half < block_size:
-        pairs = Reshape(value, (-1, 2, half))
-        left = Take(pairs, Constant(0), axis=1, rank=3, index_rank=0)
-        right = Take(pairs, Constant(1), axis=1, rank=3, index_rank=0)
-        merged = Stack((Add(left, right), Sub(left, right)), axis=1, rank=2)
-        value = Reshape(merged, (-1, block_size))
+        pairs = Permute(Reshape(value, (-1, 2, half)), (1, 0, 2))
+        left = Gather(pairs, indices=first)
+        right = Gather(pairs, indices=second)
+        merged = Select(plus, Add(left, right), Sub(left, right))
+        value = Reshape(Permute(merged, (1, 0, 2)), (-1, block_size))
         half *= 2
     return Mul(Reshape(value, (Dim(x, 0), Dim(x, 1))), 1.0 / block_size**0.5)
