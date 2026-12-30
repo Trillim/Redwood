@@ -11,19 +11,23 @@ Supplied preprocessors have the signature `function(value, *, assets, options)` 
 
 ## Text
 
-`preprocessing.text` accepts a plain string or a mapping containing `text` or `messages`, plus optional `reset`:
+`preprocessing.text` accepts a plain string or a mapping containing `text` or `messages`, with optional `reset` and `max_gen_tokens`.
 
 ```json
 {"messages":[{"role":"user","content":"Explain inference."}],"reset":false}
 ```
 
-Supply exactly one of `text` and a nonempty `messages` list. Messages contain `role` and string `content`. It returns int32 `tokens` and scalar boolean `reset`.
+Supply exactly one of `text` and a nonempty `messages` list. Messages contain `role` and string `content`. By default, the processor returns int32 `tokens` and scalar boolean `reset`.
 
 | Option | Default | Meaning |
 | --- | --- | --- |
 | `chat` | `true` | Apply the tokenizer's chat template when available |
+| `include_reset` | `true` | Emit the scalar `reset` input. Set to `false` for graphs without that input. |
+| `max_gen_tokens` | omitted | Emit a scalar int64 `max_gen_tokens` input with this positive default. |
 | `vision` | `false` | Add text-only empty vision inputs for the supplied Qwen programs |
 | `skip_special_tokens` | `true` | Text postprocessing removes special tokens |
+
+For a graph that takes `tokens` and `max_gen_tokens` only, declare `"options": {"include_reset": false, "max_gen_tokens": 64}` in the RDL processing mapping. Plain text then requests up to 64 generated tokens. A JSON request such as `{"text":"Hello","max_gen_tokens":16}` overrides that default for one call. Choose a positive limit within the bounds of the RDL input.
 
 Use custom processing for actual image/video input. Message lists require a supported tokenizer chat template.
 

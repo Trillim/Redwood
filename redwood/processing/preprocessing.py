@@ -13,6 +13,7 @@ from pydantic import JsonValue, ValidationError
 
 from .processing_dataclasses import Audio, TensorInputs
 from .processing_pydantic_models import (
+    _GENERATION_LIMIT,
     _AudioRequest,
     _ImageRequest,
     _PocketTTSRequest,
@@ -25,7 +26,7 @@ from .utils import _Tokenizer, load_audio, log_mel, tokenize
 def text(
     value: object, *, assets: Mapping[str, Path], options: Mapping[str, JsonValue]
 ) -> TensorInputs:
-    """Accept text or {text/messages, reset}; encode the complete supplied history."""
+    """Encode the complete history and supply the graph's generation controls."""
     request = _TextRequest.model_validate(
         {"text": value} if isinstance(value, str) else value
     )
@@ -37,10 +38,18 @@ def text(
     tokens = tokenize(
         content, assets=assets["tokenizer"], chat=options.get("chat", True) is True
     )
-    inputs: dict[str, NDArray[np.generic]] = {
-        "tokens": tokens,
-        "reset": np.asarray(request.reset, dtype=np.bool_),
-    }
+    inputs: dict[str, NDArray[np.generic]] = {"tokens": tokens}
+    if options.get("include_reset", True) is True:
+        inputs["reset"] = np.asarray(request.reset, dtype=np.bool_)
+    elif request.reset:
+        raise ValueError("this model does not accept reset")
+    if "max_gen_tokens" in options:
+        default = _GENERATION_LIMIT.validate_python(options["max_gen_tokens"])
+        inputs["max_gen_tokens"] = np.asarray(
+            request.max_gen_tokens or default, dtype=np.int64
+        )
+    elif request.max_gen_tokens is not None:
+        raise ValueError("this model does not accept max_gen_tokens")
     if options.get("vision") is True:
         inputs.update(
             {

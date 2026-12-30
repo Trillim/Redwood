@@ -1,8 +1,18 @@
 from __future__ import annotations
 
-from typing import Literal
+from typing import Annotated, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, JsonValue, model_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    JsonValue,
+    TypeAdapter,
+    model_validator,
+)
+
+_GenerationLimit = Annotated[int, Field(strict=True, gt=0, le=2**63 - 1)]
+_GENERATION_LIMIT = TypeAdapter(_GenerationLimit)
 
 
 class _ProcessingSpec(BaseModel):
@@ -22,7 +32,11 @@ class _ProcessingSpec(BaseModel):
             raise ValueError("text processing requires tokenizer assets")
         if self.pre == "whisper" and "features" not in self.assets:
             raise ValueError("Whisper preprocessing requires feature-extractor assets")
-        allowed = {"chat", "vision"} if self.pre == "text" else set()
+        allowed: set[str] = set()
+        if self.pre == "text":
+            allowed.update(("chat", "vision", "max_gen_tokens", "include_reset"))
+            if "max_gen_tokens" in self.options:
+                _GENERATION_LIMIT.validate_python(self.options["max_gen_tokens"])
         if self.post == "text":
             allowed.add("skip_special_tokens")
         if self.post == "audio":
@@ -34,7 +48,7 @@ class _ProcessingSpec(BaseModel):
             raise ValueError(
                 f"unsupported processing options: {sorted(set(self.options) - allowed)}"
             )
-        for name in ("chat", "vision", "skip_special_tokens"):
+        for name in ("chat", "vision", "include_reset", "skip_special_tokens"):
             if name in self.options and not isinstance(self.options[name], bool):
                 raise ValueError(f"{name} must be boolean")
         return self
@@ -51,6 +65,7 @@ class _TextRequest(BaseModel):
     text: str | None = None
     messages: list[_Message] | None = None
     reset: bool = False
+    max_gen_tokens: _GenerationLimit | None = None
 
     @model_validator(mode="after")
     def _validate_content(self) -> _TextRequest:
