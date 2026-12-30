@@ -32,6 +32,31 @@ x = Add(x, y)
 
 `BitLinear`, `QuantizeInt8` and `QuantizedLinear` provide explicit activation-quantization compositions. See [dtypes](rdl-dtypes.md#bitlinear-and-shared-activation-codes).
 
+## Residual streams
+
+A transformer block often needs both the sum for the next skip connection and a normalized copy for the next projection. Pass the same normalization options you would pass to `RMSNorm` or `LayerNorm`.
+
+```python
+stream, hidden = ResidualRMSNorm(update, stream, weight=W["norm.weight"])
+stream, hidden = ResidualLayerNorm(update, stream, weight=gamma, bias=beta)
+```
+
+## Signed rotations
+
+`SignedHadamard(x, signs, block_size=512)` multiplies each row by a sign vector, then applies a normalized Hadamard transform to consecutive blocks. Use a power-of-two block size that divides the row width. The input and result are matrices of the same shape.
+
+## Codebook projections
+
+`RoutedLookup(x, indices, codes, scales, values, factors=None)` selects one weight matrix per token and route. Use indices shaped `[tokens, routes, 1]` and vectors shaped `[tokens, routes, 1, width]`. Set the vector route dimension to one to share inputs across routes.
+
+Each entry in `codes[experts, rows, packed_width]` indexes one row of the `values` table. The decoded row width must equal `width`. Each scale in `scales[experts, rows, groups]` multiplies a consecutive group of decoded values. Supply a single-column `factors` table when scales are indices. Otherwise the scales are used directly.
+
+```python
+projected = RoutedLookup(vectors, routes, codes, scales, values)
+```
+
+The result has shape `[tokens, routes, 1, rows]`. Combine the routes separately using the model’s routing weights.
+
 ## Attention
 
 ```text
@@ -86,7 +111,7 @@ Match position conventions, rotary sections and scaling to the model's architect
 
 `Conv` accepts one channel-first input `[C,spatial...]`, with weights `[out,in/groups,spatial...]`. Give `kernel` explicitly and set `stride`, `padding`, `dilation` and `groups` as required.
 
-`ConvTranspose` uses checkpoint weights `[in,out/groups,spatial...]` and supports `output_padding`. `Pool` selects max or average windows; `AdaptivePool` targets an output size. `Resize` supports nearest, linear and cubic spatial interpolation.
+`ConvTranspose` uses checkpoint weights `[in,out/groups,spatial...]` and supports `output_padding`. `Pool` selects max or average windows; `AdaptivePool` targets an output size. `Resize` supports nearest, linear and cubic spatial interpolation. For bilinear interpolation on a channel-first image, use `Resize(x, sizes=(height, width), mode="linear", align_corners=True)` to preserve the corner pixels. Leave `align_corners` off for half-pixel sampling.
 
 Follow the model's channel order and interpolation rules in processing and RDL.
 
@@ -95,7 +120,7 @@ Follow the model's channel order and interpolation rules in processing and RDL.
 | Composition | Main state/layout |
 | --- | --- |
 | `GatedDelta` | Q/K `[T,H,K]`, V `[T,H,V]`, state `[H,K,V]` |
-| `CausalConv` | Input `[T,C]`, history `[C,K-1]` |
+| `CausalConv` | Input `[T,C]`, history `[C,K-1]` by default or `[K-1,C]` with `time_major=True` |
 | `Mamba` | Input/delta `[T,D]`, state `[D,N]` |
 | `Mamba2` | Input `[T,H,P]`, state `[H,P,N]` |
 | `LSTMCell` | One step with input/forget/candidate/output gate order |

@@ -62,7 +62,7 @@ from .core import (
 )
 from .embedding import Embedding, InterpolatedEmbedding
 from .ffn import FFN
-from .linear import BitLinear, Linear, QuantizedLinear, QuantizeInt8
+from .linear import BitLinear, Linear, QuantizedLinear, QuantizeInt8, SignedHadamard
 from .math import (
     Abs,
     Argmax,
@@ -83,7 +83,7 @@ from .math import (
     Take,
     TopK,
 )
-from .moe import GptOssMoE, MoE
+from .moe import GptOssMoE, MoE, RoutedLookup
 from .multiturn import ReusePrefix
 from .norm import (
     AdaptiveLayerNorm,
@@ -91,6 +91,8 @@ from .norm import (
     GroupNorm,
     L2Norm,
     LayerNorm,
+    ResidualLayerNorm,
+    ResidualRMSNorm,
     RMSNorm,
     VarianceNorm,
 )
@@ -175,15 +177,19 @@ __all__ = [
     "Relu",
     "ReluSquared",
     "Reshape",
+    "ResidualLayerNorm",
+    "ResidualRMSNorm",
     "Resize",
     "ReusePrefix",
     "Rotary",
     "RotaryFromAngles",
+    "RoutedLookup",
     "Sample",
     "Scatter",
     "Select",
     "Shape",
     "Sigmoid",
+    "SignedHadamard",
     "Silu",
     "SiluMul",
     "Sin",

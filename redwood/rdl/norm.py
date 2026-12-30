@@ -41,6 +41,38 @@ def RMSNorm(
 
 
 @Construct
+def ResidualRMSNorm(
+    x: Tensor,
+    residual: Tensor,
+    *,
+    weight: _Value | None = None,
+    eps: float = 1e-6,
+    weight_offset: float = 0.0,
+    dtype: DType | None = None,
+) -> tuple[Tensor, Tensor]:
+    """Return the updated residual stream and its RMS-normalized view."""
+    stream = Add(x, residual)
+    return stream, RMSNorm(
+        stream, weight=weight, eps=eps, weight_offset=weight_offset, dtype=dtype
+    )
+
+
+@Construct
+def ResidualLayerNorm(
+    x: Tensor,
+    residual: Tensor,
+    *,
+    weight: _Value | None = None,
+    bias: _Value | None = None,
+    axes: tuple[int, ...] = (-1,),
+    eps: float = 1e-5,
+) -> tuple[Tensor, Tensor]:
+    """Return the updated residual stream and its layer-normalized view."""
+    stream = Add(x, residual)
+    return stream, LayerNorm(stream, weight=weight, bias=bias, axes=axes, eps=eps)
+
+
+@Construct
 def L2Norm(x: Tensor, *, axis: int = -1, eps: float = 1e-6) -> Tensor:
     return Div(x, Sqrt(Add(Sum(Mul(x, x), axes=(axis,), keepdims=True), eps)))
 
