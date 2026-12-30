@@ -5,9 +5,6 @@
 
 #if defined(__APPLE__)
 #include <Accelerate/Accelerate.h>
-#include <pthread.h>
-#include <stdlib.h>
-#include <time.h>
 #endif
 
 #if defined(__apple_build_version__) && __clang_major__ <= 17
@@ -1180,39 +1177,34 @@ static RedwoodStatus finish_output(void *opaque, size_t row, size_t worker) {
     return REDWOOD_OK;
 }
 
-static bool blas_thread_limit(size_t workers) {
-    const char *limit = getenv("VECLIB_MAXIMUM_THREADS");
-    if (limit == NULL || workers < 4 || workers > 32) {
-        return false;
-    }
-    size_t threads = 0;
-    for (; *limit != '\0'; ++limit) {
-        if (*limit < '0' || *limit > '9') {
-            return false;
-        }
-        threads = threads * 10 + (size_t)(*limit - '0');
-        if (threads > workers) {
-            return false;
-        }
-    }
-    return threads >= 4;
-}
+enum { BLAS_COLUMNS = 64 };
 
-typedef struct {
-    BlasTask *job;
-    pthread_mutex_t mutex;
-    pthread_cond_t changed;
-    uint64_t deadline;
-    size_t workers, arrived;
-    bool declined, done;
-} SharedBlas;
+static RedwoodStatus multiply_columns(void *opaque, size_t tile, size_t worker) {
+    (void)worker;
+    const BlasTask *job = opaque;
+    const Parameters *p = job->p;
+    const RedwoodKernelContext *context = job->context;
+    if (context->is_cancelled(context->cancellation_context)) {
+        return REDWOOD_CANCELLED;
+    }
+    size_t first = tile * BLAS_COLUMNS;
+    size_t count = p->outputs - first < BLAS_COLUMNS ? p->outputs - first : BLAS_COLUMNS;
+    redwood_blas(context)->sgemm(101, 111, 112, (int)job->rows, (int)count, (int)p->width, 1.0f,
+        job->activation, (int)p->width, job->expanded_weights + first * p->width, (int)p->width,
+        0.0f, job->accumulator + first, (int)p->outputs);
+    return REDWOOD_OK;
+}
 
 static RedwoodStatus multiply_blas(BlasTask *job) {
     const Parameters *p = job->p;
     const RedwoodKernelContext *context = job->context;
     const RedwoodBlas *blas = redwood_blas(context);
-    // Bound the work between cancellation checks inside a large projection.
-    size_t threads = job->compact ? context->thread_pool->worker_count : 1;
+    if (!job->compact) {
+        size_t tiles = (p->outputs + BLAS_COLUMNS - 1) / BLAS_COLUMNS;
+        return redwood_run_blas(context, tiles, multiply_columns, job);
+    }
+    // BNNS manages its own threads and shares one workspace across column panels.
+    size_t threads = context->thread_pool->worker_count;
     if (threads > 10) {
         threads = 10;
     }
@@ -1226,103 +1218,25 @@ static RedwoodStatus multiply_blas(BlasTask *job) {
             return REDWOOD_CANCELLED;
         }
         size_t count = p->outputs - first < columns ? p->outputs - first : columns;
-        if (job->compact) {
-            BNNSNDArrayDescriptor a = {.layout = BNNSDataLayoutRowMajorMatrix,
-                .size = {p->width, job->rows}, .data = job->activation, .data_type = BNNSDataTypeBFloat16};
-            BNNSNDArrayDescriptor b = {.layout = BNNSDataLayoutRowMajorMatrix,
-                .size = {p->width, count}, .data = (uint16_t *)job->expanded_weights + first * p->width,
-                .data_type = BNNSDataTypeBFloat16};
-            BNNSNDArrayDescriptor c = {.layout = BNNSDataLayoutRowMajorMatrix,
-                .size = {count, job->rows}, .stride = {1, p->outputs},
-                .data = job->accumulator + first, .data_type = BNNSDataTypeFloat32};
-            MatmulWorkspace matmul_workspace = (MatmulWorkspace)blas->matmul_workspace;
-            Matmul matmul = (Matmul)blas->matmul;
-            BNNSFilterParameters options = {.n_threads = threads};
-            ssize_t needed = matmul_workspace(false, true, 1.0f, &a, &b, &c, &options);
-            if (needed < 0 || (size_t)needed > job->workspace_size ||
-                matmul(false, true, 1.0f, &a, &b, &c, job->workspace, &options) != 0) {
-                atomic_store_explicit(&job->ordinary, false, memory_order_relaxed);
-                return REDWOOD_OK;
-            }
-        } else {
-            blas->sgemm(101, 111, 112, (int)job->rows, (int)count, (int)p->width, 1.0f,
-                job->activation, (int)p->width, job->expanded_weights + first * p->width, (int)p->width,
-                0.0f, job->accumulator + first, (int)p->outputs);
+        BNNSNDArrayDescriptor a = {.layout = BNNSDataLayoutRowMajorMatrix,
+            .size = {p->width, job->rows}, .data = job->activation, .data_type = BNNSDataTypeBFloat16};
+        BNNSNDArrayDescriptor b = {.layout = BNNSDataLayoutRowMajorMatrix,
+            .size = {p->width, count}, .data = (uint16_t *)job->expanded_weights + first * p->width,
+            .data_type = BNNSDataTypeBFloat16};
+        BNNSNDArrayDescriptor c = {.layout = BNNSDataLayoutRowMajorMatrix,
+            .size = {count, job->rows}, .stride = {1, p->outputs},
+            .data = job->accumulator + first, .data_type = BNNSDataTypeFloat32};
+        MatmulWorkspace matmul_workspace = (MatmulWorkspace)blas->matmul_workspace;
+        Matmul matmul = (Matmul)blas->matmul;
+        BNNSFilterParameters options = {.n_threads = threads};
+        ssize_t needed = matmul_workspace(false, true, 1.0f, &a, &b, &c, &options);
+        if (needed < 0 || (size_t)needed > job->workspace_size ||
+            matmul(false, true, 1.0f, &a, &b, &c, job->workspace, &options) != 0) {
+            atomic_store_explicit(&job->ordinary, false, memory_order_relaxed);
+            return REDWOOD_OK;
         }
     }
     return context->is_cancelled(context->cancellation_context) ? REDWOOD_CANCELLED : REDWOOD_OK;
-}
-
-static RedwoodStatus run_shared_blas(void *opaque, size_t tile, size_t worker) {
-    (void)worker;
-    SharedBlas *shared = opaque;
-    const RedwoodKernelContext *context = shared->job->context;
-    pthread_mutex_lock(&shared->mutex);
-    uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
-    if (!now || now >= shared->deadline ||
-        (tile == 0 && !shared->job->compact && redwood_blas(context)->get_threading() != 0)) {
-        shared->declined = true;
-    }
-    if (++shared->arrived == shared->workers || shared->declined) {
-        pthread_cond_broadcast(&shared->changed);
-    }
-    // The pool may provide fewer concurrent workers than it advertises.
-    while (!shared->declined && shared->arrived < shared->workers) {
-        now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
-        if (!now || now >= shared->deadline || context->is_cancelled(context->cancellation_context)) {
-            shared->declined = true;
-        } else {
-            const struct timespec remaining = {.tv_sec = 0, .tv_nsec = (long)(shared->deadline - now)};
-            if (pthread_cond_timedwait_relative_np(&shared->changed, &shared->mutex, &remaining) != 0 &&
-                shared->arrived < shared->workers) {
-                shared->declined = true;
-            }
-        }
-        if (shared->declined) {
-            pthread_cond_broadcast(&shared->changed);
-        }
-    }
-    if (shared->declined) {
-        pthread_mutex_unlock(&shared->mutex);
-        return context->is_cancelled(context->cancellation_context) ? REDWOOD_CANCELLED : REDWOOD_OK;
-    }
-    if (tile != 0) {
-        while (!shared->done) {
-            pthread_cond_wait(&shared->changed, &shared->mutex);
-        }
-        pthread_mutex_unlock(&shared->mutex);
-        return REDWOOD_OK;
-    }
-    pthread_mutex_unlock(&shared->mutex);
-    const RedwoodStatus status = multiply_blas(shared->job);
-    pthread_mutex_lock(&shared->mutex);
-    shared->done = true;
-    pthread_cond_broadcast(&shared->changed);
-    pthread_mutex_unlock(&shared->mutex);
-    return status;
-}
-
-static RedwoodStatus try_shared_blas(BlasTask *job, bool *completed) {
-    const RedwoodThreadPool *pool = job->context->thread_pool;
-    if (job->compact || pool->worker_count == 1) {
-        RedwoodStatus status = multiply_blas(job);
-        *completed = atomic_load_explicit(&job->ordinary, memory_order_relaxed);
-        return status;
-    }
-    uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
-    if (!now) {
-        *completed = false;
-        return REDWOOD_OK;
-    }
-    SharedBlas shared = {
-        .job = job, .mutex = PTHREAD_MUTEX_INITIALIZER, .changed = PTHREAD_COND_INITIALIZER,
-        .deadline = now + UINT64_C(2000000), .workers = pool->worker_count,
-    };
-    const RedwoodStatus status = pool->run(pool->context, pool->worker_count, run_shared_blas, &shared);
-    pthread_cond_destroy(&shared.changed);
-    pthread_mutex_destroy(&shared.mutex);
-    *completed = status == REDWOOD_OK && shared.done;
-    return status;
 }
 
 static RedwoodStatus try_blas(
@@ -1337,7 +1251,7 @@ static RedwoodStatus try_blas(
     const RedwoodBlas *blas = redwood_blas(context);
     if (!blas_workspace(p) ||
         (compact ? (!use_bnns || !blas->matmul_workspace || !blas->matmul)
-                 : (!blas->get_threading || !blas_thread_limit(workers)))) {
+                 : (workers < 4 || workers > 32 || !blas->get_threading || !blas->set_threading))) {
         return REDWOOD_OK;
     }
     /* INT8 codes and BF16 weight scales are exact in the compact BF16 operands. */
@@ -1375,9 +1289,8 @@ static RedwoodStatus try_blas(
         if (status != REDWOOD_OK) {
             return status;
         }
-        bool completed;
-        status = try_shared_blas(&job, &completed);
-        if (status != REDWOOD_OK || !completed) {
+        status = multiply_blas(&job);
+        if (status != REDWOOD_OK || !atomic_load_explicit(&job.ordinary, memory_order_relaxed)) {
             return status;
         }
         status = pool->run(pool->context, job.rows, finish_output, &job);
