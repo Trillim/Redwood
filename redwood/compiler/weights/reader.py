@@ -62,7 +62,9 @@ def _checkpoint_file(directory: Path) -> Path | None:
     return candidates[0]
 
 
-def _load_checkpoint(name: str, location: Path) -> _Checkpoint:
+def _load_checkpoint(
+    name: str, location: Path, *, config: dict[str, JsonValue] | None = None
+) -> _Checkpoint:
     location = location.absolute()
     path = _checkpoint_file(location) if location.is_dir() else location
     if path is None:
@@ -75,7 +77,8 @@ def _load_checkpoint(name: str, location: Path) -> _Checkpoint:
                 return _load_gguf(name, path)
     directory = path.parent
     config_path = directory / "config.json"
-    config = _json_object(config_path.read_bytes()) if config_path.is_file() else {}
+    if config is None:
+        config = _json_object(config_path.read_bytes()) if config_path.is_file() else {}
     weight_map: dict[str, str] = {}
     if path.name.endswith(".index.json"):
         weight_map = _CheckpointIndex.model_validate(

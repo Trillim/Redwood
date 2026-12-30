@@ -1,12 +1,15 @@
 from __future__ import annotations
 
+from typing import cast
+
 from pydantic import ConfigDict, JsonValue, TypeAdapter
 
 from ...rdl.core import Graph
 from ..compiler_pydantic_models import _CompileRequest
+from ..weights.prepare import _Recipe
 
 
-def _trace(request: _CompileRequest) -> Graph:
+def _trace(request: _CompileRequest) -> tuple[Graph, _Recipe | None]:
     filename = str(request.rdl_path)
     namespace: dict[str, object] = {"__name__": "__rdl__", "__file__": filename}
     try:
@@ -29,4 +32,7 @@ def _trace(request: _CompileRequest) -> Graph:
         graph._processing = TypeAdapter(
             dict[str, JsonValue], config=ConfigDict(strict=True)
         ).validate_python(processing)
-    return graph
+    prepare = namespace.get("prepare")
+    if prepare is not None and not callable(prepare):
+        raise TypeError(f"{filename}: prepare must be callable")
+    return graph, cast(_Recipe | None, prepare)

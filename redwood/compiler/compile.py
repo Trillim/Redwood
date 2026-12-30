@@ -28,6 +28,7 @@ from .passes.validate import _validate
 from .passes.verify import _verify, _verify_plan
 from .passes.walk import _collect_checkpoints
 from .weights.bundle import _compact_weights, _plan_weights, _write_weights
+from .weights.prepare import _prepare
 from .weights.resolve import _resolve_payloads, _resolve_weights
 from .weights.weights_dataclasses import _WeightRequest
 
@@ -60,15 +61,21 @@ def _compile_model(
         if progress is not None:
             progress(message)
 
+    scratch: tempfile.TemporaryDirectory[str] | None = None
     try:
         report("Tracing and validating RDL")
-        graph = _trace(request)
+        graph, recipe = _trace(request)
         _validate(graph)
-        processing = _processing(graph, request.checkpoints, temporary)
         report("Resolving checkpoint tensors")
         assert graph._region is not None
         _collect_checkpoints(graph._region, request.checkpoints)
-        weights = _resolve_weights(graph, request.checkpoints)
+        prepared = None
+        if recipe is not None:
+            report("Preparing checkpoint tensors")
+            scratch = tempfile.TemporaryDirectory(prefix="redwood-weights-")
+            prepared = _prepare(recipe, request.checkpoints, Path(scratch.name))
+        processing = _processing(graph, request.checkpoints, temporary)
+        weights = _resolve_weights(graph, request.checkpoints, prepared)
         report("Inferring shapes and dtypes")
         inference = _infer(
             graph,
@@ -203,6 +210,12 @@ def _compile_model(
                 + len(serialized.encode())
             )
             temporary.peak = max(temporary.peak, temporary.compiled)
+            if scratch is not None:
+                temporary.peak += sum(
+                    p.stat().st_size
+                    for p in Path(scratch.name).rglob("*")
+                    if p.is_file()
+                )
             _verify_plan(executable, None, manifest, temporary.constants)
             return executable
         (temporary / "executable.json").write_text(serialized)
@@ -215,5 +228,7 @@ def _compile_model(
         report(f"Compiled model written to {output}")
         return executable
     finally:
+        if scratch is not None:
+            scratch.cleanup()
         if isinstance(temporary, Path) and temporary.exists():
             shutil.rmtree(temporary)

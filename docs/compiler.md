@@ -45,6 +45,33 @@ PyTorch and safetensors use the same quantization rules. Keep any required `conf
 
 A binding can also supply tokenizer or feature-extractor assets. Express an adapter's computation in RDL and supply its checkpoint path during compilation.
 
+### Preparing weights in RDL
+
+Use the original checkpoint names whenever possible. For example, a projection stored as BF16 can be requested as `Weight("base.proj.weight", dtype="grp_int4")`. The compiler handles the conversion.
+
+For weights that need more than a dtype change, define `prepare(checkpoints)` in the RDL. The compiler calls it once before resolving graph weights. For example, this recipe combines two matrices that the graph reads as `BASE["gate_up.weight"]`.
+
+```python
+import numpy as np
+from redwood.rdl import *
+
+BASE = Model("base")
+
+def prepare(checkpoints):
+    base = checkpoints[BASE.root]
+    weights = base.load()
+    joined = np.concatenate((weights["gate.weight"], weights["up.weight"]))
+    base.put("gate_up.weight", joined, dtype="bf16")
+```
+
+- `load()` exposes the original tensors to the graph and returns a read-only mapping of input names to NumPy arrays. Accessing a BF16 tensor converts it to FP32. Use `raw(name)` to read its original bits. Packed GGUF tensors require format-specific handling.
+- `load("shard.st")` reads a named safetensors file from the bound directory without adding all its tensors to the graph. For custom formats, read data from `base.path` and register just the tensors the graph needs.
+- `put(name, values)` adds or replaces a weight. By default, the NumPy dtype determines the stored dtype. For large matrices, fill `allocate(name, shape, dtype="fp16")` in slices. BF16 destinations accept raw 16-bit words.
+- `reinterpret(name, dtype)` changes the interpretation of each element without changing its bits or width. For example, use `"uint8"` when the graph unpacks an 8-bit encoding itself.
+- `config` contains the loaded checkpoint configuration. Changes affect weight resolution for this compilation only. Use `load(config=...)` to supply an explicit configuration in place of the source config.
+
+RDL is executable Python. Review recipes before running them and treat checkpoint contents as data. The compiler removes temporary weights on success or failure. Recipes also run during `--dry-run` and can require substantial temporary disk space. Peak disk estimates include the prepared weights. Recipe array allocations depend on the operations in the RDL.
+
 ### Conversion memory
 
 Redwood streams weight data from all three formats. It limits each payload read to 8 MiB and sizes conversion batches to account for padding and temporary arrays. Large weights can span many batches. A quantizer that needs one scale for a whole row or tensor can scan it twice.

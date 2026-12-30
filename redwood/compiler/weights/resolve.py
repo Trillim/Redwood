@@ -274,6 +274,7 @@ def _entry(
 def _resolve_weights(
     graph: Graph,
     checkpoints: Mapping[str, Path],
+    prepared: Mapping[str, _Checkpoint] | None = None,
 ) -> _WeightIndex:
     """Bind checkpoint-qualified logical identities before shape inference."""
     if graph._region is None:
@@ -291,7 +292,11 @@ def _resolve_weights(
             location = checkpoints.get(weight._model_name)
             if location is None:
                 raise ValueError(f"missing checkpoint binding: {weight._model_name}")
-            checkpoint = _load_checkpoint(weight._model_name, location)
+            checkpoint = (
+                prepared.get(weight._model_name) if prepared is not None else None
+            )
+            if checkpoint is None:
+                checkpoint = _load_checkpoint(weight._model_name, location)
             config = _CheckpointConfig.model_validate(checkpoint.config)
             configurations[weight._model_name] = config
             checkpoint.aliases = {
