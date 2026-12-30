@@ -70,10 +70,13 @@ def _compile_model(
         assert graph._region is not None
         _collect_checkpoints(graph._region, request.checkpoints)
         prepared = None
+        recipe_files: set[Path] = set()
         if recipe is not None:
             report("Preparing checkpoint tensors")
             scratch = tempfile.TemporaryDirectory(prefix="redwood-weights-")
-            prepared = _prepare(recipe, request.checkpoints, Path(scratch.name))
+            prepared = _prepare(
+                recipe, request.checkpoints, Path(scratch.name), outputs=recipe_files
+            )
         processing = _processing(graph, request.checkpoints, temporary)
         weights = _resolve_weights(graph, request.checkpoints, prepared)
         report("Inferring shapes and dtypes")
@@ -139,7 +142,7 @@ def _compile_model(
         else:
             bundle = temporary / "weights.bin"
             payloads = _resolve_payloads(weights, representations)
-            manifest = _write_weights(payloads, bundle)
+            manifest = _write_weights(payloads, bundle, recipe_files=recipe_files)
         if request.depth != "none":
             assert bundle is not None
             report("Benchmarking representative kernel workloads")

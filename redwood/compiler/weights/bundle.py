@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 import struct
+from collections import Counter
 from collections.abc import Iterable
+from collections.abc import Set as AbstractSet
 from pathlib import Path
 
 from ...rdl.core.types import DType
@@ -57,6 +59,8 @@ def _plan_weights(
 def _write_weights(
     weights: Iterable[_ResolvedWeight],
     destination: Path,
+    *,
+    recipe_files: AbstractSet[Path] = frozenset(),
 ) -> _WeightManifest:
     weights = list(weights)
     manifest, header, work = _plan_weights(weights)
@@ -66,6 +70,13 @@ def _write_weights(
     temporary = destination.with_suffix(destination.suffix + ".partial")
     if destination in source_paths or temporary in source_paths:
         raise ValueError("weight bundle destination overlaps a checkpoint source")
+    # Several packings can read the same prepared tensor. Count only distinct writes.
+    uses = Counter(
+        source.path
+        for weight, _ in work
+        for source in weight.sources
+        if source.path in recipe_files
+    )
     destination.parent.mkdir(parents=True, exist_ok=True)
     try:
         with temporary.open("w+b", buffering=_CHUNK_BYTES) as output:
@@ -79,8 +90,15 @@ def _write_weights(
                         )
                     output.seek(manifest.data_start + offset + position)
                     output.write(data)
+                for source in weight.sources:
+                    if source.path in uses:
+                        _unchanged(source)
+                        uses[source.path] -= 1
+                        if not uses[source.path]:
+                            source.path.unlink()
             for source in sources:
-                _unchanged(source)
+                if source.path not in uses:
+                    _unchanged(source)
         temporary.replace(destination)
     finally:
         temporary.unlink(missing_ok=True)

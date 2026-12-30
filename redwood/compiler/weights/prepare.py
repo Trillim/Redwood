@@ -152,7 +152,11 @@ _Recipe = Callable[[dict[str, _RecipeCheckpoint]], None]
 
 
 def _prepare(
-    recipe: _Recipe, paths: Mapping[str, Path], scratch: Path
+    recipe: _Recipe,
+    paths: Mapping[str, Path],
+    scratch: Path,
+    *,
+    outputs: set[Path] | None = None,
 ) -> dict[str, _Checkpoint]:
     bindings: dict[str, _RecipeCheckpoint] = {}
     for i, (name, path) in enumerate(paths.items()):
@@ -160,6 +164,9 @@ def _prepare(
         directory.mkdir()
         bindings[name] = _RecipeCheckpoint(name, path, directory)
     recipe(bindings)
+    if outputs is not None:
+        for checkpoint in bindings.values():
+            outputs.update(checkpoint._outputs.values())
     return {
         name: cp._finish() for name, cp in bindings.items() if cp._checkpoint.tensors
     }
