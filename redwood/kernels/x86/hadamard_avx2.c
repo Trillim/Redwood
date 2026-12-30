@@ -70,7 +70,15 @@ REDWOOD_AVX2 static RedwoodStatus transform(void *opaque, size_t index, size_t w
         if ((initial & 255) == 0 && cancelled(task)) return REDWOOD_CANCELLED;
         __m256 x = _mm256_loadu_ps((const float *)task->x + source + initial);
         __m256 signs = _mm256_loadu_ps((const float *)task->signs + column + initial);
-        _mm256_storeu_ps(y + initial, _mm256_mul_ps(x, signs));
+        // Complete the first three butterfly stages while each block is in registers.
+        __m256 v = _mm256_mul_ps(x, signs);
+        __m256 swap = _mm256_permute_ps(v, 0xb1);
+        v = _mm256_blend_ps(_mm256_add_ps(v, swap), _mm256_sub_ps(swap, v), 0xaa);
+        swap = _mm256_permute_ps(v, 0x4e);
+        v = _mm256_blend_ps(_mm256_add_ps(v, swap), _mm256_sub_ps(swap, v), 0xcc);
+        swap = _mm256_permute2f128_ps(v, v, 0x01);
+        v = _mm256_blend_ps(_mm256_add_ps(v, swap), _mm256_sub_ps(swap, v), 0xf0);
+        _mm256_storeu_ps(y + initial, v);
     }
     for (size_t lane = initial; lane < p->block_size; ++lane) {
         if ((lane & 255) == 0 && cancelled(task)) {
@@ -80,7 +88,7 @@ REDWOOD_AVX2 static RedwoodStatus transform(void *opaque, size_t index, size_t w
         float sign = redwood_load(task->signs, column + lane, REDWOOD_FP32).f;
         y[lane] = x * sign;
     }
-    for (size_t half = 1; half < p->block_size; half *= 2) {
+    for (size_t half = p->block_size >= 8 ? 8 : 1; half < p->block_size; half *= 2) {
         for (size_t group = 0; group < p->block_size; group += 2 * half) {
             size_t lane = 0;
 

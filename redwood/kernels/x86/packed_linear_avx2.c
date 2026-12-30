@@ -244,6 +244,28 @@ REDWOOD_AVX2 static inline RedwoodStatus packed_activation_dot(
     const int8_t *codes = a->codes + first_row * a->width;
     const float *activation_scales = a->scales + first_row * a->groups;
     const __m256i ones = _mm256_set1_epi16(1);
+    if (rows == 1 && dtype == REDWOOD_GRP_INT4) {
+        __m256 sum = _mm256_setzero_ps();
+        for (size_t g = 0; g < a->groups; ++g) {
+            if (g % 8 == 0 && a->context->is_cancelled(a->context->cancellation_context)) {
+                return REDWOOD_CANCELLED;
+            }
+            uint16_t bits;
+            memcpy(&bits, scales + g * 2, sizeof(bits));
+            float scale = redwood_bf16(bits);
+            if (!isfinite(scale) || fabsf(scale) > 0x1p40f) {
+                return REDWOOD_OK;
+            }
+            __m256i w = packed_q8_weights(low + g * 16, NULL, REDWOOD_GRP_INT4);
+            __m256i x = _mm256_loadu_si256((const __m256i *)(codes + g * 32));
+            __m256i dots = _mm256_madd_epi16(packed_pair_products(w, x), ones);
+            __m256 combined = _mm256_set1_ps(scale * activation_scales[g]);
+            sum = _mm256_add_ps(sum, _mm256_mul_ps(_mm256_cvtepi32_ps(dots), combined));
+        }
+        sums[0] = packed_sum_f32(sum);
+        *used = true;
+        return REDWOOD_OK;
+    }
     __m256 output[PACKED_Q5_PREFILL_TILE];
     for (size_t row = 0; row < rows; ++row) {
         output[row] = _mm256_setzero_ps();

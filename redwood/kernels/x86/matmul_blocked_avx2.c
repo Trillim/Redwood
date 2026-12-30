@@ -244,6 +244,32 @@ SIMD static RedwoodStatus multiply(void *opaque, size_t lane, size_t worker) {
     return REDWOOD_OK;
 }
 
+// A single input row can use the column vectors directly, without packing a GEMM panel.
+SIMD static RedwoodStatus vector_product(void *opaque, size_t tile, size_t worker) {
+    (void)worker;
+    const Task *task = opaque;
+    const RedwoodMatmulParameters *p = task->p;
+    size_t first = tile * 4;
+    __m256 sums[4] = {0};
+    for (size_t k = 0; k < p->k; k += 8) {
+        if (!(k % 1024) && task->context->is_cancelled(task->context->cancellation_context)) {
+            return REDWOOD_CANCELLED;
+        }
+        __m256 x = load8(task->input, k, p->a_dtype);
+        for (size_t i = 0; i < 4; ++i) {
+            __m256 w = load8(task->weight, (first + i) * p->b_col_stride + k, p->a_dtype);
+            sums[i] = _mm256_fmadd_ps(x, w, sums[i]);
+        }
+    }
+    for (size_t i = 0; i < 4; ++i) {
+        __m128 pair = _mm_add_ps(_mm256_castps256_ps128(sums[i]), _mm256_extractf128_ps(sums[i], 1));
+        pair = _mm_hadd_ps(pair, pair);
+        RedwoodValue value = {.f = _mm_cvtss_f32(_mm_hadd_ps(pair, pair))};
+        redwood_store(task->output, first + i, p->out_dtype, value);
+    }
+    return REDWOOD_OK;
+}
+
 REDWOOD_KERNEL RedwoodStatus redwood_x86_matmul_blocked_avx2(void *const *outputs, const void *const *inputs,
                                                              void *scratch, const void *parameters,
                                                              const RedwoodKernelContext *context) {
@@ -257,6 +283,9 @@ REDWOOD_KERNEL RedwoodStatus redwood_x86_matmul_blocked_avx2(void *const *output
     size_t tiles = p->batches * ((p->m + ROWS - 1) / ROWS) * ((p->n + COLUMNS - 1) / COLUMNS);
     size_t lanes = tiles < LANES ? tiles : LANES;
     Task task = {outputs[0], inputs[0], inputs[1], p, context, scratch, lanes};
+    if (p->m == 1 && p->batches == 1 && p->b_row_stride == 1 && p->k >= 256) {
+        return context->thread_pool->run(context->thread_pool->context, p->n / 4, vector_product, &task);
+    }
     return context->thread_pool->run(context->thread_pool->context, lanes, multiply, &task);
 }
 
