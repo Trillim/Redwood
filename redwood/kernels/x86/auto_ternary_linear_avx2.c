@@ -263,6 +263,8 @@ AVX2 static RedwoodStatus prepare_sums(Task *task) {
 AVX2 static RedwoodStatus project_one(const Task *task, size_t column, size_t groups, float *total) {
     size_t count = task->p->width / LOWBIT_WIDTH;
     size_t first = column * groups;
+    enum { LOOKAHEAD = 16 };
+    size_t remaining = (task->p->outputs - column) * groups;
     const uint8_t *weights = task->weight + first * LOWBIT_BYTES;
     const uint8_t *scales = task->weight + task->p->outputs * groups * LOWBIT_BYTES + first * 2;
     const int8_t *x = task->codes;
@@ -276,6 +278,11 @@ AVX2 static RedwoodStatus project_one(const Task *task, size_t column, size_t gr
         }
         size_t stop = count - g > 256 ? g + 256 : count;
         for (; g + 4 <= stop; g += 4) {
+            if (remaining - g > LOOKAHEAD + 2) {
+                const char *next = (const char *)(weights + (g + LOOKAHEAD) * LOWBIT_BYTES);
+                _mm_prefetch(next, _MM_HINT_NTA);
+                _mm_prefetch(next + 64, _MM_HINT_NTA);
+            }
             __m256i products[4];
             for (size_t j = 0; j < 4; ++j) {
                 products[j] = packed_dot(x + (g + j) * LOWBIT_WIDTH, weights + (g + j) * LOWBIT_BYTES, &invalid);
