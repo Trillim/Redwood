@@ -44,6 +44,7 @@ build-backend = "hatchling.build"
 [dependency-groups]
 dev = [
     "hypothesis==6.168.1",
+    "msgspec==0.23.0",
     "pytest==9.1.1",
     "ruff==0.16.9",
     "taskipy==1.14.1",
@@ -51,7 +52,7 @@ dev = [
 ]
 
 [tool.taskipy.tasks]
-lint = "ruff check ."
+lint = "ruff check . && python scripts/lint_kernels.py"
 fmt = "ruff format ."
 test = "pytest ."
 check = "task lint && ty check redwood tests && task test"
