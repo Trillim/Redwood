@@ -453,7 +453,6 @@ static RedwoodStatus blas_tile(const RedwoodAttentionTask *task, size_t index,
 static RedwoodStatus blas_task(void *opaque, size_t slot, size_t worker) {
     (void)worker;
     const RedwoodAttentionTask *task = opaque;
-    const RedwoodBlas *blas = redwood_blas(task->context);
     const RedwoodAttentionParameters *p = task->parameters;
     size_t slots = blas_slots(p);
     size_t jobs = p->heads * blas_tiles(p);
@@ -462,19 +461,13 @@ static RedwoodStatus blas_task(void *opaque, size_t slot, size_t worker) {
         packed_rows(p->kv_heads, p->length, p->key_dim, p->k_strides) +
         slot * BLAS_QUERY_TILE * (p->length + p->value_dim);
     float *result = scores + BLAS_QUERY_TILE * p->length;
-    unsigned previous = blas->get_threading();
-    bool restore = previous != 1 && blas->set_threading(1) == 0;
-    RedwoodStatus status = REDWOOD_OK;
     for (size_t index = slot; index < jobs; index += slots) {
-        status = blas_tile(task, index, scores, result);
+        RedwoodStatus status = blas_tile(task, index, scores, result);
         if (status != REDWOOD_OK) {
-            break;
+            return status;
         }
     }
-    if (restore) {
-        (void)blas->set_threading(previous);
-    }
-    return status;
+    return REDWOOD_OK;
 }
 #endif
 
@@ -516,7 +509,7 @@ REDWOOD_KERNEL RedwoodStatus redwood_scalar_attention_mask(
                 return status;
             }
         }
-        return context->thread_pool->run(context->thread_pool->context, blas_slots(p), blas_task, &task);
+        return redwood_run_blas(context, blas_slots(p), blas_task, &task);
     }
 #endif
     size_t tiles = p->queries / 16 + (p->queries % 16 != 0);
