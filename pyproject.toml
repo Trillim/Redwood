@@ -51,7 +51,7 @@ dev = [
 ]
 
 [tool.taskipy.tasks]
-lint = "ruff check ."
+lint = "ruff check . && python scripts/lint_kernels.py"
 fmt = "ruff format ."
 test = "pytest ."
 check = "task lint && ty check redwood tests && task test"
