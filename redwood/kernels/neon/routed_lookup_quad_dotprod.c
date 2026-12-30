@@ -92,6 +92,7 @@ static bool split_table(Task *t) {
 DOTPROD static RedwoodStatus project(void *opaque, size_t task, size_t worker) {
     (void)worker;
     const Task *t = opaque;
+    if (t->context->is_cancelled(t->context->cancellation_context)) return REDWOOD_CANCELLED;
     const Parameters *p = t->p;
     size_t item = task / t->tiles, row = task % t->tiles * TILE;
     size_t expert = (size_t)t->indices[item];
@@ -104,7 +105,7 @@ DOTPROD static RedwoodStatus project(void *opaque, size_t task, size_t worker) {
     size_t i = 0;
     if (t->split) {
         for (; i + 4 <= groups; i += 4) {
-            if (!(i % 64) && t->context->is_cancelled(t->context->cancellation_context)) return REDWOOD_CANCELLED;
+            if (i && !(i % 64) && t->context->is_cancelled(t->context->cancellation_context)) return REDWOOD_CANCELLED;
             int8x16x4_t a = vld4q_s8(x + i * 16);
             for (size_t j = 0; j < count; ++j) {
                 size_t index = base + j * groups + i;
@@ -146,6 +147,7 @@ REDWOOD_KERNEL RedwoodStatus redwood_neon_routed_lookup_quad_dotprod(
     const void *parameters, const RedwoodKernelContext *context
 ) {
     (void)scratch;
+    if (context->is_cancelled(context->cancellation_context)) return REDWOOD_CANCELLED;
     const Parameters *p = parameters;
     if (!p->tokens || !p->routes) return REDWOOD_OK;
     size_t tiles = (p->rows + TILE - 1) / TILE;
@@ -155,21 +157,12 @@ REDWOOD_KERNEL RedwoodStatus redwood_neon_routed_lookup_quad_dotprod(
 }
 
 REDWOOD_KERNEL const char *redwood_neon_routed_lookup_quad_dotprod_rdl(void) {
-    return "from redwood.rdl import *\n"
+    return "from redwood.rdl import RoutedLookup, Tensor\n"
            "from redwood.compiler.kernels.bindings import _contiguous_strides\n"
            "physical_inputs = ('x', 'indices', 'codes', 'scales', 'values')\n"
            "def pattern(x: Tensor, indices: Tensor, codes: Tensor, scales: Tensor,\n"
            "            values: Tensor) -> tuple[Tensor, ...]:\n"
-           "    tokens, routes = Dim(indices, 0), Dim(indices, 1)\n"
-           "    rows, groups = Dim(codes, 1), Dim(scales, 2)\n"
-           "    selected = Gather(codes, indices=indices)\n"
-           "    scale_ids = Gather(scales, indices=indices)\n"
-           "    decoded = Gather(values, indices=Reshape(Cast(selected, \"int64\"), (-1, 1)))\n"
-           "    scale = Cast(scale_ids, \"fp32\")\n"
-           "    blocks = Reshape(decoded, (tokens, routes, rows, groups, -1))\n"
-           "    scaled = Mul(blocks, Reshape(scale, (tokens, routes, rows, groups, 1)))\n"
-           "    weights = Reshape(scaled, (tokens, routes, rows, Dim(x, 3)))\n"
-           "    return (Matmul(x, Permute(weights, (0, 1, 3, 2))),)\n"
+           "    return (RoutedLookup(x, indices, codes, scales, values),)\n"
            "def bind(c):\n"
            "    inputs = tuple(c.inputs[name] for name in physical_inputs)\n"
            "    x, indices, codes, scales, values = inputs\n"
