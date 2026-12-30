@@ -61,11 +61,11 @@ kernel void vector_norm(
     uint2 row [[threadgroup_position_in_grid]],
     uint tid [[thread_index_in_threadgroup]], uint2 workers [[threads_per_threadgroup]]
 ) {
-    uint base = row.y * p.width;
+    size_t base = size_t(row.y) * p.width;
     x += base;
     residual += base;
     updated += base;
-    output += base;
+    output += base * (p.output_type == FP32 ? 2 : 1);
     threadgroup float partials[32];
     float4 v = 0, w = 0;
     if (tid < p.width / 4) {
@@ -79,7 +79,11 @@ kernel void vector_norm(
     float sum = row_sum(dot(v, v), tid, workers.x, partials);
     if (tid < p.width / 4) {
         float4 y = v / sqrt(sum / float(p.width) + p.eps) * (w + p.weight_offset);
-        reinterpret_cast<device packed_ushort4 *>(output)[tid] = round_vector(y);
+        if (p.output_type == FP32) {
+            reinterpret_cast<device packed_float4 *>(output)[tid] = y;
+        } else {
+            reinterpret_cast<device packed_ushort4 *>(output)[tid] = round_vector(y);
+        }
     }
 }
 
@@ -204,7 +208,7 @@ REDWOOD_KERNEL RedwoodStatus redwood_metal_residual_norm(
     }
     if (p->width <= 4096 && p->width % 4 == 0 &&
         !p->centered && p->x_type == REDWOOD_BF16 && p->residual_type == REDWOOD_BF16 &&
-        p->sum_type == REDWOOD_BF16 && p->output_type == REDWOOD_BF16 &&
+        p->sum_type == REDWOOD_BF16 && (p->output_type == REDWOOD_BF16 || p->output_type == REDWOOD_FP32) &&
         (p->weight_type == REDWOOD_BF16 || p->weight_type == REDWOOD_FP32)) {
         size_t group = (p->width + 127) / 128 * 32;
         const RedwoodMetalGrid grid = {{group, p->rows, 1}, {group, 1, 1}};

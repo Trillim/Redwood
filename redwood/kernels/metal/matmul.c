@@ -30,6 +30,19 @@ static inline void store_value(device uchar *data, size_t index, float value, ui
     else reinterpret_cast<device half *>(data)[index] = half(value);
 }
 
+kernel void row_product(
+    device const float *a [[buffer(0)]], device const float *b [[buffer(1)]],
+    device float *out [[buffer(2)]], constant Matrix &p [[buffer(3)]],
+    uint col [[thread_position_in_grid]]
+) {
+    if (col >= p.n) return;
+    float sum = 0;
+    for (uint k = 0; k < p.k; ++k) {
+        sum = fma(a[k], b[k * p.n + col], sum);
+    }
+    out[col] = sum;
+}
+
 kernel void short_product(
     device const ushort *a [[buffer(0)]], device const ushort *b [[buffer(1)]],
     device ushort *out [[buffer(2)]], constant Matrix &p [[buffer(3)]],
@@ -116,6 +129,29 @@ kernel void matmul(
     simdgroup_float8x8 sum[2][2];
     for (uint i = 0; i < 2; ++i) {
         for (uint j = 0; j < 2; ++j) sum[i][j] = simdgroup_float8x8(0);
+    }
+    // A full contiguous FP32 tile needs neither repacking nor a threadgroup barrier.
+    if (p.a_bytes == 4 && p.b_bytes == 4 && p.out_bytes == 4 &&
+        p.a_col == 1 && p.b_col == 1 && p.a_row == p.k && p.b_row == p.n &&
+        p.m >= 64 && p.n >= 128 && p.k && p.k % 8 == 0 && p.m - m >= tile && p.n - n >= tile) {
+        auto lhs = reinterpret_cast<device const float *>(a) + base.a + size_t(m + row) * p.a_row;
+        auto rhs = reinterpret_cast<device const float *>(b) + base.b + n + col;
+        auto dst = reinterpret_cast<device float *>(out) + (size_t(group.z) * p.m + m + row) * p.n + n + col;
+        for (uint k = 0; k < p.k; k += 8) {
+            simdgroup_float8x8 right[2];
+            for (uint j = 0; j < 2; ++j) simdgroup_load(right[j], rhs + size_t(k) * p.b_row + j * 8, p.b_row);
+            for (uint i = 0; i < 2; ++i) {
+                simdgroup_float8x8 left;
+                simdgroup_load(left, lhs + size_t(i * 8) * p.a_row + k, p.a_row);
+                for (uint j = 0; j < 2; ++j) {
+                    simdgroup_multiply_accumulate(sum[i][j], left, right[j], sum[i][j]);
+                }
+            }
+        }
+        for (uint i = 0; i < 2; ++i) {
+            for (uint j = 0; j < 2; ++j) simdgroup_store(sum[i][j], dst + size_t(i * 8) * p.n + j * 8, p.n);
+        }
+        return;
     }
     for (uint k = 0; k < p.k; k += tile) {
         for (uint i = tid; i < tile * tile; i += 128) {
@@ -227,6 +263,14 @@ REDWOOD_KERNEL RedwoodStatus redwood_metal_matmul(
         {p->k ? inputs[0] : outputs[0], 0}, {p->k ? inputs[1] : outputs[0], 0},
         {outputs[0], 0}, {&matrix, sizeof(matrix)}
     };
+    // One output row leaves almost all of a square matrix tile unused.
+    if (p->rank == 0 && p->m == 1 && p->n >= 65536 && p->k && p->k <= 256 &&
+        p->a_col_stride == 1 && p->b_col_stride == 1 && p->b_row_stride == p->n &&
+        p->n <= UINT32_MAX / p->k && p->a_dtype == REDWOOD_FP32 &&
+        p->b_dtype == REDWOOD_FP32 && p->out_dtype == REDWOOD_FP32) {
+        const RedwoodMetalGrid row = {{p->n, 1, 1}, {128, 1, 1}};
+        return REDWOOD_METAL_DISPATCH(context, redwood_metal_matmul, "row_product", bindings, row);
+    }
     // Flatten contiguous batches when every row uses the same right matrix.
     size_t rows = p->batches * p->m;
     if (matrix.a_bf16 && matrix.b_bf16 && matrix.out_bf16 && p->k == 16 &&

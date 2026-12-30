@@ -77,6 +77,7 @@ kernel void vector_norm(
     if (tid < p.width / 4) {
         v = read_bf16(x, tid);
         w = p.weight_dtype == FP32 ? float4(reinterpret_cast<device const packed_float4 *>(weight)[tid])
+                                   : p.weight_dtype == FP16 ? float4(reinterpret_cast<device const packed_half4 *>(weight)[tid])
                                    : read_bf16(weight, tid);
     }
     float sum = row_sum(dot(v, v), tid, workers.x, partials);
@@ -211,7 +212,7 @@ REDWOOD_KERNEL RedwoodStatus redwood_metal_rmsnorm(
     if (p->width <= 4096 && p->width % 4 == 0 &&
         p->column_stride == 1 && p->input_dtype == REDWOOD_BF16 &&
         p->output_dtype == REDWOOD_BF16 &&
-        (p->weight_dtype == REDWOOD_BF16 || p->weight_dtype == REDWOOD_FP32)) {
+        (p->weight_dtype == REDWOOD_BF16 || p->weight_dtype == REDWOOD_FP16 || p->weight_dtype == REDWOOD_FP32)) {
         size_t group = (p->width + 127) / 128 * 32;
         const RedwoodMetalGrid grid = {{group, p->rows, 1}, {group, 1, 1}};
         return REDWOOD_METAL_DISPATCH(context, redwood_metal_rmsnorm, "vector_norm", bindings, grid);

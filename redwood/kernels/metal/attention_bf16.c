@@ -246,32 +246,27 @@ kernel void merge(
     uint width = p.value_dim, stride = width + 4, column = group.x * 32 + lane;
     size_t row = size_t(group.z) * p.heads + group.y;
     partial += row * blocks * stride;
-    threadgroup float maxima[16], masses[16], sums[16][32];
+    threadgroup float maxima[32], masses[32], sums[32][32+1];
     float high = -INFINITY;
-    for (uint i = lane + simd * 32; i < blocks; i += 512) high = max(high, partial[i * stride + width]);
+    for (uint i = lane + simd * 32; i < blocks; i += 1024) high = max(high, partial[i * stride + width]);
     high = simd_max(high);
     if (!lane) maxima[simd] = high;
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    high = simd_max(maxima[lane & 15]);
+    high = simd_max(maxima[lane]);
     if (high == -INFINITY) high = 0;
     float acc = 0, mass = 0;
-    for (uint i = simd; i < blocks; i += 16) {
+    for (uint i = simd; i < blocks; i += 32) {
         float weight = fast::exp2(partial[i * stride + width] - high);
         mass = fma(weight, partial[i * stride + width + 1], mass);
         acc = fma(weight, partial[i * stride + column], acc);
     }
     if (!lane) masses[simd] = mass;
-    sums[simd][lane] = acc;
+    sums[lane][simd] = acc;
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (simd) return;
-    mass = 0;
-    acc = 0;
-    #pragma unroll
-    for (uint i = 0; i < 16; ++i) {
-        mass += masses[i];
-        acc += sums[i][lane];
-    }
-    write_value(out, row * width + column, p.output_dtype, mass > 0 ? acc / mass : 0);
+    // Each SIMD group now reduces one column across all partitions.
+    mass = simd_sum(masses[lane]);
+    float total = simd_sum(sums[simd][lane]);
+    if (!lane) write_value(out, row * width + group.x * 32 + simd, p.output_dtype, mass > 0 ? total / mass : 0);
 }
 
 // BF16 tiles are staged as raw bits in half matrices.
@@ -592,7 +587,7 @@ REDWOOD_KERNEL RedwoodStatus redwood_metal_attention_bf16(
             RedwoodStatus status = REDWOOD_METAL_DISPATCH(context, redwood_metal_attention_bf16, entry, split, grid);
             if (status != REDWOOD_OK) return status;
             const RedwoodMetalBinding merge[] = {split[3], bindings[3], bindings[4], split[5]};
-            const RedwoodMetalGrid reduce = {{width * 16, p.heads, p.queries}, {512, 1, 1}};
+            const RedwoodMetalGrid reduce = {{width * 32, p.heads, p.queries}, {1024, 1, 1}};
             return REDWOOD_METAL_DISPATCH(context, redwood_metal_attention_bf16, "merge", merge, reduce);
         }
         if (width == 64 && p.length <= 256 && p.queries >= 8 && p.queries <= 256 &&
