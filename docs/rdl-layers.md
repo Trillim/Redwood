@@ -103,6 +103,8 @@ Default positions align the queries with the right end of the keys, which fits c
 
 The activation functions are `Relu`, `ReluSquared`, `Sigmoid`, `Silu`, `SiluMul`, `SwiGLU`, `Tanh`, `Gelu`, `Elu` and `Softplus`. Choose the exact activation from the architecture, including approximation options where provided.
 
+Use `PackedSwiGLU(x, offset=0, split=width, dtype="bf16")` when a projection stores the gate and up values side by side. In a two-dimensional input, the gate occupies columns from `offset` up to `split` and the equally wide up projection follows it. The product uses FP32 and is cast to `dtype`. Pass `prefix=attention` to prepend the attention features to each result row.
+
 Normalization epsilon and affine parameters affect the model. Batch normalization uses saved statistics during inference.
 
 ## Embeddings and positions
@@ -126,7 +128,7 @@ Follow the model's channel order and interpolation rules in processing and RDL.
 | Composition | Main state/layout |
 | --- | --- |
 | `GatedDelta` | Q/K `[T,H,K]`, V `[T,H,V]`, state `[H,K,V]` |
-| `CausalConvSilu` | Pass a time-major input, a convolution weight and explicit history `[C,K-1]` with `kernel=(K,)` and `groups=C`. Returns the activated output and next history. |
+| `CausalConvSilu` | Pass a time-major input, a convolution weight and explicit history `[C,K-1]` with `kernel=(K,)` and `groups=C`. Optional channel bias is added before SiLU. Returns the activated output and next history. |
 | `StridedCausalConv` | Pass a channel-first input `[C,T]`, weight and optional bias with `taps=K` and `stride=S`. Left padding gives one output for each complete stride. |
 | `CausalConv` | Input `[T,C]`, history `[C,K-1]` by default or `[K-1,C]` with `time_major=True` |
 | `Mamba` | Input/delta `[T,D]`, state `[D,N]` |

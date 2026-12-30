@@ -3,6 +3,7 @@
 from .activation import (
     Elu,
     Gelu,
+    PackedSwiGLU,
     Relu,
     ReluSquared,
     Sigmoid,
@@ -172,6 +173,7 @@ __all__ = [
     "Model",
     "Mul",
     "Output",
+    "PackedSwiGLU",
     "Pad",
     "Permute",
     "Pool",

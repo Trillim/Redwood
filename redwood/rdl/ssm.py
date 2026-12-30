@@ -160,11 +160,19 @@ def LSTMCell(
 
 @Construct
 def CausalConvSilu(
-    x: Tensor, weight: Tensor, previous: Tensor, *, kernel: tuple[int, ...], groups: int
+    x: Tensor,
+    weight: Tensor,
+    previous: Tensor,
+    *,
+    kernel: tuple[int, ...],
+    groups: int,
+    bias: Tensor | None = None,
 ) -> tuple[Tensor, Tensor]:
     """Compute a time-major SiLU convolution and return the next channel-first history."""
     if len(kernel) != 1 or kernel[0] < 2:
         raise ValueError("causal convolution requires history")
     sequence = Concat((previous, Permute(x, (1, 0))), axis=1, rank=2)
-    y = Silu(Permute(Conv(sequence, weight, kernel=kernel, groups=groups), (1, 0)))
-    return y, Slice(sequence, axis=1, start=-(kernel[0] - 1), rank=2)
+    y = Permute(Conv(sequence, weight, kernel=kernel, groups=groups), (1, 0))
+    if bias is not None:
+        y = Add(y, bias)
+    return Silu(y), Slice(sequence, axis=1, start=-(kernel[0] - 1), rank=2)

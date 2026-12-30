@@ -18,7 +18,7 @@ from .core import (
     Select,
     Tensor,
 )
-from .math import Abs, Dim, Maximum, Slice
+from .math import Abs, Concat, Dim, Maximum, Slice
 
 
 @Construct
@@ -81,3 +81,20 @@ def SwiGLU(x: Tensor, *, rank: int = 2) -> Tensor:
         Silu(Slice(x, axis=rank - 1, stop=half, rank=rank)),
         Slice(x, axis=rank - 1, start=half, rank=rank),
     )
+
+
+@Construct
+def PackedSwiGLU(
+    x: Tensor,
+    *,
+    offset: int,
+    split: int,
+    prefix: Tensor | None = None,
+    dtype: DType = "fp32",
+) -> Tensor:
+    gate = Cast(Slice(x, axis=1, start=offset, stop=split, rank=2), "fp32")
+    up = Cast(Slice(x, axis=1, start=split, rank=2), "fp32")
+    hidden = SiluMul(gate, up, dtype=dtype)
+    if prefix is None:
+        return hidden
+    return Concat((prefix, hidden), axis=1, rank=2)
