@@ -140,3 +140,38 @@ def AdaptiveLayerNorm(
     x: Tensor, *, shift: Tensor, scale: Tensor, eps: float = 1e-6
 ) -> Tensor:
     return Add(Mul(LayerNorm(x, eps=eps), Add(scale, 1)), shift)
+
+
+@Construct
+def GatedResidualRMSNorm(
+    x: Tensor, gate: Tensor, value: Tensor, weight: Tensor, *, eps: float = 1e-6
+) -> tuple[Tensor, Tensor]:
+    """Gate the residual update and apply a per-channel scale after normalization."""
+    residual, normalized = ResidualRMSNorm(x, Mul(gate, value), eps=eps)
+    return residual, Mul(normalized, weight)
+
+
+@Construct
+def DualRMSNorm(
+    x: Tensor,
+    weight: Tensor,
+    residual: Tensor,
+    next_weight: Tensor,
+    *,
+    eps: float = 1e-8,
+    next_eps: float = 1e-5,
+    weight_offset: float = 0.0,
+    dtype: DType | None = None,
+) -> tuple[Tensor, Tensor]:
+    """Normalize an update, add it to the residual stream, then normalize the stream."""
+    update = RMSNorm(
+        x, weight=weight, weight_offset=weight_offset, eps=eps, dtype=dtype
+    )
+    return ResidualRMSNorm(
+        residual,
+        update,
+        weight=next_weight,
+        weight_offset=weight_offset,
+        eps=next_eps,
+        dtype=dtype,
+    )

@@ -137,12 +137,10 @@ REDWOOD_KERNEL RedwoodStatus redwood_metal_causal_conv_bias(
 }
 
 REDWOOD_KERNEL const char *redwood_metal_causal_conv_bias_rdl(void) {
-    return "from redwood.rdl import Add, Conv, Elu, Pad, Tensor\n"
+    return "from redwood.rdl import Add, Conv, Elu, StridedCausalConv, Tensor\n"
            "from redwood.compiler.kernels.bindings import _contiguous_strides, _DTYPE_IDS\n"
            "def pattern(x: Tensor, w: Tensor, bias: Tensor, *, taps: int, stride: int) -> tuple[Tensor, ...]:\n"
-           "    padded = Pad(x, padding=((0, 0), (taps - stride, 0)))\n"
-           "    y = Conv(padded, w, bias=bias, kernel=(taps,), stride=stride)\n"
-           "    return (y,)\n"
+           "    return (StridedCausalConv(x, w, bias, taps=taps, stride=stride),)\n"
            "def activated(x: Tensor, w: Tensor, b: Tensor, *, taps: int, stride: int) -> tuple[Tensor, ...]:\n"
            "    y, = pattern(x, w, b, taps=taps, stride=stride)\n"
            "    return (Elu(y),)\n"

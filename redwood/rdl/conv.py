@@ -32,6 +32,7 @@ from .math import (
     Dim,
     FullLike,
     Maximum,
+    Pad,
     Stack,
     Take,
     _dims,
@@ -278,3 +279,14 @@ def Resize(
             assert total is not None
             result = total
     return result
+
+
+@Construct
+def StridedCausalConv(
+    x: Tensor, weight: _Value, bias: _Value | None = None, *, taps: int, stride: int = 1
+) -> Tensor:
+    """Left-pad one [channels, samples] sequence for one output per complete stride."""
+    if not 0 < stride <= taps:
+        raise ValueError("stride must be positive and no larger than taps")
+    padded = Pad(x, padding=((0, 0), (taps - stride, 0)))
+    return Conv(padded, weight, bias=bias, kernel=(taps,), stride=stride)

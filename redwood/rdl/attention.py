@@ -27,7 +27,18 @@ from .core import (
     Tensor,
     While,
 )
-from .math import Dim, FullLike, Softmax, Stack, Sum, Take, _tensor, _Value
+from .math import (
+    Concat,
+    Dim,
+    FullLike,
+    Softmax,
+    Stack,
+    Sum,
+    Take,
+    TopK,
+    _tensor,
+    _Value,
+)
 from .norm import L2Norm
 
 
@@ -187,3 +198,31 @@ def SplitHeads(x: Tensor, *, heads: int, head_dim: int | None = None) -> Tensor:
 def MergeHeads(x: Tensor) -> Tensor:
     """View [T,H,D] as [T,H*D]."""
     return Reshape(x, (Dim(x, 0), -1))
+
+
+@Construct
+def BlockSparseAttention(
+    q: Tensor, k: Tensor, v: Tensor, scores: Tensor, *, block: int, keep: int
+) -> Tensor:
+    """Attend to the highest-scoring completed key blocks and the current causal block."""
+    if block <= 0 or keep <= 0:
+        raise ValueError("block and keep must be positive")
+    rows, length = Dim(q, 0), Dim(k, 0)
+    end = Add(Iota(rows), Add(Sub(length, rows), 1))
+    complete = Reshape(FloorDiv(end, block), (-1, 1))
+    visible = Compare(Iota(Dim(scores, 1)), complete, predicate="lt")
+    ranked = Select(visible, scores, float("-inf"))
+    padded = Concat(
+        (ranked, Broadcast(Constant(float("-inf")), (rows, keep))), axis=1, rank=2
+    )
+    _, winners = TopK(padded, k=keep, rank=2)
+    offsets = Reshape(Mul(Iota(rows), Dim(padded, 1)), (-1, 1))
+    indices = Reshape(Add(winners, offsets), (-1, 1))
+    mask = Select(visible, float("-inf"), 0.0)
+    mask = Concat((mask, Broadcast(Constant(0.0), (rows, keep))), axis=1, rank=2)
+    zeros = Broadcast(Constant(0.0), (Mul(rows, keep),))
+    flat = Scatter(Reshape(mask, (-1,)), indices=indices, values=zeros)
+    mask = Take(
+        Reshape(flat, (rows, -1)), FloorDiv(Iota(length), block), axis=1, rank=2
+    )
+    return Attention(q, k, v, mask=mask)
