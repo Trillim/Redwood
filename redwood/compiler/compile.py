@@ -164,6 +164,7 @@ def _compile_model(
             weights,
             manifest,
             transfer_kernel=matches.transfers.get(request.backend),
+            matches=matches,
         )
         used = [
             buffer

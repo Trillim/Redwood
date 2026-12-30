@@ -40,8 +40,9 @@ from ..weights.weights_dataclasses import _WeightIndex
 from ..weights.weights_pydantic_models import _WeightManifest
 from .cache import _bind_caches
 from .infer import _constant_expression
-from .passes_dataclasses import _KernelMatch, _Selection
+from .passes_dataclasses import _KernelMatch, _MatchSet, _Selection
 from .reuse import _bind_loops, _inplace, _reuse_loops
+from .select import _specialization
 from .walk import _walk
 
 
@@ -278,6 +279,7 @@ def _allocate(
     manifest: _WeightManifest,
     *,
     transfer_kernel: _Kernel | None = None,
+    matches: _MatchSet | None = None,
 ) -> _Layout:
     if graph._region is None:
         raise ValueError("graph is not complete")
@@ -380,7 +382,37 @@ def _allocate(
     _views(graph._region, writers, layout)
     _lifetimes(layout, live)
     for operator, call in selection.calls.items():
-        parameters, required = _bind_call(call, layout.buffers)
+        try:
+            parameters, required = _bind_call(call, layout.buffers)
+        except (ValueError, OverflowError):
+            # A fused producer can materialize a view, changing the strides
+            # seen by its consumers. Keep the scheduled region and storage.
+            if matches is None:
+                raise
+            for other in sorted(
+                matches.candidates.get(operator, ()), key=_specialization, reverse=True
+            ):
+                if (
+                    other is call
+                    or other.covered != call.covered
+                    or other.inputs != call.inputs
+                    or other.outputs != call.outputs
+                    or other.packings != call.packings
+                    or other.loop_dimensions != call.loop_dimensions
+                    or set(other.bindings.values()) != set(call.bindings.values())
+                ):
+                    continue
+                try:
+                    parameters, required = _bind_call(other, layout.buffers)
+                except (ValueError, OverflowError):
+                    continue
+                call = other
+                selection.calls[operator] = call
+                for tensor in call.outputs:
+                    writers[tensor] = call
+                break
+            else:
+                raise
         for tensor, size in zip(call.outputs, required.outputs, strict=True):
             buffer = layout.buffers[tensor]
             buffer.size = max(buffer.size, size)
