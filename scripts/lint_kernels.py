@@ -1,10 +1,12 @@
-"""Check the source conventions of the stock kernel library on any host."""
+"""Check the source conventions of the stock kernel library in CI."""
 
 import ast
 import re
 import sys
 from collections.abc import Iterator
 from pathlib import Path
+
+from kernel_ast import check_hosts
 
 _ROOT = Path(__file__).resolve().parents[1] / "redwood" / "kernels"
 _KNOWN_CAPS = set(
@@ -62,6 +64,21 @@ def _rdl(source: str, name: str) -> Iterator[str]:
             and node.module == "redwood.compiler.kernels.bindings"
         ):
             names.update(alias.asname or alias.name for alias in node.names)
+        if isinstance(node, ast.FunctionDef) and node.name in {"bind", "pattern"}:
+            if not isinstance(node.body[-1], ast.Return):
+                yield f"end {node.name} with a return"
+            if node.name == "bind" and (
+                len(node.args.args) != 1 or node.args.vararg or node.args.kwarg
+            ):
+                yield "bind takes one context"
+            result = node.body[-1]
+            if isinstance(result, ast.Return) and (
+                result.value is None
+                or isinstance(result.value, (ast.List, ast.Constant))
+                or (node.name == "pattern" and isinstance(result.value, ast.Dict))
+                or (node.name == "bind" and isinstance(result.value, ast.Tuple))
+            ):
+                yield f"invalid {node.name} return form"
     for missing in sorted({"pattern", "bind"} - names):
         yield f"missing RDL {missing}"
 
@@ -116,6 +133,74 @@ def _exports(code: str, name: str) -> Iterator[str]:
         yield f"missing export {symbol}"
 
 
+# The NEON fallback for older assemblers emits arithmetic instructions by encoding.
+_NEON_INSTRUCTIONS = {
+    "0x4e809400": "DOTPROD",
+    "0x4e80a400": "I8MM",
+    "0x4e20ec00": "FHM",
+    "0x6e20cc00": "FHM",
+    "0x4e79d800": "FP16",
+    "0x6e40fc00": "BF16",
+    "0x2ec0fc00": "BF16",
+    "0x6ec0fc00": "BF16",
+    "0xea16800": "BF16",
+}
+
+
+def _assembly(host: str, code: str, backend: str, caps: set[str]) -> Iterator[str]:
+    count = len(re.findall(r"\b(?:asm|__asm__?)\b", code))
+    if not count:
+        return
+    statements = re.findall(
+        rf"\b__asm__\s*(?:volatile\s*)?\(\s*((?:{_LITERAL}\s*)+)(?=[:)])", host
+    )
+    if backend != "neon" or len(statements) != count:
+        yield "use only reviewed NEON assembly with literal instructions"
+        return
+    for statement in statements:
+        text = ast.literal_eval(f"({statement})")
+        if text == "cmtst %0.16b, %1.16b, %2.16b" or re.fullmatch(
+            r"\.arch armv8\.6-a\+(?:bf16(?:\+fp16fml)?|dotprod\+i8mm)|\.arch_extension (?:dotprod|fp16fml)",
+            text,
+        ):
+            continue
+        if re.fullmatch(r"\.irp reg,[\d,]+\n\.set \w+_v\\reg,\\reg\n\.endr\n", text):
+            continue
+        match = re.fullmatch(
+            r"\.inst (0x[0-9a-f]+) \| (\w+_)%0 \| \(\2%1 << 5\)(?: \| \(\2%2 << 16\))?",
+            text,
+        )
+        if not match or match[1] not in _NEON_INSTRUCTIONS:
+            yield "unreviewed inline assembly"
+            continue
+        cap = "REDWOOD_CAP_NEON_" + _NEON_INSTRUCTIONS[match[1]]
+        if cap not in caps:
+            yield f"assembly instruction {match[1]} requires {cap}"
+
+
+def _blas(code: str, caps: set[str]) -> Iterator[str]:
+    calls = bool(re.search(r"\bredwood_(?:run_)?blas\s*\(", code))
+    if calls != bool(
+        caps.intersection({"REDWOOD_CAP_PLATFORM_BLAS", "REDWOOD_CAP_ACCELERATE"})
+    ):
+        yield "BLAS use and declared library capability disagree"
+    for name in (
+        "get_threading",
+        "set_threading",
+        "vector_exp",
+        "matmul",
+        "matmul_workspace",
+    ):
+        if re.search(rf"->\s*{name}\s*\(", code) and not re.search(
+            rf"->\s*{name}\b(?!\s*\()", code
+        ):
+            yield f"check optional BLAS callback {name} before use"
+    if re.search(r"->set_threading\(\s*1\s*\)", code) and not re.search(
+        r"->set_threading\(\s*[a-zA-Z_]\w*\s*\)", code
+    ):
+        yield "restore the previous BLAS thread setting"
+
+
 def _capabilities(
     backend: str, name: str, source: str, host: str, code: str
 ) -> Iterator[str]:
@@ -156,6 +241,8 @@ def _capabilities(
     ):
         yield "explicit SIMD in scalar kernel"
     declared = set(re.findall(r"\bREDWOOD_CAP_\w+", caps))
+    yield from _assembly(host, code, backend, declared)
+    yield from _blas(code, declared)
     for cap in sorted(declared):
         if cap not in _KNOWN_CAPS or (
             cap.startswith(("REDWOOD_CAP_NEON", "REDWOOD_CAP_X86", "REDWOOD_CAP_METAL"))
@@ -164,25 +251,6 @@ def _capabilities(
             yield f"invalid {backend} capability {cap}"
     for cap in sorted(required - declared):
         yield f"missing {cap}"
-
-
-def _arrays(code: str) -> Iterator[str]:
-    # Stock C bounds use integer literals, enum constants or compile-time macros.
-    constants = set(re.findall(r"^#define\s+(\w+)", code, re.MULTILINE))
-    for enum in re.findall(r"\benum\s*(?:\w+)?\s*\{([^{}]*)\}", code):
-        constants.update(re.findall(r"(?:^|,)\s*(\w+)", enum))
-    for size in re.findall(
-        r"^[ \t]*(?!return\b|else\b)(?:(?:static|const|unsigned|struct|volatile)\s+)*"
-        r"\w+[ \t]+\**\w+[ \t]*((?:\[[^\]\n]*\])+)",
-        code,
-        re.MULTILINE,
-    ):
-        for symbol in re.findall(r"\b[a-zA-Z_]\w*", size):
-            if symbol not in constants and not re.fullmatch(
-                r"U?INT(8|16|32|64)_MAX", symbol
-            ):
-                yield f"expected a constant array bound, found {size}"
-                break
 
 
 def _check(path: Path, symbols: set[str]) -> Iterator[str]:
@@ -199,6 +267,16 @@ def _check(path: Path, symbols: set[str]) -> Iterator[str]:
     ]
     if local != ['"common.h"']:
         yield 'include only "common.h" and system headers'
+    if re.search(
+        r"^\s*#\s*(?:define|undef)\s+REDWOOD_(?:KERNEL|METAL|CAP)", source, re.MULTILINE
+    ):
+        yield "do not redefine common.h exports, dispatch or capabilities"
+    if re.search(
+        r'^\s*#\s*(?:include_next|import|embed)\b|\b_Pragma\b(?!\("clang loop unroll\(full\)"\))|#\s*pragma\s+.*diagnostic\s+ignored(?!\s+"-Woverlength-strings")',
+        source,
+        re.MULTILINE,
+    ):
+        yield "unsupported preprocessor directive or diagnostic suppression"
     # C and Metal share a file. Inspect C functions without parsing the shader as C.
     host = re.sub(
         r"#if defined\(__METAL_VERSION__\).*?#else", "", source, flags=re.DOTALL
@@ -231,19 +309,39 @@ def _check(path: Path, symbols: set[str]) -> Iterator[str]:
         prefix = code[: call.start()].rstrip()
         if not prefix.endswith(("return", "=", "?", ":")):
             yield f"discarded status from {call[0].rstrip(' (')}"
-    yield from _arrays(code)
     yield from _capabilities(backend, name, source, host, code)
 
 
 def main() -> None:
     failed = False
     symbols = set[str]()
-    for path in sorted(_ROOT.rglob("*.c")):
+    backends = {"neon", "scalar", "x86", "metal"}
+    paths = sorted(_ROOT.rglob("*.c"))
+    if {path.parent for path in paths} != {_ROOT / name for name in backends}:
+        raise SystemExit("expected stock .c kernels in each backend directory")
+    for path in _ROOT.rglob("*"):
+        if path.is_symlink() or (
+            path.is_file()
+            and path != _ROOT / "common.h"
+            and path.suffix.lower()
+            in {".h", ".cc", ".cpp", ".cxx", ".metal", ".inc", ".s", ".m", ".mm"}
+        ):
+            raise SystemExit(f"keep stock kernels self-contained in .c files: {path}")
+    for path in paths:
         for message in _check(path, symbols):
             print(f"{path.relative_to(_ROOT.parents[1])}: {message}", file=sys.stderr)
             failed = True
     if failed:
         raise SystemExit(1)
+    try:
+        for path, message in check_hosts(paths):
+            print(f"{path.relative_to(_ROOT.parents[1])}: {message}", file=sys.stderr)
+            failed = True
+    except (OSError, ValueError) as error:
+        raise SystemExit(f"Clang kernel analysis failed: {error}") from error
+    if failed:
+        raise SystemExit(1)
+    print(f"Checked {len(paths)} stock kernels")
 
 
 if __name__ == "__main__":
