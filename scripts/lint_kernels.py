@@ -195,10 +195,6 @@ def _blas(code: str, caps: set[str]) -> Iterator[str]:
             rf"->\s*{name}\b(?!\s*\()", code
         ):
             yield f"check optional BLAS callback {name} before use"
-    if re.search(r"->set_threading\(\s*1\s*\)", code) and not re.search(
-        r"->set_threading\(\s*[a-zA-Z_]\w*\s*\)", code
-    ):
-        yield "restore the previous BLAS thread setting"
 
 
 def _capabilities(

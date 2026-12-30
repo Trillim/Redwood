@@ -10,6 +10,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 
 import msgspec
+from kernel_blas import check_blas
 
 
 class _Type(msgspec.Struct):
@@ -24,6 +25,9 @@ class _Node(msgspec.Struct):
     referencedDecl: "_Node | None" = None
     storageClass: str = ""
     opcode: str = ""
+    referencedMemberDecl: str = ""
+    targetLabelDeclId: str = ""
+    declId: str = ""
     value: str | int | None = None
     inner: tuple["_Node", ...] = ()
 
@@ -98,7 +102,23 @@ def _inspect(path: Path, header: Path) -> list[str]:
         data = _compile([*flags, "-Xclang", "-ast-dump=json", "-x", "c", "-"], source)
         tree = msgspec.json.decode(data, type=_Node)
         del data
-        return sorted(set(_rules(path, tree)))
+        issues = set(_rules(path, tree))
+        # On Apple CI also check portable BLAS branches without Accelerate.
+        if (
+            sys.platform == "darwin"
+            and b"REDWOOD_CAP_PLATFORM_BLAS" in source
+            and b"__APPLE__" in source
+        ):
+            del tree
+            data = _compile(
+                [*flags, "-Xclang", "-ast-dump=json", "-x", "c", "-"],
+                b"#undef __APPLE__\n" + source,
+            )
+            portable = msgspec.json.decode(data, type=_Node)
+            issues.update(
+                f"portable: {msg}" for msg in check_blas(_functions(portable), portable)
+            )
+        return sorted(issues)
     except (ValueError, msgspec.DecodeError) as error:
         return [str(error)]
 
@@ -342,13 +362,18 @@ def _schema(node: _Node) -> Iterator[str]:
         yield "zero scratch alignment"
 
 
-def _rules(path: Path, tree: _Node) -> Iterator[str]:
-    backend = path.parent.name
-    funcs = {
+def _functions(tree: _Node) -> dict[str, _Node]:
+    return {
         f.name: f
         for f in tree.inner
         if f.kind == "FunctionDecl" and any(s.kind == "CompoundStmt" for s in f.inner)
     }
+
+
+def _rules(path: Path, tree: _Node) -> Iterator[str]:
+    backend = path.parent.name
+    funcs = _functions(tree)
+    blas = False
     exports = [f for f in funcs.values() if f.storageClass != "static"]
     if len(exports) != 4 or any(
         not any(c.kind == "VisibilityAttr" for c in f.inner) for f in exports
@@ -401,6 +426,14 @@ def _rules(path: Path, tree: _Node) -> Iterator[str]:
                     edges[fn.name].add(node.ref)
                 elif node.ref not in common and not _external(node.ref, backend):
                     yield f"{fn.name}: unapproved external function {node.ref}"
+            if node.kind == "MemberExpr" and node.name in {
+                "sgemm",
+                "vector_exp",
+                "set_threading",
+                "matmul",
+                "matmul_workspace",
+            }:
+                blas = True
             if node.kind == "MemberExpr" and node.name in {"run", "dispatch"}:
                 parent = parents[node.id]
                 while parent.kind in {"ImplicitCastExpr", "ParenExpr"}:
@@ -416,6 +449,8 @@ def _rules(path: Path, tree: _Node) -> Iterator[str]:
                     yield f"{fn.name}: propagate {callee.ref} status before continuing"
     if backend == "metal":
         yield from _metal_bindings(path, funcs)
+    if blas:
+        yield from check_blas(funcs, tree)
     yield from _metadata(tree, funcs)
     pending = list(baseline)
     while pending:
