@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 from collections.abc import Callable, Iterator, Mapping
 from dataclasses import replace
 from pathlib import Path
@@ -137,6 +138,9 @@ class _RecipeCheckpoint:
 
     def _finish(self) -> _Checkpoint:
         for name, path in self._outputs.items():
+            # NFS can assign a later mtime when it writes back dirty mapped pages.
+            with path.open("r+b") as output:
+                os.fsync(output.fileno())
             source = self._checkpoint.tensors[name]
             self._checkpoint.tensors[name] = replace(
                 source, modified_ns=path.stat().st_mtime_ns
