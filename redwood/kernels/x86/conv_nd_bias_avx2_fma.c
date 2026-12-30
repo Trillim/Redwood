@@ -249,12 +249,17 @@ static RedwoodStatus winograd_pad(void *opaque, size_t channel, size_t worker) {
     return REDWOOD_OK;
 }
 
+// F(4,3) at 0, ±3/4, ±3/2 and infinity keeps the transform coefficients small.
+static const float U = 0.75f, V = 1.5f;
+
 static void winograd_weight_line(float a, float b, float c, float out[6]) {
-    out[0] = a * 0.25f;
-    out[1] = -(a + b + c) * (1.0f / 6.0f);
-    out[2] = (-a + b - c) * (1.0f / 6.0f);
-    out[3] = (a + 2.0f * b + 4.0f * c) * (1.0f / 24.0f);
-    out[4] = (a - 2.0f * b + 4.0f * c) * (1.0f / 24.0f);
+    float u2 = U * U, v2 = V * V;
+    float scale_u = 1 / (2 * u2 * (u2 - v2)), scale_v = 1 / (2 * v2 * (v2 - u2));
+    out[0] = a * (1 / (u2 * v2));
+    out[1] = (a + u2 * c + U * b) * scale_u;
+    out[2] = (a + u2 * c - U * b) * scale_u;
+    out[3] = (a + v2 * c + V * b) * scale_v;
+    out[4] = (a + v2 * c - V * b) * scale_v;
     out[5] = c;
 }
 
@@ -298,16 +303,27 @@ static RedwoodStatus winograd_weights(void *opaque, size_t block, size_t worker)
 }
 
 __attribute__((target("avx2,fma"))) static inline void winograd_input_line(const __m256 d[6], __m256 out[6]) {
-    __m256 a = _mm256_mul_ps(d[2], _mm256_set1_ps(4));
-    __m256 b = _mm256_mul_ps(d[1], _mm256_set1_ps(4));
-    __m256 c = _mm256_mul_ps(d[1], _mm256_set1_ps(2));
-    __m256 e = _mm256_mul_ps(d[3], _mm256_set1_ps(2));
-    out[0] = _mm256_add_ps(_mm256_sub_ps(_mm256_mul_ps(d[0], _mm256_set1_ps(4)), _mm256_mul_ps(d[2], _mm256_set1_ps(5))), d[4]);
-    out[1] = _mm256_add_ps(_mm256_sub_ps(d[3], _mm256_add_ps(a, b)), d[4]);
-    out[2] = _mm256_add_ps(_mm256_sub_ps(_mm256_sub_ps(b, a), d[3]), d[4]);
-    out[3] = _mm256_add_ps(_mm256_sub_ps(e, _mm256_add_ps(c, d[2])), d[4]);
-    out[4] = _mm256_add_ps(_mm256_sub_ps(_mm256_sub_ps(c, d[2]), e), d[4]);
-    out[5] = _mm256_add_ps(_mm256_sub_ps(b, _mm256_mul_ps(d[3], _mm256_set1_ps(5))), d[5]);
+    __m256 u = _mm256_set1_ps(U), v = _mm256_set1_ps(V);
+    __m256 u2 = _mm256_set1_ps(U * U), v2 = _mm256_set1_ps(V * V);
+    __m256 sum = _mm256_set1_ps(U * U + V * V), product = _mm256_set1_ps(U * U * V * V);
+    __m256 a = _mm256_fnmadd_ps(v2, d[2], d[4]), b = _mm256_fnmadd_ps(v2, d[1], d[3]);
+    __m256 c = _mm256_fnmadd_ps(u2, d[2], d[4]), e = _mm256_fnmadd_ps(u2, d[1], d[3]);
+    out[0] = _mm256_fmadd_ps(product, d[0], _mm256_fnmadd_ps(sum, d[2], d[4]));
+    out[1] = _mm256_fmadd_ps(u, b, a);
+    out[2] = _mm256_fnmadd_ps(u, b, a);
+    out[3] = _mm256_fmadd_ps(v, e, c);
+    out[4] = _mm256_fnmadd_ps(v, e, c);
+    out[5] = _mm256_fmadd_ps(product, d[1], _mm256_fnmadd_ps(sum, d[3], d[5]));
+}
+
+// Transpose eight four-pixel tiles, four in each 128-bit lane.
+__attribute__((target("avx2,fma"))) static inline void transpose_tiles(__m256 row[4]) {
+    __m256 a = _mm256_unpacklo_ps(row[0], row[1]), b = _mm256_unpackhi_ps(row[0], row[1]);
+    __m256 c = _mm256_unpacklo_ps(row[2], row[3]), d = _mm256_unpackhi_ps(row[2], row[3]);
+    row[0] = _mm256_shuffle_ps(a, c, 0x44);
+    row[1] = _mm256_shuffle_ps(a, c, 0xee);
+    row[2] = _mm256_shuffle_ps(b, d, 0x44);
+    row[3] = _mm256_shuffle_ps(b, d, 0xee);
 }
 
 __attribute__((target("avx2,fma"))) static RedwoodStatus winograd_inputs(void *opaque, size_t job, size_t worker) {
@@ -333,19 +349,39 @@ __attribute__((target("avx2,fma"))) static RedwoodStatus winograd_inputs(void *o
     }
     const float *source = w->padded + channel * l->padded_height * l->padded_width;
     for (size_t tile = first; tile < end; tile += 8) {
-        int32_t indices[8];
-        for (size_t lane = 0; lane < 8; ++lane) {
-            size_t t = tile + lane < l->tiles ? w->first_tile + tile + lane : 0;
-            indices[lane] = (int32_t)((t / l->tile_columns * l->padded_width + t % l->tile_columns) * 4);
-        }
-        __m256i index = _mm256_loadu_si256((const __m256i *)indices);
+        size_t t = w->first_tile + tile;
+        size_t x = t % l->tile_columns, y = t / l->tile_columns;
         __m256 rows[6][6];
-        for (size_t row = 0; row < 6; ++row) {
-            __m256 values[6];
-            for (size_t column = 0; column < 6; ++column) {
-                values[column] = _mm256_i32gather_ps(source + row * l->padded_width + column, index, 4);
+        if (tile + 8 <= l->tiles && x + 8 <= l->tile_columns) {
+            const float *start = source + (y * l->padded_width + x) * 4;
+            __m256i next = _mm256_setr_epi32(1, 2, 3, 4, 5, 6, 7, 0);
+            for (size_t row = 0; row < 6; ++row) {
+                const float *src = start + row * l->padded_width;
+                __m256 values[6];
+                for (size_t i = 0; i < 4; ++i) {
+                    values[i] = _mm256_loadu2_m128(src + 16 + i * 4, src + i * 4);
+                }
+                transpose_tiles(values);
+                for (size_t i = 0; i < 2; ++i) {
+                    __m256 shifted = _mm256_permutevar8x32_ps(values[i], next);
+                    values[4 + i] = _mm256_blend_ps(shifted, _mm256_set1_ps(src[32 + i]), 0x80);
+                }
+                winograd_input_line(values, rows[row]);
             }
-            winograd_input_line(values, rows[row]);
+        } else {
+            int32_t indices[8];
+            for (size_t lane = 0; lane < 8; ++lane) {
+                size_t id = tile + lane < l->tiles ? t + lane : 0;
+                indices[lane] = (int32_t)((id / l->tile_columns * l->padded_width + id % l->tile_columns) * 4);
+            }
+            __m256i index = _mm256_loadu_si256((const __m256i *)indices);
+            for (size_t row = 0; row < 6; ++row) {
+                __m256 values[6];
+                for (size_t column = 0; column < 6; ++column) {
+                    values[column] = _mm256_i32gather_ps(source + row * l->padded_width + column, index, 4);
+                }
+                winograd_input_line(values, rows[row]);
+            }
         }
         float *destination = w->inputs + tile / 16 * l->input_channels * 16 + channel * 16 + tile % 16;
         for (size_t column = 0; column < 6; ++column) {
@@ -429,10 +465,10 @@ __attribute__((target("avx2,fma"))) static RedwoodStatus winograd_products(void 
 __attribute__((target("avx2,fma"))) static inline void winograd_output_line(const __m256 d[6], __m256 out[4]) {
     __m256 a = _mm256_add_ps(d[1], d[2]), b = _mm256_sub_ps(d[1], d[2]);
     __m256 c = _mm256_add_ps(d[3], d[4]), e = _mm256_sub_ps(d[3], d[4]);
-    out[0] = _mm256_add_ps(_mm256_add_ps(d[0], a), c);
-    out[1] = _mm256_fmadd_ps(e, _mm256_set1_ps(2), b);
-    out[2] = _mm256_fmadd_ps(c, _mm256_set1_ps(4), a);
-    out[3] = _mm256_add_ps(_mm256_fmadd_ps(e, _mm256_set1_ps(8), b), d[5]);
+    out[0] = _mm256_add_ps(d[0], _mm256_add_ps(a, c));
+    out[1] = _mm256_fmadd_ps(e, _mm256_set1_ps(V), _mm256_mul_ps(b, _mm256_set1_ps(U)));
+    out[2] = _mm256_fmadd_ps(c, _mm256_set1_ps(V * V), _mm256_mul_ps(a, _mm256_set1_ps(U * U)));
+    out[3] = _mm256_fmadd_ps(e, _mm256_set1_ps(V * V * V), _mm256_fmadd_ps(b, _mm256_set1_ps(U * U * U), d[5]));
 }
 
 __attribute__((target("avx2,fma"))) static RedwoodStatus winograd_outputs(void *opaque, size_t job, size_t worker) {
@@ -459,7 +495,7 @@ __attribute__((target("avx2,fma"))) static RedwoodStatus winograd_outputs(void *
             }
             winograd_output_line(values, rows[row]);
         }
-        float values[4][4][8];
+        __m256 values[4][4];
         for (size_t column = 0; column < 4; ++column) {
             __m256 input[6], result[4];
             for (size_t row = 0; row < 6; ++row) {
@@ -467,8 +503,20 @@ __attribute__((target("avx2,fma"))) static RedwoodStatus winograd_outputs(void *
             }
             winograd_output_line(input, result);
             for (size_t row = 0; row < 4; ++row) {
-                _mm256_storeu_ps(values[row][column], _mm256_add_ps(result[row], _mm256_set1_ps(bias)));
+                values[row][column] = _mm256_add_ps(result[row], _mm256_set1_ps(bias));
             }
+        }
+        size_t t = w->first_tile + tile;
+        size_t x0 = t % l->tile_columns * 4, y0 = t / l->tile_columns * 4;
+        if (tile + 8 <= end && x0 + 32 <= p->output_shape[1] && y0 + 4 <= p->output_shape[0]) {
+            for (size_t row = 0; row < 4; ++row) {
+                float *dst = destination + (y0 + row) * p->output_shape[1] + x0;
+                transpose_tiles(values[row]);
+                for (size_t i = 0; i < 4; ++i) {
+                    _mm256_storeu2_m128(dst + 16 + i * 4, dst + i * 4, values[row][i]);
+                }
+            }
+            continue;
         }
         size_t lanes = end - tile < 8 ? end - tile : 8;
         for (size_t lane = 0; lane < lanes; ++lane) {

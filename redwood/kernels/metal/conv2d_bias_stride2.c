@@ -19,16 +19,16 @@ typedef struct {
 
 kernel void unpack(device const float *x [[buffer(0)]], device float *y [[buffer(1)]],
                    constant Parameters &p [[buffer(2)]], uint2 pos [[thread_position_in_grid]]) {
-    uint n = p.h * p.w / 4, k = p.kh, width = p.w, tap = pos.y % (k * k);
-    uint col = pos.x % (width / 2) * 2 + tap % k - k / 2;
-    uint row = pos.x / (width / 2) * 2 + tap / k - k / 2;
+    uint n = ((p.h + 1) / 2) * ((p.w + 1) / 2), k = p.kh, width = p.w, tap = pos.y % (k * k);
+    uint col = pos.x % ((width + 1) / 2) * 2 + tap % k - k / 2;
+    uint row = pos.x / ((width + 1) / 2) * 2 + tap / k - k / 2;
     y[pos.y * n + pos.x] = (row < p.h && col < width) ? x[(pos.y / (k * k) * p.h + row) * width + col] : 0.f;
 }
 kernel void pointwise(device const float *x [[buffer(0)]], device const float *weight [[buffer(1)]],
                       device const float *bias [[buffer(2)]], device float *out [[buffer(3)]],
                       constant Parameters &p [[buffer(4)]], uint2 tile [[threadgroup_position_in_grid]],
                       ushort lane [[thread_index_in_simdgroup]]) {
-    uint ic = p.cin * p.kh * p.kh, n = p.h * p.w / 4;
+    uint ic = p.cin * p.kh * p.kh, n = ((p.h + 1) / 2) * ((p.w + 1) / 2);
     uint row = tile.x * 32, col = tile.y * 32;
     uint r = ((lane & 16) >> 2) + ((lane >> 1) & 3);
     uint c = ((lane & 8) >> 1) + ((lane & 1) << 1);
@@ -69,15 +69,16 @@ REDWOOD_METAL_LIBRARY(redwood_metal_conv2d_bias_stride2);
 
 static RedwoodStatus requirements(const void *parameters, size_t *inputs, size_t *outputs, size_t *scratch) {
     const Parameters *p = parameters;
-    if (!p->h || !p->w || p->h > 1024 || p->w > 1024 || p->h % 2 || p->w % 2 || !p->cin || !p->cout ||
-        p->cin > 2048 || p->cout > 2048 || p->cin % 32 || p->cout % 32 || (p->kh != 1 && p->kh != 3)) {
+    if (!p->h || !p->w || p->h > 1024 || p->w > 1024 || !p->cin || !p->cout ||
+        p->cin > 2048 || p->cout > 2048 || p->cin % 8 || p->cout % 32 || (p->kh != 1 && p->kh != 3)) {
         return REDWOOD_ERROR;
     }
     inputs[0] = p->h * p->w * p->cin * 4;
     inputs[1] = p->kh * p->kh * p->cin * p->cout * 4;
     inputs[2] = p->cout * 4;
-    outputs[0] = p->h * p->w * p->cout;
-    *scratch = p->h * p->w * p->cin * p->kh * p->kh;
+    size_t pixels = ((p->h + 1) / 2) * ((p->w + 1) / 2);
+    outputs[0] = pixels * p->cout * sizeof(float);
+    *scratch = pixels * p->cin * p->kh * p->kh * sizeof(float);
     if (*scratch > UINT32_MAX) {
         return REDWOOD_ERROR;
     }
@@ -88,7 +89,7 @@ REDWOOD_KERNEL RedwoodStatus redwood_metal_conv2d_bias_stride2(void *const *outp
                                                                void *scratch, const void *parameters,
                                                                const RedwoodKernelContext *context) {
     const Parameters *p = parameters;
-    size_t n = p->h * p->w / 4;
+    size_t n = ((p->h + 1) / 2) * ((p->w + 1) / 2);
     const RedwoodMetalBinding a[] = {{inputs[0], 0}, {scratch, 0}, {p, sizeof(*p)}};
     const RedwoodMetalGrid patch = {{n, p->cin * p->kh * p->kh, 1}, {128, 1, 1}};
     RedwoodStatus s = REDWOOD_METAL_DISPATCH(context, redwood_metal_conv2d_bias_stride2, "unpack", a, patch);
@@ -145,6 +146,8 @@ REDWOOD_KERNEL const char *redwood_metal_conv2d_bias_stride2_rdl(void) {
            "        return (v, v) if isinstance(v, int) else v\n"
            "\n"
            "    k = c.attrs['kernel']\n"
+           "    if tuple(d.value for d in w.shape[2:]) != k:\n"
+           "        raise ValueError('weight dimensions must match the convolution kernel')\n"
            "    stride = pair('stride', 1)\n"
            "    if k not in ((3, 3), (1, 1)) or c.attrs.get('groups', 1) != 1 or pair('dilation', 1) != (1, 1):\n"
            "        raise ValueError('unsupported kernel')\n"
@@ -152,10 +155,10 @@ REDWOOD_KERNEL const char *redwood_metal_conv2d_bias_stride2_rdl(void) {
            "        raise ValueError('requires stride two and same padding')\n"
            "    ci, h, width = (d.value for d in x.shape)\n"
            "    co = w.shape[0].value\n"
-           "    if not ci or not co or ci % 32 or co % 32 or not width or not h:\n"
+           "    if not ci or not co or ci % 8 or co % 32 or not width or not h:\n"
            "        raise ValueError('requires channel tiles')\n"
-           "    if max(h,width)>1024 or max(ci,co)>2048 or h % 2 or width % 2 or h * width * ci * k[0] * k[0] > 4294967295:\n"
-           "        raise ValueError('requires even image dimensions')\n"
+           "    if max(h,width)>1024 or max(ci,co)>2048 or ((h+1)//2) * ((width+1)//2) * ci * k[0] * k[0] * 4 > 4294967295:\n"
+           "        raise ValueError('unsupported image dimensions')\n"
            "    return dict(cin=ci, cout=co, h=h, w=width, kh=k[0])\n";
 }
 
