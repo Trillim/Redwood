@@ -331,35 +331,36 @@ static RedwoodStatus blas_tile(const Task *task, size_t index, size_t slot) {
     return REDWOOD_OK;
 }
 
-static RedwoodStatus execute_tiles(void *opaque, size_t slot, size_t worker) {
+static RedwoodStatus scalar_tiles(void *opaque, size_t slot, size_t worker) {
     (void)worker;
     const Task *task = opaque;
     const Parameters *p = task->p;
     size_t groups = p->queries / QUERIES + (p->queries % QUERIES != 0);
     size_t jobs = p->heads * groups;
     size_t slots = jobs < 128 ? jobs : 128;
-    bool enabled = atomic_load_explicit(task->ordinary, memory_order_relaxed);
-#ifdef __APPLE__
-    const RedwoodBlas *blas = redwood_blas(task->context);
-    unsigned previous = enabled ? blas->get_threading() : 1;
-    if (enabled && previous != 1) {
-        enabled = blas->set_threading(1) == 0;
-    }
-#endif
-    RedwoodStatus status = REDWOOD_OK;
-    for (size_t index = slot; index < jobs;) {
-        status = enabled ? blas_tile(task, index, slot) : scalar_tile(task, index, slot);
-        if (status != REDWOOD_OK || jobs - index <= slots) {
-            break;
+    for (size_t index = slot; index < jobs; index += slots) {
+        RedwoodStatus status = scalar_tile(task, index, slot);
+        if (status != REDWOOD_OK) {
+            return status;
         }
-        index += slots;
     }
-#ifdef __APPLE__
-    if (enabled && previous != 1) {
-        (void)blas->set_threading(previous);
+    return REDWOOD_OK;
+}
+
+static RedwoodStatus blas_tiles(void *opaque, size_t slot, size_t worker) {
+    (void)worker;
+    const Task *task = opaque;
+    const Parameters *p = task->p;
+    size_t groups = p->queries / QUERIES + (p->queries % QUERIES != 0);
+    size_t jobs = p->heads * groups;
+    size_t slots = jobs < 128 ? jobs : 128;
+    for (size_t index = slot; index < jobs; index += slots) {
+        RedwoodStatus status = blas_tile(task, index, slot);
+        if (status != REDWOOD_OK) {
+            return status;
+        }
     }
-#endif
-    return status;
+    return REDWOOD_OK;
 }
 
 typedef struct {
@@ -473,7 +474,11 @@ REDWOOD_KERNEL RedwoodStatus redwood_scalar_accelerated_attention(
     }
     size_t groups = p->queries / QUERIES + (p->queries % QUERIES != 0);
     size_t jobs = p->heads * groups;
-    return context->thread_pool->run(context->thread_pool->context, jobs < 128 ? jobs : 128, execute_tiles, &task);
+    size_t slots = jobs < 128 ? jobs : 128;
+    if (atomic_load_explicit(&ordinary, memory_order_relaxed)) {
+        return redwood_run_blas(context, slots, blas_tiles, &task);
+    }
+    return context->thread_pool->run(context->thread_pool->context, slots, scalar_tiles, &task);
 }
 
 REDWOOD_KERNEL const char *redwood_scalar_accelerated_attention_rdl(void) {
