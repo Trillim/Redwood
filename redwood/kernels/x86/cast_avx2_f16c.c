@@ -56,7 +56,12 @@ static RedwoodStatus convert(void *opaque, size_t tile, size_t worker) {
                 }
                 _mm256_storeu_ps(dst + i, v);
             }
-            for (; i < stop; ++i) dst[i] = redwood_fp16(src[i]);
+            for (; i < stop; ++i) {
+                uint16_t bits;
+                memcpy(&bits, src + i, sizeof(bits));
+                float value = redwood_fp16(bits);
+                memcpy(dst + i, &value, sizeof(value));
+            }
         } else {
             const float *src = task->input;
             uint16_t *dst = task->output;
@@ -64,7 +69,12 @@ static RedwoodStatus convert(void *opaque, size_t tile, size_t worker) {
                 __m128i h = _mm256_cvtps_ph(_mm256_loadu_ps(src + i), _MM_FROUND_TO_NEAREST_INT);
                 _mm_storeu_si128((__m128i *)(dst + i), h);
             }
-            for (; i < stop; ++i) dst[i] = redwood_to_fp16(src[i]);
+            for (; i < stop; ++i) {
+                float value;
+                memcpy(&value, src + i, sizeof(value));
+                uint16_t bits = redwood_to_fp16(value);
+                memcpy(dst + i, &bits, sizeof(bits));
+            }
         }
     }
     return REDWOOD_OK;

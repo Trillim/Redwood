@@ -143,25 +143,8 @@ REDWOOD_AVX2 REDWOOD_KERNEL RedwoodStatus redwood_x86_hadamard(
 }
 
 REDWOOD_KERNEL const char *redwood_x86_hadamard_rdl(void) {
-    return "\"\"\"Faithful signed normalized Sylvester transform for kernel replay.\"\"\"\n"
-           "from __future__ import annotations\n"
-           "import math\n"
-           "from redwood.rdl import Add, Constant, Construct, Mul, Reshape, Dim, Stack, Sub, Take, Tensor\n"
-           "\n"
-           "@Construct\n"
-           "def SignedHadamard(x, signs, *, block_size):\n"
-           "    if block_size <= 0 or block_size & (block_size - 1):\n"
-           "        raise ValueError(\"Hadamard block size must be a positive power of two\")\n"
-           "    value = Reshape(Mul(x, signs), (-1, block_size))\n"
-           "    half = 1\n"
-           "    while half < block_size:\n"
-           "        pairs = Reshape(value, (-1, 2, half))\n"
-           "        left = Take(pairs, Constant(0), axis=1, rank=3, index_rank=0)\n"
-           "        right = Take(pairs, Constant(1), axis=1, rank=3, index_rank=0)\n"
-           "        value = Reshape(Stack((Add(left, right), Sub(left, right)), axis=1, rank=2), (-1, block_size))\n"
-           "        half *= 2\n"
-           "    return Mul(Reshape(value, (Dim(x, 0), Dim(x, 1))), 1.0 / math.sqrt(block_size))\n"
-           "\n"
+    return "import math\n"
+           "from redwood.rdl import SignedHadamard, Tensor\n"
            "from redwood.compiler.kernels.bindings import _contiguous_strides, _storage_shape\n"
            "from redwood.compiler.passes.infer import _constant_expression\n"
            "\n"
@@ -172,6 +155,10 @@ REDWOOD_KERNEL const char *redwood_x86_hadamard_rdl(void) {
            "        raise ValueError('Hadamard requires a positive power-of-two block')\n"
            "    if len(x.shape) != 2 or x.dtype != 'fp32' or signs.dtype != 'fp32' or output.dtype != 'fp32' or output.shape != x.shape:\n"
            "        raise ValueError('Hadamard requires matching FP32 activations and output')\n"
+           "    if output.strides and output.strides != _contiguous_strides(output.shape):\n"
+           "        raise ValueError('Hadamard requires contiguous output')\n"
+           "    if x.shape[1].value is not None and x.shape[1].value % block:\n"
+           "        raise ValueError('Hadamard blocks must divide the row width')\n"
            "    if signs.shape != x.shape[-1:]:\n"
            "        raise ValueError('Hadamard requires a full-channel sign vector')\n"
            "    one = _constant_expression(1)\n"
@@ -190,8 +177,7 @@ REDWOOD_KERNEL const char *redwood_x86_hadamard_rdl(void) {
 
 static bool can_alias(const void *parameters, size_t output, size_t input) {
     const Parameters *p = parameters;
-    return output == 0 && input == 0 &&
-        (!p || p->rows <= 1 || p->row_stride == p->width);
+    return p && output == 0 && input == 0 && (p->rows <= 1 || p->row_stride == p->width);
 }
 
 REDWOOD_KERNEL const RedwoodParameterSchema *redwood_x86_hadamard_parameters(void) {
