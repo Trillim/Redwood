@@ -1,5 +1,6 @@
 #include "common.h"
 #include <limits.h>
+#include <math.h>
 
 #define TRANSPOSED 0
 #define BIASED 1
@@ -1363,6 +1364,54 @@ static RedwoodStatus convolve_batch(void *opaque, size_t batch, size_t worker) {
     return REDWOOD_OK;
 }
 
+// Each tap contributes to a contiguous run of pixels in a channel plane.
+static RedwoodStatus depthwise_plane(void *opaque, size_t channel, size_t worker) {
+    (void)worker;
+    const Task *task = opaque;
+    const Parameters *p = task->p;
+    const float *input = (const float *)task->input + channel * p->channel_stride;
+    const float *weight = (const float *)task->weight + channel * task->kernel_volume;
+    const float bias = ((const float *)task->bias)[channel];
+    float *output = (float *)task->output + channel * task->output_volume;
+    const size_t height = p->input_shape[0], width = p->input_shape[1];
+    const size_t kh = p->kernel[0], kw = p->kernel[1];
+    const size_t py = kh / 2, px = kw / 2;
+    for (size_t y = 0; y < height; ++y) {
+        const size_t top = y < py ? py - y : 0;
+        const size_t bottom = height - y <= py ? height - y + py : kh;
+        for (size_t x = 0; x < width;) {
+            if (task->context->is_cancelled(task->context->cancellation_context)) return REDWOOD_CANCELLED;
+            if (x >= px && width - x >= px + 8) {
+                float32x4_t a = vdupq_n_f32(0), b = vdupq_n_f32(0);
+                for (size_t j = top; j < bottom; ++j) {
+                    const float *row = input + (y + j - py) * p->input_strides[0] + (x - px);
+                    for (size_t i = 0; i < kw; ++i) {
+                        float tap = weight[j * kw + i];
+                        a = vfmaq_n_f32(a, vld1q_f32(row + i), tap);
+                        b = vfmaq_n_f32(b, vld1q_f32(row + i + 4), tap);
+                    }
+                }
+                vst1q_f32(output + x, vaddq_f32(a, vdupq_n_f32(bias)));
+                vst1q_f32(output + x + 4, vaddq_f32(b, vdupq_n_f32(bias)));
+                x += 8;
+            } else {
+                const size_t left = x < px ? px - x : 0;
+                const size_t right = width - x <= px ? width - x + px : kw;
+                float sum = 0;
+                for (size_t j = top; j < bottom; ++j) {
+                    const float *row = input + (y + j - py) * p->input_strides[0];
+                    for (size_t i = left; i < right; ++i) {
+                        sum = fmaf(row[x + i - px], weight[j * kw + i], sum);
+                    }
+                }
+                output[x++] = sum + bias;
+            }
+        }
+        output += width;
+    }
+    return REDWOOD_OK;
+}
+
 // Keep eight neighboring input channels together across the full window.
 static RedwoodStatus depthwise_image(void *opaque, size_t block, size_t worker) {
     (void)worker;
@@ -1609,14 +1658,19 @@ REDWOOD_KERNEL RedwoodStatus redwood_neon_conv_nd_bias(void *const *outputs, con
     if (p->dimensions == 2 && p->groups == p->channels && p->outputs == p->channels &&
         p->input_dtype == REDWOOD_FP32 && p->weight_dtype == REDWOOD_FP32 &&
         p->output_dtype == REDWOOD_FP32 && p->bias_dtype == REDWOOD_FP32 &&
-        p->kernel[0] == 7 && p->kernel[1] == 7 &&
-        p->stride[0] == 1 && p->stride[1] == 1 && p->padding[0] == 3 && p->padding[1] == 3 &&
-        p->dilation[0] == 1 && p->dilation[1] == 1 && p->channel_stride == 1 &&
-        p->channels % 8 == 0 && task.output_contiguous &&
+        p->stride[0] == 1 && p->stride[1] == 1 && p->dilation[0] == 1 && p->dilation[1] == 1 &&
+        p->kernel[0] <= 7 && p->kernel[1] <= 7 && p->kernel[0] % 2 && p->kernel[1] % 2 &&
+        p->padding[0] == p->kernel[0] / 2 && p->padding[1] == p->kernel[1] / 2 &&
+        task.output_contiguous &&
         ((uintptr_t)task.input | (uintptr_t)task.output | (uintptr_t)task.weight |
          (uintptr_t)task.bias) % sizeof(float) == 0) {
-        return context->thread_pool->run(context->thread_pool->context,
-            p->channels / 8, depthwise_image, &task);
+        const RedwoodThreadPool *pool = context->thread_pool;
+        if (p->input_strides[1] == 1) {
+            return pool->run(pool->context, p->channels, depthwise_plane, &task);
+        }
+        if (p->kernel[0] == 7 && p->kernel[1] == 7 && p->channel_stride == 1 && p->channels % 8 == 0) {
+            return pool->run(pool->context, p->channels / 8, depthwise_image, &task);
+        }
     }
     if (p->dimensions == 1 && p->groups == p->channels && p->outputs == p->channels &&
         task.output_contiguous && p->input_dtype == REDWOOD_FP32 && p->output_dtype == REDWOOD_FP32 &&

@@ -1901,7 +1901,7 @@ static RedwoodStatus direct_bf16(void *opaque, size_t lane, size_t worker) {
     Matmul matmul = (Matmul)blas->matmul;
     size_t threads = job->lanes == 1 ? task->context->thread_pool->worker_count : 1;
     BNNSFilterParameters options = {.n_threads = threads};
-    size_t workspace = job->lanes == 1 ? (size_t)(job->accumulator - scratch) : (end - begin) * p->k;
+    size_t workspace = (end - begin) * p->k;
     size_t budget = UINT64_C(16000000000) * (threads < 8 ? threads : 8);
     size_t columns = budget / (job->rows * p->k);
     BNNSNDArrayDescriptor a = {.layout = BNNSDataLayoutRowMajorMatrix,
@@ -1917,7 +1917,7 @@ static RedwoodStatus direct_bf16(void *opaque, size_t lane, size_t worker) {
             .data_type = BNNSDataTypeBFloat16};
         BNNSNDArrayDescriptor c = {.layout = BNNSDataLayoutRowMajorMatrix,
             .size = {count, job->rows}, .stride = {1, p->n},
-            .data = job->accumulator + first, .data_type = BNNSDataTypeFloat32};
+            .data = (uint16_t *)task->output + job->row * p->n + first, .data_type = BNNSDataTypeBFloat16};
         ssize_t needed = matmul_workspace(false, true, 1.0f, &a, &b, &c, &options);
         if (needed < 0 || (size_t)needed > workspace * sizeof(float) ||
             matmul(false, true, 1.0f, &a, &b, &c, scratch, &options) != 0) {
@@ -1943,24 +1943,21 @@ static RedwoodStatus try_wide_bf16(const Task *task, float *scratch, bool *handl
         if (lanes > pool->worker_count) {
             lanes = pool->worker_count;
         }
-        size_t workspace = p->n * p->k;
         if (p->m >= 256 && p->k >= 2048) {
-            /* Let Accelerate share packing across workers. Fit the larger output tile
-               in the second half of the unused weight buffer. */
-            lanes = 1;
-            rows = 1024;
-            workspace /= 2;
+            // Share packing across workers for wide reductions. Narrower panels run independently.
+            if (p->k >= 4096) {
+                rows = 2048;
+                lanes = 1;
+            } else {
+                rows = 1024;
+            }
         }
-        WideBf16Task job = {task, NULL, scratch, scratch + workspace, 0, 0, lanes, ATOMIC_VAR_INIT(true)};
+        WideBf16Task job = {task, NULL, scratch, NULL, 0, 0, lanes, ATOMIC_VAR_INIT(true)};
         for (job.row = 0; job.row < p->m; job.row += rows) {
             job.rows = p->m - job.row < rows ? p->m - job.row : rows;
             RedwoodStatus status = lanes == 1 ? direct_bf16(&job, 0, 0) :
                 redwood_run_blas(task->context, lanes, direct_bf16, &job);
             if (status != REDWOOD_OK || !atomic_load_explicit(&job.ordinary, memory_order_relaxed)) {
-                return status;
-            }
-            status = pool->run(pool->context, job.rows, cast_wide_bf16, &job);
-            if (status != REDWOOD_OK) {
                 return status;
             }
         }
