@@ -6,7 +6,7 @@ using namespace metal;
 #endif
 
 typedef struct {
-    size_t tokens, routes, experts, rows, k, shared, ternary;
+    size_t tokens, routes, experts, rows, k, shared, ternary, int8;
 } Parameters;
 
 enum { TILE = 4 };
@@ -15,14 +15,14 @@ enum { TILE = 4 };
 
 // Shifting a pair of bits into the high bits of a half maps 01, 00, 11, 10
 // to 2, 0, -2, -0. The table check in bind covers both zero codes.
-static float4 levels(uint bits) {
+static half4 levels(uint bits) {
     uint even = (bits << 14) & 0xc000c000;
     uint odd = (bits << 6) & 0xc000c000;
-    return float4(half4(as_type<half2>(even), as_type<half2>(odd))).xzyw * -0.5f;
+    return half4(as_type<half2>(even), as_type<half2>(odd)).xzyw * -0.5h;
 }
 
 kernel void project(
-    device const packed_ushort4 *x [[buffer(0)]],
+    device const uchar *input [[buffer(0)]],
     device const long *indices [[buffer(1)]],
     device const packed_uchar4 *codes [[buffer(2)]],
     device const half *scales [[buffer(3)]],
@@ -41,31 +41,61 @@ kernel void project(
     }
     size_t groups = p.k / 16;
     size_t base = (expert * p.rows + row) * groups;
-    x += (p.shared ? item / p.routes : item) * (p.k / 4);
+    size_t offset = (p.shared ? item / p.routes : item) * (p.k / 4);
     float4 sums(0);
-    for (size_t i = lane; i < groups; i += 32) {
-        float4 a = as_type<float4>(uint4(x[i * 4]) << 16);
-        float4 b = as_type<float4>(uint4(x[i * 4 + 1]) << 16);
-        float4 c = as_type<float4>(uint4(x[i * 4 + 2]) << 16);
-        float4 d = as_type<float4>(uint4(x[i * 4 + 3]) << 16);
-        #pragma clang loop unroll(full)
-        for (uint j = 0; j < TILE; ++j) {
-            size_t index = base + min(size_t(j), p.rows - row - 1) * groups + i;
-            uchar4 ids = codes[index];
-            float sum;
-            if (p.ternary) {
-                uint word = as_type<uint>(ids) ^ 0x55555555;
-                float4 total = 0;
-                #pragma clang loop unroll(full)
-                for (uint h = 0; h < 4; ++h) {
-                    total += float4(a[h], b[h], c[h], d[h]) * levels(word >> (h * 2));
-                }
-                sum = dot(total, float4(1));
-            } else {
-                sum = dot(a, float4(values[ids.x])) + dot(b, float4(values[ids.y]))
-                    + dot(c, float4(values[ids.z])) + dot(d, float4(values[ids.w]));
+    if (p.int8 && p.ternary) {
+        // Each 16-term ternary dot is an integer in [-2048, 2048], exact in half.
+        for (size_t i = lane; i < groups; i += 32) {
+            device const packed_char4 *x = reinterpret_cast<device const packed_char4 *>(input) + offset + i * 4;
+            half4 a = half4(char4(x[0])), b = half4(char4(x[1]));
+            half4 c = half4(char4(x[2])), d = half4(char4(x[3]));
+            half4 v0(a.x, b.x, c.x, d.x), v1(a.y, b.y, c.y, d.y);
+            half4 v2(a.z, b.z, c.z, d.z), v3(a.w, b.w, c.w, d.w);
+            #pragma clang loop unroll(full)
+            for (uint j = 0; j < TILE; ++j) {
+                size_t index = base + min(size_t(j), p.rows - row - 1) * groups + i;
+                uint word = as_type<uint>(uchar4(codes[index])) ^ 0x55555555;
+                half4 total = v0 * levels(word) + v1 * levels(word >> 2)
+                            + v2 * levels(word >> 4) + v3 * levels(word >> 6);
+                sums[j] += float(dot(total, half4(1))) * float(scales[index]);
             }
-            sums[j] += sum * float(scales[index]);
+        }
+    } else {
+        for (size_t i = lane; i < groups; i += 32) {
+            float4 a, b, c, d;
+            size_t first = offset + i * 4;
+            if (p.int8) {
+                device const packed_char4 *x = reinterpret_cast<device const packed_char4 *>(input) + first;
+                a = float4(x[0]);
+                b = float4(x[1]);
+                c = float4(x[2]);
+                d = float4(x[3]);
+            } else {
+                device const packed_ushort4 *x = reinterpret_cast<device const packed_ushort4 *>(input) + first;
+                a = as_type<float4>(uint4(x[0]) << 16);
+                b = as_type<float4>(uint4(x[1]) << 16);
+                c = as_type<float4>(uint4(x[2]) << 16);
+                d = as_type<float4>(uint4(x[3]) << 16);
+            }
+            #pragma clang loop unroll(full)
+            for (uint j = 0; j < TILE; ++j) {
+                size_t index = base + min(size_t(j), p.rows - row - 1) * groups + i;
+                uchar4 ids = codes[index];
+                float sum;
+                if (p.ternary) {
+                    uint word = as_type<uint>(ids) ^ 0x55555555;
+                    float4 total = 0;
+                    #pragma clang loop unroll(full)
+                    for (uint h = 0; h < 4; ++h) {
+                        total += float4(a[h], b[h], c[h], d[h]) * float4(levels(word >> (h * 2)));
+                    }
+                    sum = dot(total, float4(1));
+                } else {
+                    sum = dot(a, float4(values[ids.x])) + dot(b, float4(values[ids.y]))
+                        + dot(c, float4(values[ids.z])) + dot(d, float4(values[ids.w]));
+                }
+                sums[j] += sum * float(scales[index]);
+            }
         }
     }
     float4 reduced = simd_sum(sums);
@@ -81,18 +111,20 @@ REDWOOD_METAL_LIBRARY(redwood_metal_routed_lookup_quad);
 static RedwoodStatus requirements(const void *parameters, size_t *inputs, size_t *outputs, size_t *scratch) {
     const Parameters *p = parameters;
     if (!p->k || p->k % 16 || !p->experts || !p->rows ||
-        p->experts > SIZE_MAX / p->rows / p->k || p->shared > 1 || p->ternary > 1 ||
+        p->experts > SIZE_MAX / p->rows / p->k || p->shared > 1 || p->ternary > 1 || p->int8 > 1 ||
         (p->routes && p->tokens > SIZE_MAX / p->routes)) {
         return REDWOOD_ERROR;
     }
     size_t items = p->tokens * p->routes;
     if (p->rows > UINT32_MAX / 32 || items > UINT32_MAX) return REDWOOD_ERROR;
     size_t bank = p->experts * p->rows;
-    if (items > SIZE_MAX / sizeof(int64_t) || items > SIZE_MAX / p->k / sizeof(uint16_t) ||
+    size_t vectors = p->shared && items ? p->tokens : items;
+    size_t bytes = p->int8 ? sizeof(int8_t) : sizeof(uint16_t);
+    if (items > SIZE_MAX / sizeof(int64_t) || vectors > SIZE_MAX / p->k / bytes ||
         items > SIZE_MAX / p->rows / sizeof(float)) {
         return REDWOOD_ERROR;
     }
-    inputs[0] = (p->shared && items ? p->tokens : items) * p->k * sizeof(uint16_t);
+    inputs[0] = vectors * p->k * bytes;
     inputs[1] = items * sizeof(int64_t);
     inputs[2] = bank * (p->k / 4);
     inputs[3] = bank * (p->k / 16) * sizeof(uint16_t);
@@ -130,8 +162,8 @@ REDWOOD_KERNEL const char *redwood_metal_routed_lookup_quad_rdl(void) {
            "    inputs = tuple(c.inputs[name] for name in physical_inputs)\n"
            "    x, indices, codes, scales, values = inputs\n"
            "    out = c.outputs[0]\n"
-           "    if tuple(v.dtype for v in inputs) != ('bf16', 'int64', 'uint8', 'fp16', 'fp32') or out.dtype != 'fp32':\n"
-           "        raise ValueError('expected BF16 activations, int64 routes, byte codes, FP16 scales and FP32 table and result')\n"
+           "    if x.dtype not in ('bf16', 'int8') or tuple(v.dtype for v in inputs[1:]) != ('int64', 'uint8', 'fp16', 'fp32') or out.dtype != 'fp32':\n"
+           "        raise ValueError('expected BF16 or INT8 activations, int64 routes, byte codes, FP16 scales and FP32 table and result')\n"
            "    if tuple(len(v.shape) for v in inputs) != (4, 3, 3, 3, 2):\n"
            "        raise ValueError('expected routed vectors, expert banks and lookup tables')\n"
            "    if any(v.strides and v.strides != _contiguous_strides(v.shape) for v in (*inputs, out)):\n"
@@ -157,7 +189,7 @@ REDWOOD_KERNEL const char *redwood_metal_routed_lookup_quad_rdl(void) {
            "    if isinstance(table, np.ndarray):\n"
            "        symbols = (np.arange(256)[:, None] >> (2 * np.arange(4))) & 3\n"
            "        ternary = np.array_equal(table, np.array([-1, 0, 1, 0])[symbols])\n"
-           "    return dict(ternary=int(ternary), tokens=tokens, routes=routes, experts=experts, rows=rows, k=k, shared=int(x.shape[1].value == 1))\n";
+           "    return dict(int8=int(x.dtype == 'int8'), ternary=int(ternary), tokens=tokens, routes=routes, experts=experts, rows=rows, k=k, shared=int(x.shape[1].value == 1))\n";
 }
 
 REDWOOD_KERNEL const RedwoodParameterSchema *redwood_metal_routed_lookup_quad_parameters(void) {
@@ -169,8 +201,9 @@ REDWOOD_KERNEL const RedwoodParameterSchema *redwood_metal_routed_lookup_quad_pa
         {"k", "size_t", offsetof(Parameters, k), NULL},
         {"shared", "size_t", offsetof(Parameters, shared), NULL},
         {"ternary", "size_t", offsetof(Parameters, ternary), NULL},
+        {"int8", "size_t", offsetof(Parameters, int8), NULL},
     };
-    static const size_t inputs[] = {2, 8, 1, 2, 4}, outputs[] = {4};
+    static const size_t inputs[] = {1, 8, 1, 2, 4}, outputs[] = {4};
     static const RedwoodParameterSchema schema = {
         sizeof(Parameters), REDWOOD_ALIGNOF(Parameters), sizeof(fields) / sizeof(fields[0]),
         fields, 5, 1, requirements, NULL, inputs, outputs, 4
