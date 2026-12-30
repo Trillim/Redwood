@@ -541,6 +541,7 @@ REDWOOD_AVX2 static RedwoodStatus direct_tile(void *opaque, size_t slot, size_t 
             RedwoodStatus status = normalize_scores(scores + row * n, offset, task, scale);
             if (status != REDWOOD_OK) return status;
         }
+        if (ctx->is_cancelled(ctx->cancellation_context)) return REDWOOD_CANCELLED;
         float *out = (float *)task->output + (first * p->heads + head) * width;
         blas->sgemm(101, 111, 111, (int)rows, (int)width, (int)n, 1, scores, (int)n,
                     v, (int)p->v_strides[1], 0, out, (int)(p->heads * width));

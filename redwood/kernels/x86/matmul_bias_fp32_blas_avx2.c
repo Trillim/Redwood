@@ -97,6 +97,7 @@ REDWOOD_KERNEL const char *redwood_x86_matmul_bias_fp32_blas_avx2_rdl(void) {
            "    if (\n"
            "        len(x.shape) != 2\n"
            "        or len(w.shape) != 2\n"
+           "        or c.outputs[0].shape != (x.shape[0], w.shape[0])\n"
            "        or x.shape[1] != w.shape[1]\n"
            "        or b.shape not in ((w.shape[0],), (x.shape[0], w.shape[0]))\n"
            "        or w.shape[0].value % 8\n"
