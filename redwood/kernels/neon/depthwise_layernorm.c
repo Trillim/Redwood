@@ -51,17 +51,43 @@ static RedwoodStatus convolve(void *opaque, size_t tile, size_t worker) {
     const Parameters *p = task->p;
     const RedwoodKernelContext *context = task->context;
     size_t channels = p->channels, pad = p->taps / 2, area = p->taps * p->taps;
-    size_t channel = tile * 16;
+    size_t channel = tile % (channels / 16) * 16;
+    size_t begin = tile / (channels / 16) * 16;
+    size_t end = begin + 16 < p->height ? begin + 16 : p->height;
     float filter[49][16];
     for (size_t c = 0; c < 16; ++c) {
         const float *w = task->filter + (channel + c) * area;
         for (size_t k = 0; k < area; ++k) filter[k][c] = w[k];
     }
-    for (size_t y = 0; y < p->height; ++y) {
+    for (size_t y = begin; y < end; ++y) {
         size_t top = y < pad ? pad - y : 0;
         size_t bottom = y + pad < p->height ? p->taps : p->height - y + pad;
         for (size_t x = 0; x < p->width; ++x) {
-            if (x % 32 == 0 && context->is_cancelled(context->cancellation_context)) return REDWOOD_CANCELLED;
+            if (context->is_cancelled(context->cancellation_context)) return REDWOOD_CANCELLED;
+            // Reuse each channel vector across four adjacent windows in the interior.
+            if (x >= pad && x + pad + 4 <= p->width) {
+                float32x4_t accum[4][4] = {0};
+                for (size_t i = top; i < bottom; ++i) {
+                    const float *row = task->x + ((y + i - pad) * p->width + x - pad) * channels + channel;
+                    for (size_t j = 0; j < p->taps; ++j) {
+                        const float *w = filter[i * p->taps + j];
+                        for (size_t q = 0; q < 4; ++q) {
+                            const float *v = row + (j + q) * channels;
+                            for (size_t k = 0; k < 4; ++k) {
+                                accum[q][k] = vfmaq_f32(accum[q][k], vld1q_f32(v + k * 4), vld1q_f32(w + k * 4));
+                            }
+                        }
+                    }
+                }
+                for (size_t q = 0; q < 4; ++q) {
+                    float *v = task->output + (y * p->width + x + q) * channels + channel;
+                    for (size_t k = 0; k < 4; ++k) {
+                        vst1q_f32(v + k * 4, vaddq_f32(accum[q][k], vld1q_f32(task->bias + channel + k * 4)));
+                    }
+                }
+                x += 3;
+                continue;
+            }
             size_t left = x < pad ? pad - x : 0;
             size_t right = x + pad < p->width ? p->taps : p->width - x + pad;
             float32x4_t sums[4] = {0};
@@ -107,7 +133,7 @@ REDWOOD_KERNEL RedwoodStatus redwood_neon_depthwise_layernorm(
     if (!p->height || !p->width) return REDWOOD_OK;
     Task task = {p, inputs[0], inputs[1], inputs[2], inputs[3], inputs[4], outputs[0], context};
     const RedwoodThreadPool *pool = context->thread_pool;
-    RedwoodStatus status = pool->run(pool->context, p->channels / 16, convolve, &task);
+    RedwoodStatus status = pool->run(pool->context, (p->channels / 16) * (((size_t)p->height + 15) / 16), convolve, &task);
     if (status != REDWOOD_OK) return status;
     size_t pixels = (size_t)p->height * p->width;
     return pool->run(pool->context, (pixels + 7) / 8, normalize_rows, &task);
