@@ -271,6 +271,36 @@ def _lifetimes(layout: _Layout, live: set[Tensor]) -> None:
                     queued.add(dependency)
 
 
+def _binding_choices(
+    call: _KernelMatch, matches: _MatchSet | None
+) -> Iterable[_KernelMatch]:
+    if matches is None:
+        yield call
+        return
+
+    # Only change the implementation of the identical scheduled region and storage.
+    def compatible(other: _KernelMatch) -> bool:
+        return (
+            other is not call
+            and other.covered == call.covered
+            and other.inputs == call.inputs
+            and other.outputs == call.outputs
+            and other.packings == call.packings
+            and other.loop_dimensions == call.loop_dimensions
+            and set(other.bindings.values()) == set(call.bindings.values())
+        )
+
+    deferred = matches.materialized.get(call.anchor, ())
+    rank = _specialization(call)
+    for other in sorted(deferred, key=_specialization, reverse=True):
+        if _specialization(other) > rank and compatible(other):
+            yield other
+    yield call
+    remaining = [other for other in deferred if _specialization(other) <= rank]
+    remaining.extend(matches.candidates.get(call.anchor, ()))
+    yield from sorted(filter(compatible, remaining), key=_specialization, reverse=True)
+
+
 def _allocate(
     graph: Graph,
     inference: _Inference,
@@ -382,37 +412,21 @@ def _allocate(
     _views(graph._region, writers, layout)
     _lifetimes(layout, live)
     for operator, call in selection.calls.items():
-        try:
-            parameters, required = _bind_call(call, layout.buffers)
-        except (ValueError, OverflowError):
-            # A fused producer can materialize a view, changing the strides
-            # seen by its consumers. Keep the scheduled region and storage.
-            if matches is None:
-                raise
-            for other in sorted(
-                matches.candidates.get(operator, ()), key=_specialization, reverse=True
-            ):
-                if (
-                    other is call
-                    or other.covered != call.covered
-                    or other.inputs != call.inputs
-                    or other.outputs != call.outputs
-                    or other.packings != call.packings
-                    or other.loop_dimensions != call.loop_dimensions
-                    or set(other.bindings.values()) != set(call.bindings.values())
-                ):
-                    continue
-                try:
-                    parameters, required = _bind_call(other, layout.buffers)
-                except (ValueError, OverflowError):
-                    continue
+        for other in _binding_choices(call, matches):
+            try:
+                parameters, required = _bind_call(other, layout.buffers)
+            except (ValueError, OverflowError) as error:
+                if other is call:
+                    original = error
+                continue
+            if other is not call:
                 call = other
                 selection.calls[operator] = call
                 for tensor in call.outputs:
                     writers[tensor] = call
-                break
-            else:
-                raise
+            break
+        else:
+            raise original
         for tensor, size in zip(call.outputs, required.outputs, strict=True):
             buffer = layout.buffers[tensor]
             buffer.size = max(buffer.size, size)

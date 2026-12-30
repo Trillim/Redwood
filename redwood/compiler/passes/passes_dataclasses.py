@@ -56,6 +56,7 @@ class _PatternBindings:
 
 @dataclass(slots=True)
 class _MatchSet:
+    materialized: dict[_Operator, list[_KernelMatch]] = field(default_factory=dict)
     candidates: dict[_Operator, tuple[_KernelMatch, ...]] = field(default_factory=dict)
     views: set[_Operator] = field(default_factory=set)
     rejections: dict[_Operator, dict[str, str]] = field(default_factory=dict)

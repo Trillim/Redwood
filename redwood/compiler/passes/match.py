@@ -1040,6 +1040,21 @@ def _output_binding(tensor: Tensor, state: _MatchingState) -> _TensorBinding:
     )
 
 
+def _materialized_input(tensor: Tensor, binding: _TensorBinding) -> _TensorBinding:
+    producer = tensor._producer
+    if (
+        producer is None
+        or not isinstance(producer.args, _ConstructArgs)
+        or binding.storage_shape is None
+        or not binding.strides
+        or any(stride.value == 0 for stride in binding.strides)
+    ):
+        return binding
+    return replace(
+        binding, strides=_contiguous_strides(binding.shape), storage_shape=None
+    )
+
+
 def _tensor_binding(tensor: Tensor, state: _MatchingState) -> _TensorBinding:
     inference = state.inference
     info = inference.tensors[tensor]
@@ -1581,7 +1596,21 @@ def _match(
                         tuple(_output_binding(tensor, state) for tensor in targets),
                         attributes,
                     )
-                    parameters = kernel.bind(context)
+                    deferred = False
+                    try:
+                        parameters = kernel.bind(context)
+                    except ValueError:
+                        # A fused constructor may materialize its final view. Keep this
+                        # alternative out of selection until the actual layout is known.
+                        inputs = {
+                            name: _materialized_input(tensor, context.inputs[name])
+                            for name, tensor in bindings.items()
+                        }
+                        if inputs == context.inputs:
+                            raise
+                        deferred = True
+                        context = replace(context, inputs=inputs)
+                        parameters = kernel.bind(context)
                     references = set().union(
                         *(_parameter_references(value) for value in parameters.values())
                     )
@@ -1639,7 +1668,12 @@ def _match(
                 ) as error:
                     result.rejections.setdefault(operator, {})[kernel.name] = str(error)
                     continue
-                matches.append(
+                choices = (
+                    result.materialized.setdefault(operator, [])
+                    if deferred
+                    else matches
+                )
+                choices.append(
                     _KernelMatch(
                         kernel,
                         operator,
@@ -1653,7 +1687,8 @@ def _match(
                         loop_dimensions,
                     )
                 )
-                break
+                if not deferred:
+                    break
         result.candidates[operator] = tuple(
             sorted(matches, key=lambda item: (-len(item.covered), item.kernel.name))
         )
