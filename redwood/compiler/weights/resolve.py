@@ -496,15 +496,14 @@ def _effective(
         assert scale is not None
         rows, columns = _matrix(entry.shape)
         result = np.empty(count, dtype=np.float32)
-        quarter = rows // 4
+        # Each quarter uses a different two-bit lane of the same packed matrix.
+        plane = (rows // 4) * columns
         offset = 0
         while offset < count:
-            row, column = divmod(start + offset, columns)
-            length = min(count - offset, columns - column)
-            packed = _read_values(
-                entry.source, (row % quarter) * columns + column, length
-            ).astype(np.uint8)
-            codes = (packed >> ((row // quarter) * 2)) & 3
+            lane, index = divmod(start + offset, plane)
+            length = min(count - offset, plane - index)
+            packed = _read_values(entry.source, index, length).astype(np.uint8)
+            codes = (packed >> (lane * 2)) & 3
             if np.any(codes == 3):
                 raise ValueError(f"invalid BitNet packed code 3: {entry.identity}")
             result[offset : offset + length] = (codes.astype(np.float32) - 1) * scale[1]
