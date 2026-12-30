@@ -88,6 +88,16 @@ SIMD static inline float reduce(__m256 sum) {
     return _mm_cvtss_f32(_mm_add_ss(pairs, _mm_shuffle_ps(pairs, pairs, 1)));
 }
 
+// Four independent pair loads avoid a gather when only one route uses this row.
+SIMD static inline __m256 load_pairs(const float *values, const uint8_t *ids) {
+    __m128i a = _mm_loadl_epi64((const __m128i *)(values + 2 * ids[0]));
+    __m128i b = _mm_loadl_epi64((const __m128i *)(values + 2 * ids[1]));
+    __m128i c = _mm_loadl_epi64((const __m128i *)(values + 2 * ids[2]));
+    __m128i d = _mm_loadl_epi64((const __m128i *)(values + 2 * ids[3]));
+    __m256i lo = _mm256_castsi128_si256(_mm_unpacklo_epi64(a, b));
+    return _mm256_castsi256_ps(_mm256_inserti128_si256(lo, _mm_unpacklo_epi64(c, d), 1));
+}
+
 SIMD static inline __attribute__((always_inline)) RedwoodStatus rows(
     const Task *task, size_t tile, size_t count
 ) {
@@ -155,6 +165,19 @@ SIMD static inline __attribute__((always_inline)) RedwoodStatus rows(
                     sums[j] = _mm256_fmadd_ps(odd, b, sums[j]);
                 }
             }
+        } else if (count == 1 && p->pack == 2) {
+            __m256 a = _mm256_setzero_ps();
+            for (size_t k = 0; k < p->k; k += 16) {
+                if (!(k % 2048) && task->context->is_cancelled(task->context->cancellation_context)) {
+                    return REDWOOD_CANCELLED;
+                }
+                __m256 scale = _mm256_set1_ps(task->factors[scales[k / 16]]);
+                __m256 lo = load_pairs(task->values, codes + k / 2);
+                __m256 hi = load_pairs(task->values, codes + k / 2 + 4);
+                a = _mm256_fmadd_ps(load8(x[0] + k), _mm256_mul_ps(scale, lo), a);
+                a = _mm256_fmadd_ps(load8(x[0] + k + 8), _mm256_mul_ps(scale, hi), a);
+            }
+            sums[0] = a;
         } else {
             for (size_t k = 0; k < p->k; k += group) {
                 if (!(k % 2048) && task->context->is_cancelled(task->context->cancellation_context)) {
@@ -187,6 +210,7 @@ SIMD static inline __attribute__((always_inline)) RedwoodStatus rows(
 SIMD static RedwoodStatus project(void *opaque, size_t tile, size_t worker) {
     (void)worker;
     const Task *task = opaque;
+    if (task->context->is_cancelled(task->context->cancellation_context)) return REDWOOD_CANCELLED;
     // Constant batch sizes let the compiler keep each accumulator in a register.
     size_t n = task->batches[tile / task->tiles].count;
     if (n == 1) return rows(task, tile, 1);
@@ -210,6 +234,7 @@ REDWOOD_KERNEL RedwoodStatus redwood_x86_routed_lookup_avx2(
     const RedwoodThreadPool *pool = context->thread_pool;
     size_t items = p->tokens * p->routes;
     for (size_t base = 0; base < items; base += BLOCK) {
+        if (context->is_cancelled(context->cancellation_context)) return REDWOOD_CANCELLED;
         task.base = base;
         size_t n = items - base < BLOCK ? items - base : BLOCK;
         // Keep one open batch per expert so each weight load serves up to eight tokens.
@@ -234,21 +259,12 @@ REDWOOD_KERNEL RedwoodStatus redwood_x86_routed_lookup_avx2(
 }
 
 REDWOOD_KERNEL const char *redwood_x86_routed_lookup_avx2_rdl(void) {
-    return "from redwood.rdl import *\n"
+    return "from redwood.rdl import RoutedLookup, Tensor\n"
            "from redwood.compiler.kernels.bindings import _contiguous_strides\n"
            "physical_inputs = ('x', 'indices', 'codes', 'scales', 'values', 'factors')\n"
            "def pattern(x: Tensor, indices: Tensor, codes: Tensor, scales: Tensor,\n"
            "            values: Tensor, factors: Tensor) -> tuple[Tensor, ...]:\n"
-           "    tokens, routes = Dim(indices, 0), Dim(indices, 1)\n"
-           "    rows, groups = Dim(codes, 1), Dim(scales, 2)\n"
-           "    selected = Gather(codes, indices=indices)\n"
-           "    scale_ids = Gather(scales, indices=indices)\n"
-           "    decoded = Gather(values, indices=Reshape(Cast(selected, \"int64\"), (-1, 1)))\n"
-           "    scale = Gather(factors, indices=Reshape(Cast(scale_ids, \"int64\"), (-1, 1)))\n"
-           "    blocks = Reshape(decoded, (tokens, routes, rows, groups, -1))\n"
-           "    scaled = Mul(blocks, Reshape(scale, (tokens, routes, rows, groups, 1)))\n"
-           "    weights = Reshape(scaled, (tokens, routes, rows, Dim(x, 3)))\n"
-           "    return (Matmul(x, Permute(weights, (0, 1, 3, 2))),)\n"
+           "    return (RoutedLookup(x, indices, codes, scales, values, factors),)\n"
            "def bind(c):\n"
            "    inputs = tuple(c.inputs[name] for name in physical_inputs)\n"
            "    x, indices, codes, scales, values, factors = inputs\n"
