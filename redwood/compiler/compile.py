@@ -28,6 +28,7 @@ from .passes.validate import _validate
 from .passes.verify import _verify, _verify_plan
 from .passes.walk import _collect_checkpoints
 from .weights.bundle import _compact_weights, _plan_weights, _write_weights
+from .weights.nemo import _extract_nemo
 from .weights.prepare import _prepare
 from .weights.resolve import _resolve_payloads, _resolve_weights
 from .weights.weights_dataclasses import _WeightRequest
@@ -71,14 +72,22 @@ def _compile_model(
         _collect_checkpoints(graph._region, request.checkpoints)
         prepared = None
         recipe_files: set[Path] = set()
-        if recipe is not None:
-            report("Preparing checkpoint tensors")
+        paths = request.checkpoints
+        if recipe is not None or any(
+            p.suffix.lower() == ".nemo" or (p.is_dir() and any(p.glob("*.nemo")))
+            for p in paths.values()
+        ):
             scratch = tempfile.TemporaryDirectory(prefix="redwood-weights-")
-            prepared = _prepare(
-                recipe, request.checkpoints, Path(scratch.name), outputs=recipe_files
-            )
-        processing = _processing(graph, request.checkpoints, temporary)
-        weights = _resolve_weights(graph, request.checkpoints, prepared)
+            workdir = Path(scratch.name)
+            paths = {
+                name: _extract_nemo(path, workdir / f"archive-{i}")
+                for i, (name, path) in enumerate(paths.items())
+            }
+            if recipe is not None:
+                report("Preparing checkpoint tensors")
+                prepared = _prepare(recipe, paths, workdir, outputs=recipe_files)
+        processing = _processing(graph, paths, temporary)
+        weights = _resolve_weights(graph, paths, prepared)
         report("Inferring shapes and dtypes")
         inference = _infer(
             graph,

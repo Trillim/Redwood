@@ -32,7 +32,7 @@ redwood compile model.rdl base=/path/to/base adapter=/path/to/adapter
 
 The strings passed to `Model` supply the binding names. A reference such as `BASE["layer.weight"]` resolves `layer.weight` from the `base` binding.
 
-Bind a safetensors file, a GGUF file, a PyTorch file (`.pt`, `.pth` or `.bin`), or a directory containing the weights. For sharded safetensors and PyTorch weights, pass the `.index.json` file. Its `weight_map` must map each tensor name to a shard filename in the same directory.
+Bind a safetensors file, a GGUF file, a NeMo archive (`.nemo`), a PyTorch file (`.pt`, `.pth` or `.bin`), or a directory containing the weights. For sharded safetensors and PyTorch weights, pass the `.index.json` file. Its `weight_map` must map each tensor name to a shard filename in the same directory.
 
 ```sh
 redwood compile model.rdl checkpoint=/path/to/model.pth
@@ -40,6 +40,8 @@ redwood compile model.rdl checkpoint=/path/to/pytorch_model.bin.index.json
 ```
 
 In a directory, Redwood looks for safetensors first, then GGUF, then a PyTorch shard index such as `pytorch_model.bin.index.json`, then a single PyTorch file. Pass the file or index directly to select one of several checkpoints.
+
+For NeMo archives, Redwood stages the top-level `model_weights.ckpt` and an optional SentencePiece tokenizer in temporary storage. This needs space for the uncompressed files during compilation. When a directory contains both native weights and an archive, pass the archive path explicitly to select it.
 
 PyTorch and safetensors use the same quantization rules. Keep any required `config.json` beside the weights. Unsupported encodings, including PyTorch quantized tensors such as `qint8`, raise an error.
 
