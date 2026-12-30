@@ -525,6 +525,15 @@ static RedwoodStatus packed_panels(void *opaque, size_t lane, size_t worker) {
     return REDWOOD_OK;
 }
 
+__attribute__((target("avx2,fma,f16c")))
+static RedwoodStatus narrow_project(void *opaque, size_t tile, size_t worker) {
+    (void)worker;
+    const Task *task = opaque;
+    size_t first = tile * 4;
+    size_t end = task->p->n - first < 4 ? task->p->n : first + 4;
+    return project_rows(task, 0, 1, first, end, 0, 0, 0, task->p->a_dtype, task->p->b_dtype);
+}
+
 REDWOOD_KERNEL RedwoodStatus redwood_x86_dense_bias_fma_f16c(void *const *outputs, const void *const *inputs, void *scratch, const void *parameters, const RedwoodKernelContext *context) {
     if (context->is_cancelled(context->cancellation_context)) {
         return REDWOOD_CANCELLED;
@@ -541,6 +550,11 @@ REDWOOD_KERNEL RedwoodStatus redwood_x86_dense_bias_fma_f16c(void *const *output
         .output = outputs[0], .input = inputs[0], .weight = inputs[1], .bias = inputs[2],
         .p = p, .context = context, .packed = scratch,
     };
+    if (p->m == 1 && p->k >= 256 && p->n / 32 < context->thread_pool->worker_count &&
+        !p->rank && p->batches == 1 && p->a_col_stride == 1 && p->b_row_stride == 1) {
+        size_t tiles = p->n / 4 + (p->n % 4 != 0);
+        return context->thread_pool->run(context->thread_pool->context, tiles, narrow_project, &task);
+    }
     if (p->batches == 1 && !p->rank && p->m == 1 && p->n % 8 == 0 && p->k % 8 == 0 &&
         p->k >= 64 && p->a_col_stride == 1 && p->b_row_stride == 1 && p->b_col_stride == p->k &&
         ((p->b_dtype == REDWOOD_FP16 && p->a_dtype == REDWOOD_BF16) ||

@@ -257,6 +257,14 @@ FAST static RedwoodStatus packed(void *opaque, size_t tile, size_t worker) {
     return REDWOOD_OK;
 }
 
+FAST static RedwoodStatus narrow_project(void *opaque, size_t tile, size_t worker) {
+    (void)worker;
+    const Task *task = opaque;
+    size_t first = tile * 4;
+    size_t end = task->p->n - first < 4 ? task->p->n : first + 4;
+    return project_rows(task, 0, 1, first, end, task->p->a_dtype, task->p->b_dtype);
+}
+
 REDWOOD_KERNEL RedwoodStatus redwood_x86_dense_avx2_f16c(void *const *outputs, const void *const *inputs, void *scratch,
                                                     const void *parameters, const RedwoodKernelContext *context) {
     const RedwoodMatmulParameters *p = parameters;
@@ -264,6 +272,10 @@ REDWOOD_KERNEL RedwoodStatus redwood_x86_dense_avx2_f16c(void *const *outputs, c
     if (!p->m || !p->n) return REDWOOD_OK;
     (void)scratch;
     Task task = {outputs[0], inputs[0], inputs[1], p, context};
+    if (p->m == 1 && p->k >= 256 && p->n / 32 < context->thread_pool->worker_count) {
+        size_t tiles = p->n / 4 + (p->n % 4 != 0);
+        return context->thread_pool->run(context->thread_pool->context, tiles, narrow_project, &task);
+    }
     if (p->m == 1 && p->b_dtype == REDWOOD_FP16 && p->k % 8 == 0 && p->n >= 8) {
         return context->thread_pool->run(context->thread_pool->context, (p->n + 31) / 32, decode, &task);
     }
