@@ -45,6 +45,7 @@ class _SymbolicPattern:
     region: _Region
     roots: tuple[frozenset[str], ...]
     inference: _Inference | None = None
+    metadata: dict[Tensor, bool] = field(default_factory=dict)
 
 
 @dataclass(frozen=True, slots=True)
