@@ -11,6 +11,7 @@ from ..compiler_dataclasses import _DryRun
 _ASSETS = {
     "normalizer.json",
     "tokenizer.json",
+    "tekken.json",
     "tokenizer_config.json",
     "special_tokens_map.json",
     "added_tokens.json",
@@ -48,6 +49,7 @@ def _processing(
         required = (
             {
                 "tokenizer.json",
+                "tekken.json",
                 "tokenizer.model",
                 "spiece.model",
                 "sentencepiece.bpe.model",

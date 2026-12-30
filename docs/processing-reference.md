@@ -41,7 +41,7 @@ Use custom processing for actual image/video input. Message lists require a supp
 {"path":"sample.wav","language":"en","task":"transcribe"}
 ```
 
-Task is `transcribe` or `translate`; defaults are English and transcription. The processor produces `mel`, decoder-prefix `tokens` and `reset`. Pair it with text postprocessing.
+Task is `transcribe` or `translate`; defaults are English and transcription. The processor produces `mel`, decoder-prefix `tokens` and `reset`. Set `include_reset` to false when the graph has no reset input. Pair it with text postprocessing.
 
 Assets must contain `features` and `tokenizer`. Audio is converted to mono 16 kHz. Each call supports at most 30 seconds; split longer recordings in the application. Combining transcriptions and handling overlap is an application decision.
 
@@ -55,7 +55,15 @@ The graph handles prediction. Pair the supplied token-producing graph with text 
 
 `preprocessing.pocket_tts` accepts nonempty plain text as a string or as `{"text":"Hello"}`. It rejects `messages` and `reset`. It normalizes whitespace and capitalization, adds final punctuation when needed and returns tokenized text under `tokens` using local tokenizer assets.
 
-Add any voice features or other conditioning inputs required by the RDL through a custom preprocessor.
+For a reference voice, pair the encoder’s `voice` preprocessor with the `array` postprocessor. Pass its result to the synthesis graph using `voiced_text` and `audio`.
+
+```python
+with Model("encoder") as encoder, Model("synthesizer") as synth:
+    voice = encoder.run("reference.wav")
+    speech = synth.run({"text": "Hello.", "voice": voice})
+```
+
+Use up to ten seconds of reference audio. The encoder converts it to mono 24 kHz.
 
 `postprocessing.audio` reads `audio`, checks finite samples and returns `Audio(samples, sample_rate)`. Set the positive `sample_rate` option to match the model, such as 24000. A true `truncated` flag raises an error.
 
@@ -78,6 +86,36 @@ It returns `tokens`, `coordinates`, `sigmas`, `height`, `width` and `seed`. Prom
 The coordinates and sigma schedule are model-specific. For another image architecture, adapt processing to its coordinate and scheduling conventions.
 
 `postprocessing.image` reads a finite channel-first RGB tensor `[3,height,width]` named `image`, interpreted in `[-1,1]`, and returns a PIL image.
+
+## Image editing
+
+`image_edit` takes a prompt and an image. It also accepts an earlier frame under `history` and a random `seed`. The supplied FLUX editor performs four steps at 1024 × 576. Bind the text encoder’s tokenizer and use the `image` postprocessor.
+
+```python
+with Model("editor") as editor:
+    image = editor.run({"prompt": "Add snow", "image": "garden.png", "seed": 3})
+```
+
+## Vision, audio and numeric inputs
+
+These processors match the input sizes in the supplied RDLs. Pass an image path or PIL image for one picture. Audio processors accept a file path or an `Audio` value. The `array` postprocessor returns the graph’s single numeric result.
+
+| Preprocessor | Request | Postprocessor | Assets |
+| --- | --- | --- | --- |
+| `classification` | One image, center cropped to 224 × 224 | `array` | — |
+| `depth` | One image resized to 518 × 518 | `array` | — |
+| `video` | 16 frames in temporal order | `array` | — |
+| `captions` | An `image` and four `captions` of up to 16 tokens each | `array` | `tokenizer` |
+| `printed_text` | A printed text image for TrOCR | `text` | `tokenizer` |
+| `text_line` | One line of text for PP-OCR | `characters` | `features` |
+| `waveform` | 25 ms to 30 seconds of speech | `transcript` | `tokenizer` |
+| `voxtral` | Up to 36 seconds of speech, 480 ms delay | `tekken` | `tokenizer` with `tekken.json` |
+| `mms` | Up to 128 supported characters | `audio` at 16000 Hz | `tokenizer` |
+| `woof` | Up to 1023 characters | `audio` at 24000 Hz | — |
+| `series` | 2048 finite observations | `array` | — |
+| `sentences` | Four strings with equal token counts, up to 256 tokens each | `array` | `tokenizer` |
+
+For `mms` and `woof`, pass a string or a request with `text` and an optional `seed` for reproducible noise. Set `options.sample_rate` for the audio postprocessor.
 
 ## Utilities
 

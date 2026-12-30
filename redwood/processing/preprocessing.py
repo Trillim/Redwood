@@ -9,12 +9,31 @@ from typing import cast
 
 import numpy as np
 from numpy.typing import NDArray
+from PIL import ImageOps
 from pydantic import JsonValue, ValidationError
 
+from ._media import (
+    _rgb,
+    captions,
+    classification,
+    depth,
+    mms,
+    printed_text,
+    sentences,
+    series,
+    text_line,
+    video,
+    voice,
+    voiced_text,
+    voxtral,
+    waveform,
+    woof,
+)
 from .processing_dataclasses import Audio, TensorInputs
 from .processing_pydantic_models import (
     _GENERATION_LIMIT,
     _AudioRequest,
+    _ImageEditRequest,
     _ImageRequest,
     _PocketTTSRequest,
     _TextRequest,
@@ -128,11 +147,13 @@ def whisper(
         "en" if isinstance(request, Audio) else request.language,
         "transcribe" if isinstance(request, Audio) else request.task,
     )
-    return {
+    inputs: dict[str, NDArray[np.generic]] = {
         "mel": mel,
         "tokens": np.asarray(prefix, dtype=np.int32),
-        "reset": np.asarray(True),
     }
+    if options.get("include_reset", True):
+        inputs["reset"] = np.asarray(True)
+    return inputs
 
 
 def parakeet(
@@ -178,6 +199,12 @@ def image(
     request = _ImageRequest.model_validate(
         {"prompt": value} if isinstance(value, str) else value
     )
+    return dict(_image_inputs(request, assets))
+
+
+def _image_inputs(
+    request: _ImageRequest, assets: Mapping[str, Path]
+) -> dict[str, NDArray[np.generic]]:
     tokens = tokenize(request.prompt, assets=assets["tokenizer"], enable_thinking=False)
     if tokens.size > 512:
         raise ValueError("image prompt exceeds 512 tokens")
@@ -209,4 +236,72 @@ def image(
     }
 
 
-__all__ = ["image", "parakeet", "pocket_tts", "text", "whisper"]
+def image_edit(
+    value: object, *, assets: Mapping[str, Path], options: Mapping[str, JsonValue]
+) -> TensorInputs:
+    """Prepare a FLUX edit with one reference image and an optional earlier frame."""
+    request = _ImageEditRequest.model_validate(value)
+    width, height = 1024, 576
+    base = _image_inputs(
+        _ImageRequest(prompt=request.prompt, height=height, width=width), assets
+    )
+    tokens = base["tokens"]
+    mask = np.full(512, -10000, dtype=np.float32)
+    mask[: len(tokens)] = 0
+    text = np.zeros((512, 4), dtype=np.int32)
+    text[:, 3] = np.arange(512)
+    target = base["coordinates"][len(tokens) :]
+    coordinates = [text, target]
+
+    def reference(source: object, time: int) -> NDArray[np.uint8]:
+        positions = target.copy()
+        positions[:, 0] = time
+        coordinates.append(positions)
+        pixels = ImageOps.fit(_rgb(source), (width, height))
+        return np.ascontiguousarray(
+            np.asarray(pixels, dtype=np.uint8).transpose(2, 0, 1)
+        )
+
+    pixels = reference(request.image, 10)
+    history = (
+        np.zeros_like(pixels)
+        if request.history is None
+        else reference(request.history, 20)
+    )
+    return {
+        "tokens": np.pad(tokens, (0, 512 - len(tokens)), constant_values=151643),
+        "mask": mask,
+        "pixels": pixels,
+        "history": history,
+        "use_history": np.asarray(request.history is not None, dtype=np.int32),
+        "noise": np.random.default_rng(request.seed).standard_normal(
+            (len(target), 128), dtype=np.float32
+        ),
+        "coordinates": np.concatenate(coordinates),
+        "sigmas": base["sigmas"],
+        "times": np.asarray(base["sigmas"][:-1], dtype=np.float32) * 1000,
+    }
+
+
+__all__ = [
+    "captions",
+    "classification",
+    "depth",
+    "image",
+    "image_edit",
+    "mms",
+    "parakeet",
+    "pocket_tts",
+    "printed_text",
+    "sentences",
+    "series",
+    "text",
+    "text_line",
+    "video",
+    "voice",
+    "voiced_text",
+    "voxtral",
+    "waveform",
+    "whisper",
+    "woof",
+]
