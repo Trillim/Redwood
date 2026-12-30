@@ -473,7 +473,17 @@ REDWOOD_KERNEL RedwoodStatus redwood_x86_dense_avx2(void *const *outputs, const 
 }
 REDWOOD_KERNEL const char *redwood_x86_dense_avx2_rdl(void) {
     return "from redwood.rdl import *\n"
-           "from redwood.compiler.kernels.bindings import _linear as bind\n"
+           "from redwood.compiler.kernels.bindings import _contiguous_strides, _linear\n"
+           "def bind(context):\n"
+           "    y = context.outputs[0]\n"
+           "    if any(t.dtype not in ('fp16', 'bf16', 'fp32') for t in (*context.inputs.values(), y)):\n"
+           "        raise ValueError('requires floating-point tensors')\n"
+           "    if y.strides and y.strides != _contiguous_strides(y.shape):\n"
+           "        raise ValueError('requires contiguous output')\n"
+           "    p = _linear(context)\n"
+           "    if p['a_col_stride'].value != 1 or p['b_row_stride'].value != 1:\n"
+           "        raise ValueError('requires contiguous reduction axes')\n"
+           "    return p\n"
            "def pattern(x: Tensor, weight: Tensor) -> tuple[Tensor, ...]:\n"
            "    return (Linear(x, weight),)\n";
 }

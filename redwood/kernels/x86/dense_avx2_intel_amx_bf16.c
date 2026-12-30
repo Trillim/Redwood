@@ -502,11 +502,19 @@ REDWOOD_KERNEL RedwoodStatus redwood_x86_dense_avx2_intel_amx_bf16(void *const *
 }
 REDWOOD_KERNEL const char *redwood_x86_dense_avx2_intel_amx_bf16_rdl(void) {
     return "from redwood.rdl import *\n"
-           "from redwood.compiler.kernels.bindings import _linear\n"
+           "from redwood.compiler.kernels.bindings import _contiguous_strides, _linear\n"
            "def bind(context):\n"
            "    if context.inputs['weight'].dtype != 'bf16' or context.inputs['x'].dtype not in {'fp32', 'bf16'}:\n"
            "        raise ValueError('requires BF16 weights and FP32 or BF16 activations')\n"
-           "    return _linear(context)\n"
+           "    y = context.outputs[0]\n"
+           "    if any(t.dtype not in ('fp16', 'bf16', 'fp32') for t in (*context.inputs.values(), y)):\n"
+           "        raise ValueError('requires floating-point tensors')\n"
+           "    if y.strides and y.strides != _contiguous_strides(y.shape):\n"
+           "        raise ValueError('requires contiguous output')\n"
+           "    p = _linear(context)\n"
+           "    if p['a_col_stride'].value != 1 or p['b_row_stride'].value != 1:\n"
+           "        raise ValueError('requires contiguous reduction axes')\n"
+           "    return p\n"
            "def pattern(x: Tensor, weight: Tensor) -> tuple[Tensor, ...]:\n"
            "    return (Linear(x, weight),)\n";
 }

@@ -2,6 +2,7 @@
 #include <immintrin.h>
 #define SIMD __attribute__((target("avx2,fma,f16c")))
 
+enum { DIRECT_ROWS = 384, DIRECT_DEPTH = 384 };
 enum { ROWS = 96, COLUMNS = 64, DEPTH = 128, LANES = 32 };
 typedef struct {
     float left[ROWS * DEPTH], panel[DEPTH * 16], output[ROWS * COLUMNS];
@@ -135,7 +136,7 @@ SIMD static void store8(void *data, size_t index, uint32_t dtype, __m256 v) {
 
 // Keep a 6 x 16 output tile in registers across the reduction.
 SIMD static inline __attribute__((always_inline)) void product(const float *a, const float *b, float *out,
-                                                               size_t depth, size_t stride, bool add) {
+                                                               size_t depth, size_t input_stride, size_t stride, bool add) {
     __m256 lo[6] = {0}, hi[6] = {0};
     if (add) {
 #pragma GCC unroll 6
@@ -148,7 +149,7 @@ SIMD static inline __attribute__((always_inline)) void product(const float *a, c
         __m256 left = _mm256_loadu_ps(b + c * 16), right = _mm256_loadu_ps(b + c * 16 + 8);
 #pragma GCC unroll 6
         for (int i = 0; i < 6; ++i) {
-            __m256 x = _mm256_set1_ps(a[i * depth + c]);
+            __m256 x = _mm256_set1_ps(a[i * input_stride + c]);
             lo[i] = _mm256_fmadd_ps(x, left, lo[i]);
             hi[i] = _mm256_fmadd_ps(x, right, hi[i]);
         }
@@ -191,6 +192,44 @@ SIMD static void transpose(float *panel, const void *data, size_t base, size_t s
     }
 }
 
+// Reuse the left operand and accumulate in the final output when no conversion is needed.
+SIMD static RedwoodStatus direct(void *opaque, size_t tile, size_t worker) {
+    (void)worker;
+    const Task *task = opaque;
+    const RedwoodMatmulParameters *p = task->p;
+    size_t first = tile / (p->n / 16) * DIRECT_ROWS;
+    size_t col = tile % (p->n / 16) * 16;
+    size_t rows = p->m - first < DIRECT_ROWS ? p->m - first : DIRECT_ROWS;
+    _Alignas(32) float panel[DIRECT_DEPTH * 16];
+    for (size_t k = 0; k < p->k; k += DIRECT_DEPTH) {
+        if (task->context->is_cancelled(task->context->cancellation_context)) {
+            return REDWOOD_CANCELLED;
+        }
+        size_t depth = p->k - k < DIRECT_DEPTH ? p->k - k : DIRECT_DEPTH;
+        transpose(panel, task->weight, col * p->b_col_stride + k, p->b_col_stride, depth, REDWOOD_FP32);
+        size_t r = 0;
+        for (; r + 6 <= rows; r += 6) {
+            const float *in = (const float *)task->input + (first + r) * p->a_row_stride + k;
+            float *out = (float *)task->output + (first + r) * p->n + col;
+            product(in, panel, out, depth, p->a_row_stride, p->n, k != 0);
+        }
+        for (; r < rows; ++r) {
+            const float *in = (const float *)task->input + (first + r) * p->a_row_stride + k;
+            float *out = (float *)task->output + (first + r) * p->n + col;
+            __m256 lo = k ? _mm256_loadu_ps(out) : _mm256_setzero_ps();
+            __m256 hi = k ? _mm256_loadu_ps(out + 8) : _mm256_setzero_ps();
+            for (size_t i = 0; i < depth; ++i) {
+                __m256 x = _mm256_set1_ps(in[i]);
+                lo = _mm256_fmadd_ps(x, _mm256_load_ps(panel + 16 * i), lo);
+                hi = _mm256_fmadd_ps(x, _mm256_load_ps(panel + 16 * i + 8), hi);
+            }
+            _mm256_storeu_ps(out, lo);
+            _mm256_storeu_ps(out + 8, hi);
+        }
+    }
+    return REDWOOD_OK;
+}
+
 SIMD static RedwoodStatus multiply(void *opaque, size_t lane, size_t worker) {
     (void)worker;
     const Task *t = opaque;
@@ -230,7 +269,7 @@ SIMD static RedwoodStatus multiply(void *opaque, size_t lane, size_t worker) {
                     transpose(w->panel, t->weight, base, p->b_col_stride, depth, p->a_dtype);
                 }
                 for (size_t r = 0; r < rows; r += 6) {
-                    product(w->left + r * depth, w->panel, w->output + r * COLUMNS + c, depth, COLUMNS, k != 0);
+                    product(w->left + r * depth, w->panel, w->output + r * COLUMNS + c, depth, depth, COLUMNS, k != 0);
                 }
             }
         }
@@ -285,6 +324,11 @@ REDWOOD_KERNEL RedwoodStatus redwood_x86_matmul_blocked_avx2(void *const *output
     Task task = {outputs[0], inputs[0], inputs[1], p, context, scratch, lanes};
     if (p->m == 1 && p->batches == 1 && p->b_row_stride == 1 && p->k >= 256) {
         return context->thread_pool->run(context->thread_pool->context, p->n / 4, vector_product, &task);
+    }
+    if (p->batches == 1 && p->m >= 96 && p->b_row_stride == 1 && p->n >= 64 &&
+        p->a_dtype == REDWOOD_FP32 && p->out_dtype == REDWOOD_FP32) {
+        size_t panels = ((p->m + DIRECT_ROWS - 1) / DIRECT_ROWS) * (p->n / 16);
+        return context->thread_pool->run(context->thread_pool->context, panels, direct, &task);
     }
     return context->thread_pool->run(context->thread_pool->context, lanes, multiply, &task);
 }

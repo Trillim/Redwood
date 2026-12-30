@@ -245,11 +245,44 @@ REDWOOD_AVX2 static inline RedwoodStatus packed_activation_dot(
     const float *activation_scales = a->scales + first_row * a->groups;
     const __m256i ones = _mm256_set1_epi16(1);
     if (rows == 1 && dtype == REDWOOD_GRP_INT4) {
-        __m256 sum = _mm256_setzero_ps();
-        for (size_t g = 0; g < a->groups; ++g) {
-            if (g % 8 == 0 && a->context->is_cancelled(a->context->cancellation_context)) {
+        __m256 total4 = _mm256_setzero_ps();
+        size_t g = 0;
+        for (; g + 8 <= a->groups; g += 8) {
+            if (a->context->is_cancelled(a->context->cancellation_context)) {
                 return REDWOOD_CANCELLED;
             }
+            __m128i bits = _mm_loadu_si128((const __m128i *)(scales + 2 * g));
+            __m256i extended = _mm256_slli_epi32(_mm256_cvtepu16_epi32(bits), 16);
+            __m256i magnitude = _mm256_and_si256(extended, _mm256_set1_epi32(INT32_MAX));
+            __m256i limit = _mm256_castps_si256(_mm256_set1_ps(0x1p40f));
+            if (_mm256_movemask_epi8(_mm256_cmpgt_epi32(magnitude, limit))) {
+                return REDWOOD_OK;
+            }
+            __m256i products[4];
+            for (size_t k = 0; k < 4; ++k) {
+                const int8_t *x = codes + (g + 2 * k) * 32;
+                __m256i a0 = _mm256_loadu_si256((const __m256i *)x);
+                __m256i a1 = _mm256_loadu_si256((const __m256i *)(x + 32));
+                __m256i packed = _mm256_loadu_si256((const __m256i *)(low + (g + 2 * k) * 16));
+                __m256i lo = _mm256_and_si256(packed, _mm256_set1_epi8(15));
+                __m256i hi = _mm256_and_si256(_mm256_srli_epi16(packed, 4), _mm256_set1_epi8(15));
+                __m256i left = packed_pair_products(_mm256_sub_epi8(lo, _mm256_set1_epi8(8)),
+                                                     _mm256_permute2x128_si256(a0, a1, 0x20));
+                __m256i right = packed_pair_products(_mm256_sub_epi8(hi, _mm256_set1_epi8(8)),
+                                                      _mm256_permute2x128_si256(a0, a1, 0x31));
+                products[k] = _mm256_add_epi16(left, right);
+            }
+            __m256i ab = _mm256_hadd_epi16(products[0], products[1]);
+            __m256i cd = _mm256_hadd_epi16(products[2], products[3]);
+            __m256i raw = _mm256_hadd_epi32(_mm256_madd_epi16(ab, ones), _mm256_madd_epi16(cd, ones));
+            __m256i dot = _mm256_permutevar8x32_epi32(raw, _mm256_setr_epi32(0, 4, 1, 5, 2, 6, 3, 7));
+            __m256 factors = _mm256_mul_ps(_mm256_castsi256_ps(extended), _mm256_loadu_ps(activation_scales + g));
+            total4 = _mm256_add_ps(total4, _mm256_mul_ps(_mm256_cvtepi32_ps(dot), factors));
+        }
+        if (g < a->groups && a->context->is_cancelled(a->context->cancellation_context)) {
+            return REDWOOD_CANCELLED;
+        }
+        for (; g < a->groups; ++g) {
             uint16_t bits;
             memcpy(&bits, scales + g * 2, sizeof(bits));
             float scale = redwood_bf16(bits);
@@ -260,9 +293,9 @@ REDWOOD_AVX2 static inline RedwoodStatus packed_activation_dot(
             __m256i x = _mm256_loadu_si256((const __m256i *)(codes + g * 32));
             __m256i dots = _mm256_madd_epi16(packed_pair_products(w, x), ones);
             __m256 combined = _mm256_set1_ps(scale * activation_scales[g]);
-            sum = _mm256_add_ps(sum, _mm256_mul_ps(_mm256_cvtepi32_ps(dots), combined));
+            total4 = _mm256_add_ps(total4, _mm256_mul_ps(_mm256_cvtepi32_ps(dots), combined));
         }
-        sums[0] = packed_sum_f32(sum);
+        sums[0] = packed_sum_f32(total4);
         *used = true;
         return REDWOOD_OK;
     }

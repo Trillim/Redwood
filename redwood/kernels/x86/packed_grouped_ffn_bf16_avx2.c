@@ -1,5 +1,6 @@
 #include "common.h"
 #include <immintrin.h>
+#include <stdatomic.h>
 #include <math.h>
 
 #define REDWOOD_AVX2 __attribute__((target("avx2")))
@@ -179,6 +180,61 @@ REDWOOD_AVX2 static inline RedwoodStatus packed_activation_dot(
     const int8_t *codes = a->codes + first_row * a->width;
     const float *activation_scales = a->scales + first_row * a->groups;
     const __m256i ones = _mm256_set1_epi16(1);
+    if (rows == 1 && dtype == REDWOOD_GRP_INT4) {
+        __m256 total4 = _mm256_setzero_ps();
+        size_t g = 0;
+        for (; g + 8 <= a->groups; g += 8) {
+            if (a->context->is_cancelled(a->context->cancellation_context)) {
+                return REDWOOD_CANCELLED;
+            }
+            __m128i bits = _mm_loadu_si128((const __m128i *)(scales + 2 * g));
+            __m256i extended = _mm256_slli_epi32(_mm256_cvtepu16_epi32(bits), 16);
+            __m256i magnitude = _mm256_and_si256(extended, _mm256_set1_epi32(INT32_MAX));
+            __m256i limit = _mm256_castps_si256(_mm256_set1_ps(0x1p40f));
+            if (_mm256_movemask_epi8(_mm256_cmpgt_epi32(magnitude, limit))) {
+                return REDWOOD_OK;
+            }
+            __m256i products[4];
+            for (size_t k = 0; k < 4; ++k) {
+                const int8_t *x = codes + (g + 2 * k) * 32;
+                __m256i a0 = _mm256_loadu_si256((const __m256i *)x);
+                __m256i a1 = _mm256_loadu_si256((const __m256i *)(x + 32));
+                __m256i packed = _mm256_loadu_si256((const __m256i *)(low + (g + 2 * k) * 16));
+                __m256i lo = _mm256_and_si256(packed, _mm256_set1_epi8(15));
+                __m256i hi = _mm256_and_si256(_mm256_srli_epi16(packed, 4), _mm256_set1_epi8(15));
+                __m256i left = packed_pair_products(_mm256_sub_epi8(lo, _mm256_set1_epi8(8)),
+                                                     _mm256_permute2x128_si256(a0, a1, 0x20));
+                __m256i right = packed_pair_products(_mm256_sub_epi8(hi, _mm256_set1_epi8(8)),
+                                                      _mm256_permute2x128_si256(a0, a1, 0x31));
+                products[k] = _mm256_add_epi16(left, right);
+            }
+            __m256i ab = _mm256_hadd_epi16(products[0], products[1]);
+            __m256i cd = _mm256_hadd_epi16(products[2], products[3]);
+            __m256i raw = _mm256_hadd_epi32(_mm256_madd_epi16(ab, ones), _mm256_madd_epi16(cd, ones));
+            __m256i dot = _mm256_permutevar8x32_epi32(raw, _mm256_setr_epi32(0, 4, 1, 5, 2, 6, 3, 7));
+            __m256 factors = _mm256_mul_ps(_mm256_castsi256_ps(extended), _mm256_loadu_ps(activation_scales + g));
+            total4 = _mm256_add_ps(total4, _mm256_mul_ps(_mm256_cvtepi32_ps(dot), factors));
+        }
+        if (g < a->groups && a->context->is_cancelled(a->context->cancellation_context)) {
+            return REDWOOD_CANCELLED;
+        }
+        for (; g < a->groups; ++g) {
+            uint16_t bits;
+            memcpy(&bits, scales + g * 2, sizeof(bits));
+            float scale = redwood_bf16(bits);
+            if (!isfinite(scale) || fabsf(scale) > 0x1p40f) {
+                return REDWOOD_OK;
+            }
+            __m256i w = packed_q8_weights(low + g * 16, REDWOOD_GRP_INT4);
+            __m256i x = _mm256_loadu_si256((const __m256i *)(codes + g * 32));
+            __m256i dots = _mm256_madd_epi16(packed_pair_products(w, x), ones);
+            __m256 combined = _mm256_set1_ps(scale * activation_scales[g]);
+            total4 = _mm256_add_ps(total4, _mm256_mul_ps(_mm256_cvtepi32_ps(dots), combined));
+        }
+        sums[0] = packed_sum_f32(total4);
+        *used = true;
+        return REDWOOD_OK;
+    }
     __m256 output[PACKED_ACTIVATION_TILE];
     for (size_t row = 0; row < rows; ++row) {
         output[row] = _mm256_setzero_ps();
@@ -351,6 +407,179 @@ typedef struct {
     PackedActivation activation;
 } Task;
 
+enum { Q4_ROWS = 16, Q4_COLUMNS = 32 };
+
+typedef struct {
+    int8_t codes[8][Q4_ROWS][4];
+    int32_t correction[Q4_ROWS];
+    float scale[Q4_ROWS];
+} Q4Group;
+
+typedef struct {
+    const Task *task;
+    const void *input;
+    uint32_t input_dtype;
+    size_t first, groups, columns;
+    Q4Group *groups_data;
+    const RedwoodKernelContext *context;
+    atomic_bool fallback;
+} Q4Panel;
+
+REDWOOD_AVX2 static RedwoodStatus q4_pack(void *opaque, size_t block, size_t worker) {
+    (void)worker;
+    Q4Panel *panel = opaque;
+    const RedwoodKernelContext *context = panel->context;
+    Q4Group *data = panel->groups_data + block * panel->groups;
+    for (size_t lane = 0; lane < Q4_ROWS; ++lane) {
+        size_t row = block * Q4_ROWS + lane;
+        for (size_t g = 0; g < panel->groups; ++g) {
+            if (g % 4 == 0 && context->is_cancelled(context->cancellation_context)) {
+                return REDWOOD_CANCELLED;
+            }
+            int8_t codes[32];
+            size_t start = ((panel->first + row) * panel->groups + g) * 32;
+            if (!packed_activation_quantize(panel->input, panel->input_dtype, start, 32,
+                    &data[g].scale[lane], codes)) {
+                atomic_store_explicit(&panel->fallback, true, memory_order_relaxed);
+                return REDWOOD_OK;
+            }
+            int32_t sum = 0;
+            for (size_t i = 0; i < 32; ++i) {
+                sum += codes[i];
+            }
+            data[g].correction[lane] = 8 * sum;
+            for (size_t k = 0; k < 8; ++k) {
+                memcpy(data[g].codes[k][lane], codes + k * 4, 4);
+            }
+        }
+    }
+    return REDWOOD_OK;
+}
+
+REDWOOD_AVX2 static inline RedwoodStatus q4_pair(
+    Q4Panel *panel, const Q4Group *data, const uint8_t *weights, size_t first, size_t second,
+    float out[2][Q4_ROWS]
+) {
+    const RedwoodKernelContext *context = panel->context;
+    const uint8_t *scales = weights + panel->columns * panel->groups * 16;
+    __m256 total[2][Q4_ROWS / 8] = {0};
+    for (size_t g = 0; g < panel->groups; ++g) {
+        if (g % 8 == 0 && context->is_cancelled(context->cancellation_context)) {
+            return REDWOOD_CANCELLED;
+        }
+        const size_t index[2] = {first * panel->groups + g, second * panel->groups + g};
+        float scale[2];
+        for (size_t c = 0; c < 2; ++c) {
+            uint16_t bits;
+            memcpy(&bits, scales + index[c] * 2, sizeof(bits));
+            scale[c] = redwood_bf16(bits);
+            if (!isfinite(scale[c]) || fabsf(scale[c]) > 0x1p40f) {
+                atomic_store_explicit(&panel->fallback, true, memory_order_relaxed);
+                return REDWOOD_OK;
+            }
+        }
+        // Sixteen products per lane fit signed int16 (16 * 15 * 127).
+        __m256i sums[2][Q4_ROWS / 8] = {0};
+        for (size_t k = 0; k < 4; ++k) {
+            for (size_t c = 0; c < 2; ++c) {
+                int32_t word;
+                memcpy(&word, weights + index[c] * 16 + 4 * k, sizeof(word));
+                __m256i w = _mm256_set1_epi32(word);
+                __m256i lo = _mm256_and_si256(w, _mm256_set1_epi8(15));
+                __m256i hi = _mm256_and_si256(_mm256_srli_epi16(w, 4), _mm256_set1_epi8(15));
+                for (size_t lane = 0; lane < Q4_ROWS / 8; ++lane) {
+                    __m256i x = _mm256_loadu_si256((const __m256i *)data[g].codes[k][lane * 8]);
+                    __m256i y = _mm256_loadu_si256((const __m256i *)data[g].codes[k + 4][lane * 8]);
+                    __m256i pairs = _mm256_add_epi16(_mm256_maddubs_epi16(lo, x), _mm256_maddubs_epi16(hi, y));
+                    sums[c][lane] = _mm256_add_epi16(sums[c][lane], pairs);
+                }
+            }
+        }
+        for (size_t lane = 0; lane < Q4_ROWS / 8; ++lane) {
+            __m256i correction = _mm256_loadu_si256((const __m256i *)(data[g].correction + lane * 8));
+            for (size_t c = 0; c < 2; ++c) {
+                __m256i dot = _mm256_sub_epi32(_mm256_madd_epi16(sums[c][lane], _mm256_set1_epi16(1)), correction);
+                __m256 factors = _mm256_mul_ps(_mm256_set1_ps(scale[c]), _mm256_loadu_ps(data[g].scale + lane * 8));
+                total[c][lane] = _mm256_add_ps(total[c][lane], _mm256_mul_ps(_mm256_cvtepi32_ps(dot), factors));
+            }
+        }
+    }
+    for (size_t c = 0; c < 2; ++c) {
+        for (size_t lane = 0; lane < Q4_ROWS / 8; ++lane) {
+            _mm256_storeu_ps(out[c] + lane * 8, total[c][lane]);
+        }
+    }
+    return REDWOOD_OK;
+}
+
+REDWOOD_AVX2 static RedwoodStatus q4_project(void *opaque, size_t tile, size_t worker) {
+    (void)worker;
+    Q4Panel *panel = opaque;
+    const Task *task = panel->task;
+    size_t tiles = panel->columns / Q4_COLUMNS + (panel->columns % Q4_COLUMNS != 0);
+    size_t block = tile / tiles;
+    Q4Group *data = panel->groups_data + block * panel->groups;
+    size_t row = panel->first + block * Q4_ROWS;
+    size_t first = (tile % tiles) * Q4_COLUMNS;
+    size_t end = panel->columns - first < Q4_COLUMNS ? panel->columns : first + Q4_COLUMNS;
+    for (size_t column = first; column < end; column += 2) {
+        size_t second = column + 1 < end ? column + 1 : column;
+        float values[2][Q4_ROWS] = {0};
+        RedwoodStatus status = q4_pair(panel, data, task->weight, column, second, values);
+        if (status != REDWOOD_OK) {
+            return status;
+        }
+        if (task->hidden) {
+            float gate[2][Q4_ROWS] = {0};
+            status = q4_pair(panel, data, task->gate, column, second, gate);
+            if (status != REDWOOD_OK) {
+                return status;
+            }
+            for (size_t c = 0; c <= second - column; ++c) {
+                for (size_t r = 0; r < Q4_ROWS; ++r) {
+                    size_t index = (row + r) * panel->columns + column + c;
+                    ((float *)task->output)[index] = values[c][r] * activate(gate[c][r]);
+                }
+            }
+            continue;
+        }
+        for (size_t c = 0; c <= second - column; ++c) {
+            for (size_t r = 0; r < Q4_ROWS; ++r) {
+                size_t index = (row + r) * panel->columns + column + c;
+                redwood_store(task->output, index, REDWOOD_BF16, (RedwoodValue){.f = values[c][r]});
+            }
+        }
+    }
+    return REDWOOD_OK;
+}
+
+REDWOOD_AVX2 static RedwoodStatus q4_prefill(
+    const Task *task, void *workspace, size_t bytes, size_t *processed
+) {
+    size_t groups = task->width / 32;
+    size_t capacity = bytes / sizeof(Q4Group) / groups * Q4_ROWS;
+    const RedwoodThreadPool *pool = task->context->thread_pool;
+    Q4Panel panel = {task, task->input, task->hidden ? REDWOOD_BF16 : REDWOOD_FP32, 0, groups, task->outputs, workspace, task->context, false};
+    while (capacity && task->tokens - *processed >= Q4_ROWS) {
+        size_t rows = (task->tokens - *processed) / Q4_ROWS * Q4_ROWS;
+        if (rows > capacity) {
+            rows = capacity;
+        }
+        panel.first = *processed;
+        RedwoodStatus status = pool->run(pool->context, rows / Q4_ROWS, q4_pack, &panel);
+        if (status != REDWOOD_OK || atomic_load_explicit(&panel.fallback, memory_order_relaxed)) {
+            return status;
+        }
+        size_t tiles = panel.columns / Q4_COLUMNS + (panel.columns % Q4_COLUMNS != 0);
+        status = pool->run(pool->context, rows / Q4_ROWS * tiles, q4_project, &panel);
+        if (status != REDWOOD_OK || atomic_load_explicit(&panel.fallback, memory_order_relaxed)) {
+            return status;
+        }
+        *processed += rows;
+    }
+    return REDWOOD_OK;
+}
+
 REDWOOD_AVX2 static RedwoodStatus project(void *opaque, size_t tile, size_t worker) {
     (void)worker;
     const Task *task = opaque;
@@ -419,7 +648,15 @@ REDWOOD_AVX2 static RedwoodStatus run(const Task *task, void *workspace) {
     uint32_t input_dtype = task->hidden ? REDWOOD_BF16 : REDWOOD_FP32;
     size_t input_stride = task->width * redwood_itemsize(input_dtype);
     size_t output_stride = task->outputs * redwood_itemsize(task->hidden ? REDWOOD_FP32 : REDWOOD_BF16);
-    for (size_t first = 0; first < task->tokens; first += panel.tokens) {
+    size_t processed = 0;
+    if (groups && task->dtype == REDWOOD_GRP_INT4 && task->tokens >= Q4_ROWS) {
+        size_t space = packed_activation_space(task->tokens, task->width, task->outputs);
+        RedwoodStatus status = q4_prefill(task, workspace, space, &processed);
+        if (status != REDWOOD_OK) {
+            return status;
+        }
+    }
+    for (size_t first = processed; first < task->tokens; first += panel.tokens) {
         size_t remaining = task->tokens - first;
         panel.tokens = remaining < panel_rows ? remaining : panel_rows;
         panel.input = (const uint8_t *)task->input + first * input_stride;
