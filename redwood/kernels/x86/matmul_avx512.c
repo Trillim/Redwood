@@ -237,6 +237,35 @@ SIMD static RedwoodStatus multiply(void *opaque, size_t lane, size_t worker) {
     return REDWOOD_OK;
 }
 
+// A dynamic prompt dimension becomes a single row during generation.
+SIMD static RedwoodStatus project(void *opaque, size_t tile, size_t worker) {
+    (void)worker;
+    const Task *t = opaque;
+    const RedwoodMatmulParameters *p = t->p;
+    size_t batch = tile / (p->n / 16), col = tile % (p->n / 16) * 16;
+    size_t a = redwood_offset(batch, p->rank, p->batch_shape, p->a_batch_strides);
+    size_t b = redwood_offset(batch, p->rank, p->batch_shape, p->b_batch_strides);
+    for (size_t j = col; j < col + 16; j += 8) {
+        __m512 sums[8] = {0};
+        for (size_t k = 0; k < p->k; k += 16) {
+            if (!(k % 1024) && t->context->is_cancelled(t->context->cancellation_context)) {
+                return REDWOOD_CANCELLED;
+            }
+            __m512 x = load16(t->input, a + k, p->a_dtype);
+#pragma GCC unroll 8
+            for (size_t r = 0; r < 8; ++r) {
+                __m512 w = load16(t->weight, b + (j + r) * p->b_col_stride + k, p->a_dtype);
+                sums[r] = _mm512_fmadd_ps(x, w, sums[r]);
+            }
+        }
+        for (size_t r = 0; r < 8; ++r) {
+            RedwoodValue value = {.f = _mm512_reduce_add_ps(sums[r])};
+            redwood_store(t->output, batch * p->n + j + r, p->out_dtype, value);
+        }
+    }
+    return REDWOOD_OK;
+}
+
 REDWOOD_KERNEL RedwoodStatus redwood_x86_matmul_avx512(void *const *outputs, const void *const *inputs,
                                                        void *scratch, const void *parameters,
                                                        const RedwoodKernelContext *context) {
@@ -250,6 +279,9 @@ REDWOOD_KERNEL RedwoodStatus redwood_x86_matmul_avx512(void *const *outputs, con
     size_t tiles = p->batches * ((p->m + ROWS - 1) / ROWS) * ((p->n + COLUMNS - 1) / COLUMNS);
     size_t lanes = tiles < LANES ? tiles : LANES;
     Task task = {outputs[0], inputs[0], inputs[1], p, context, scratch, lanes};
+    if (p->m == 1 && p->b_row_stride == 1) {
+        return context->thread_pool->run(context->thread_pool->context, p->batches * (p->n / 16), project, &task);
+    }
     return context->thread_pool->run(context->thread_pool->context, lanes, multiply, &task);
 }
 
