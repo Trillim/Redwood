@@ -67,9 +67,12 @@ REDWOOD_KERNEL const char *redwood_neon_relu_fp32_rdl(void) {
            "def pattern(x: Tensor) -> tuple[Tensor, ...]:\n"
            "    return (Relu(x),)\n"
            "def bind(ctx):\n"
-           "    x = ctx.inputs['x']\n"
-           "    if x.dtype != 'fp32' or (x.strides and x.strides != _contiguous_strides(x.shape)):\n"
-           "        raise ValueError('expected contiguous FP32 input')\n"
+           "    x, y = ctx.inputs['x'], ctx.outputs[0]\n"
+           "    if x.shape != y.shape:\n"
+           "        raise ValueError('ReLU requires matching input and output shapes')\n"
+           "    for t in (x, y):\n"
+           "        if t.dtype != 'fp32' or t.strides and t.strides != _contiguous_strides(t.shape):\n"
+           "            raise ValueError('expected contiguous FP32 tensors')\n"
            "    return dict(count=_product(x.shape))\n";
 }
 
