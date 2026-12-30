@@ -1024,6 +1024,23 @@ def _binding(tensor: Tensor, state: _MatchingState) -> _TensorBinding:
     return result
 
 
+def _output_binding(
+    tensor: Tensor, scope: _Region, state: _MatchingState
+) -> _TensorBinding:
+    binding = _binding(tensor, state)
+    # A fused writer materializes the result. A cache assignment reads that
+    # buffer directly, while other consumers may have bound the original view.
+    if (
+        tensor._consumers
+        and tensor not in scope.outputs
+        and all(node.op == "cache_assign" for node in tensor._consumers)
+    ):
+        return replace(
+            binding, strides=_contiguous_strides(binding.shape), storage_shape=None
+        )
+    return binding
+
+
 def _tensor_binding(tensor: Tensor, state: _MatchingState) -> _TensorBinding:
     inference = state.inference
     info = inference.tensors[tensor]
@@ -1562,7 +1579,9 @@ def _match(
                             name: _binding(tensor, state)
                             for name, tensor in bindings.items()
                         },
-                        tuple(_binding(tensor, state) for tensor in targets),
+                        tuple(
+                            _output_binding(tensor, scope, state) for tensor in targets
+                        ),
                         attributes,
                     )
                     parameters = kernel.bind(context)
