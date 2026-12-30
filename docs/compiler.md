@@ -43,6 +43,8 @@ In a directory, Redwood looks for safetensors first, then GGUF, then a PyTorch s
 
 PyTorch and safetensors use the same quantization rules. Keep any required `config.json` beside the weights. Unsupported encodings, including PyTorch quantized tensors such as `qint8`, raise an error.
 
+A single GGUF checkpoint with a GPT-2 BPE vocabulary and the Qwen 3.5 pre-tokenizer can supply its embedded tokenizer when no local tokenizer is present. Other tokenizer formats still require local assets.
+
 A binding can also supply tokenizer or feature-extractor assets. Express an adapter's computation in RDL and supply its checkpoint path during compilation.
 
 ### Preparing weights in RDL
@@ -68,6 +70,7 @@ def prepare(checkpoints):
 - `load("shard.st")` reads a named safetensors file from the bound directory without adding all its tensors to the graph. For custom formats, read data from `base.path` and register just the tensors the graph needs.
 - `put(name, values)` adds or replaces a weight. By default, the NumPy dtype determines the stored dtype. For large matrices, fill `allocate(name, shape, dtype="fp16")` in slices. BF16 destinations accept raw 16-bit words.
 - `reinterpret(name, dtype)` changes the interpretation of each element without changing its bits or width. For example, use `"uint8"` when the graph unpacks an 8-bit encoding itself.
+- `metadata` exposes checkpoint metadata, including GGUF fields. For example, an RDL recipe can read a stored head order and call `reorder(name, indices)` with a NumPy permutation of complete rows. This preserves the original packed bytes.
 - `config` contains the loaded checkpoint configuration. Changes affect weight resolution for this compilation only. Use `load(config=...)` to supply an explicit configuration in place of the source config.
 
 RDL is executable Python. Review recipes before running them and treat checkpoint contents as data. The compiler removes temporary weights on success or failure. Recipes also run during `--dry-run` and can require substantial temporary disk space. Peak disk estimates include the prepared weights. Recipe array allocations depend on the operations in the RDL.
@@ -106,6 +109,7 @@ Redwood accepts F32, F16, BF16, I8, I16, I32 and I64 tensors and these packed fo
 | GGUF | Redwood |
 | --- | --- |
 | Q1_0 | `grp_binary` |
+| Q2_K, Q3_K | `fp16` by default, decoded in chunks during compilation |
 | Q4_0 | `grp_int4` |
 | Q5_0 | `grp_int5` |
 | Q6_K | `dubgrp_int6` |

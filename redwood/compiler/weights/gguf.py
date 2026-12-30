@@ -22,6 +22,8 @@ _TYPES: dict[int, tuple[_SourceDType, int, int]] = {
     6: ("Q5_0", 32, 22),
     8: ("Q8_0", 32, 34),
     9: ("Q8_1", 32, 36),
+    10: ("Q2_K", 256, 84),
+    11: ("Q3_K", 256, 110),
     14: ("Q6_K", 256, 210),
     15: ("Q8_K", 256, 292),
     24: ("I8", 1, 1),
@@ -311,6 +313,32 @@ def _gguf_scales(source: _WeightSource, raw: NDArray[np.uint8]) -> NDArray[np.fl
     if not np.isfinite(scales).all():
         raise ValueError(f"nonfinite GGUF scale: {source.tensor}")
     return scales
+
+
+def _decode_k_blocks(source: _WeightSource, raw: bytes) -> NDArray[np.float32]:
+    """Decode GGML Q2_K and Q3_K superblocks into 16 groups of 16 values."""
+    width = _GGUF_BLOCKS[source.dtype][1]
+    blocks = np.frombuffer(raw, dtype=np.uint8).reshape(-1, width)
+    start = 16 if source.dtype == "Q2_K" else 32
+    packed = blocks[:, start : start + 64].reshape(-1, 2, 1, 32)
+    shifts = np.arange(0, 8, 2, dtype=np.uint8)
+    codes = ((packed >> shifts[:, None]) & 3).reshape(-1, 16, 16)
+    if source.dtype == "Q2_K":
+        factors = _gguf_scales(source, blocks[:, 80:])
+        scale = factors[:, :1] * (blocks[:, :16] & 15)
+        minimum = factors[:, 1:] * (blocks[:, :16] >> 4)
+        return (codes * scale[:, :, None] - minimum[:, :, None]).reshape(-1)
+
+    # Q3_K stores the sign bit inverted, and splits each signed scale across two bytes.
+    signs = (blocks[:, None, :32] >> np.arange(8, dtype=np.uint8)[:, None]) & 1
+    signed = codes.astype(np.int8) - (
+        (1 - signs).reshape(-1, 16, 16).astype(np.int8) * 4
+    )
+    low = blocks[:, None, 96:104] >> np.array([0, 4], dtype=np.uint8)[:, None]
+    high = blocks[:, None, 104:108] >> shifts[:, None]
+    packed_scale = (low.reshape(-1, 16) & 15) | ((high.reshape(-1, 16) & 3) << 4)
+    scale = _gguf_scales(source, blocks[:, 108:]) * (packed_scale.astype(np.int8) - 32)
+    return (signed * scale[:, :, None]).reshape(-1)
 
 
 def _gguf_parts(source: _WeightSource, raw: bytes) -> tuple[NDArray[np.uint8], ...]:

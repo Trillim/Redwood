@@ -50,6 +50,19 @@ class _GGUFMetadata(BaseModel):
     tensor_count: _Nonnegative | None = Field(None, alias="split.tensors.count")
 
 
+class _GGUFTokenizer(BaseModel):
+    model_config = ConfigDict(strict=True, frozen=True)
+
+    model: Literal["gpt2"] = Field(alias="tokenizer.ggml.model")
+    pre: Literal["qwen35"] = Field(alias="tokenizer.ggml.pre")
+    tokens: list[str] = Field(alias="tokenizer.ggml.tokens")
+    types: list[int] = Field(alias="tokenizer.ggml.token_type")
+    merges: list[str] = Field(alias="tokenizer.ggml.merges")
+    eos: _Nonnegative = Field(alias="tokenizer.ggml.eos_token_id")
+    pad: _Nonnegative = Field(alias="tokenizer.ggml.padding_token_id")
+    chat_template: str | None = Field(None, alias="tokenizer.chat_template")
+
+
 class _QuantizationConfig(BaseModel):
     model_config = ConfigDict(extra="ignore", strict=True, frozen=True)
     quant_method: Literal["", "bitnet", "fp8", "mxfp4", "mlx"] = ""

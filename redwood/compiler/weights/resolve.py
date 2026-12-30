@@ -15,7 +15,7 @@ from ...rdl.core.graph import Graph
 from ...rdl.core.types import DType
 from .. import dtype as _codec
 from ..passes.walk import _walk
-from .gguf import _GGUF_BLOCKS, _gguf_parts, _gguf_scales
+from .gguf import _GGUF_BLOCKS, _decode_k_blocks, _gguf_parts, _gguf_scales
 from .packing import _repack_row_int8, _validate_packing
 from .reader import (
     _load_checkpoint,
@@ -54,6 +54,8 @@ _LOGICAL_DTYPES: dict[_SourceDType, DType] = {
     "TQ2_0": "grp_ternary",
     "PTQ1_0": "grp_ternary",
     "Q1_0": "grp_binary",
+    "Q2_K": "fp16",
+    "Q3_K": "fp16",
     "Q4_0": "grp_int4",
     "Q5_0": "grp_int5",
     "Q6_K": "dubgrp_int6",
@@ -422,15 +424,12 @@ def _bitnet_scale(entry: _WeightEntry) -> tuple[np.float32, np.float32]:
     return inverse, gamma
 
 
-def _gguf_sections(
-    entry: _WeightEntry, start: int, count: int
-) -> tuple[NDArray[np.uint8], ...]:
+def _gguf_bytes(entry: _WeightEntry, start: int, count: int) -> bytes:
     group, width = _GGUF_BLOCKS[entry.source.dtype]
     if start % group or count % group:
         raise ValueError(f"GGUF import slices must align to groups of {group}")
     groups = count // group
-    raw = _read_bytes(entry.source, start // group * width, groups * width)
-    return _gguf_parts(entry.source, raw)
+    return _read_bytes(entry.source, start // group * width, groups * width)
 
 
 def _fp8_scales(entry: _WeightEntry, start: int, count: int) -> NDArray[np.float32]:
@@ -451,7 +450,10 @@ def _effective(
     if entry.method == "native":
         return _read_values(entry.source, start, count)
     if entry.method == "gguf":
-        values, scales, *extra = _gguf_sections(entry, start, count)
+        raw = _gguf_bytes(entry, start, count)
+        if entry.source.dtype in ("Q2_K", "Q3_K"):
+            return _decode_k_blocks(entry.source, raw)
+        values, scales, *extra = _gguf_parts(entry.source, raw)
         if entry.dtype == "mxfp4":
             packed = _codec._pack(entry.dtype, values, scales)
             return _codec._decode(packed, (1, count)).reshape(-1)
@@ -700,12 +702,11 @@ def _encoded_chunks(
         for position, source in zip(positions, entry.components, strict=True):
             yield from _raw_chunks(source, position)
         return
-    if entry.method == "gguf" and target == entry.dtype:
+    if entry.method == "gguf" and target == entry.dtype and target != "fp16":
         _, columns = _matrix(entry.shape)
         for row, height, column, width in _tiles(entry, target):
-            codes, factors, *extra = _gguf_sections(
-                entry, row * columns + column, height * width
-            )
+            raw = _gguf_bytes(entry, row * columns + column, height * width)
+            codes, factors, *extra = _gguf_parts(entry.source, raw)
             if target != "mxfp4":
                 rounded = _codec._bf16_bits(_gguf_scales(entry.source, factors))
                 if (

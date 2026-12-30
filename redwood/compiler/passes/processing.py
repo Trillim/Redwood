@@ -1,12 +1,14 @@
 from __future__ import annotations
 
 import shutil
+import tempfile
 from collections.abc import Mapping
 from pathlib import Path
 
 from ...processing.processing_pydantic_models import _ProcessingSpec
 from ...rdl.core.graph import Graph
 from ..compiler_dataclasses import _DryRun
+from ..weights.gguf_extras import _gguf_tokenizer
 
 _ASSETS = {
     "normalizer.json",
@@ -77,6 +79,21 @@ def _processing(
                 source,
             )
         if not any((source / filename).is_file() for filename in required):
+            bound = checkpoints[checkpoint]
+            if name == "tokenizer":
+                files = list(bound.glob("*.gguf")) if bound.is_dir() else [bound]
+                if len(files) == 1 and files[0].suffix.lower() == ".gguf":
+                    relative = "processing/tokenizer"
+                    if isinstance(destination, _DryRun):
+                        with tempfile.TemporaryDirectory() as staging:
+                            _gguf_tokenizer(files[0], Path(staging))
+                            destination.compiled += sum(
+                                p.stat().st_size for p in Path(staging).iterdir()
+                            )
+                    else:
+                        _gguf_tokenizer(files[0], destination / relative)
+                    assets[name] = relative
+                    continue
             raise ValueError(
                 f"missing {name} assets in {source}; supply an asset checkpoint binding or leave processing empty for custom callbacks"
             )

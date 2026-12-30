@@ -32,6 +32,8 @@ _SourceDType = (
     _ScalarDType
     | Literal[
         "Q1_0",
+        "Q2_K",
+        "Q3_K",
         "Q4_0",
         "Q5_0",
         "Q6_K",

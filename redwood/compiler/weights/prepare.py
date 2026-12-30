@@ -13,6 +13,7 @@ from pydantic import JsonValue
 
 from ...rdl.core.types import DType
 from .. import dtype as _codec
+from .gguf_extras import _gguf_metadata
 from .reader import _load_checkpoint, _read_bytes, _safetensors_sources, _unchanged
 from .resolve import _LOGICAL_DTYPES
 from .streaming import _chunks
@@ -69,6 +70,39 @@ class _RecipeCheckpoint:
     @property
     def config(self) -> dict[str, JsonValue]:
         return self._checkpoint.config
+
+    @property
+    def metadata(self) -> dict[str, object]:
+        if self._checkpoint.gguf:
+            return _gguf_metadata(next(iter(self._checkpoint.tensors.values())).path)
+        return dict(self._checkpoint.metadata)
+
+    def reorder(self, name: str, indices: NDArray[np.integer]) -> None:
+        """Permute whole stored rows without unpacking their quantized values."""
+        source = self._checkpoint.tensors[name]
+        _unchanged(source)
+        if not source.shape or source.strides is not None or name in self._outputs:
+            raise ValueError(f"expected an unmodified contiguous matrix: {name}")
+        rows = source.shape[0]
+        if (
+            not rows
+            or not np.issubdtype(indices.dtype, np.integer)
+            or not np.array_equal(np.sort(indices), np.arange(rows))
+        ):
+            raise ValueError(f"expected a row permutation for {name}")
+        width, remainder = divmod(source.size, rows)
+        if remainder or not width:
+            raise ValueError(f"rows do not align to bytes: {name}")
+        shape = (rows, width)
+        data = np.memmap(
+            source.path, mode="r", offset=source.offset, dtype=np.uint8, shape=shape
+        )
+        dest = self.allocate(name, shape, dtype="uint8")
+        for start, count in _chunks(rows, width):
+            dest[start : start + count] = data[indices[start : start + count]]
+        self._checkpoint.tensors[name] = replace(
+            source, path=self._outputs[name], offset=0, file_size=source.size
+        )
 
     def load(
         self, filename: str | None = None, *, config: dict[str, JsonValue] | None = None
