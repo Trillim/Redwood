@@ -96,10 +96,11 @@ REDWOOD_KERNEL RedwoodStatus redwood_metal_add_layernorm(
 }
 
 REDWOOD_KERNEL const char *redwood_metal_add_layernorm_rdl(void) {
-    return "from redwood.rdl import *\n"
+    return "from redwood.rdl import ResidualLayerNorm, Tensor\n"
            "from redwood.compiler.kernels.bindings import _contiguous_strides, _product\n"
            "def pattern(x: Tensor, weight: Tensor, bias: Tensor, residual: Tensor, *, axes: tuple[int, ...] = (-1,), eps: float = 1e-5) -> tuple[Tensor, ...]:\n"
-           "    return (LayerNorm(Add(x, residual), weight=weight, bias=bias, axes=axes, eps=eps),)\n"
+           "    _, normalized = ResidualLayerNorm(x, residual, weight=weight, bias=bias, axes=axes, eps=eps)\n"
+           "    return (normalized,)\n"
            "def bind(c):\n"
            "    x, w, b = c.inputs['x'], c.inputs['weight'], c.inputs['bias']\n"
            "    for v in (*c.inputs.values(), *c.outputs):\n"

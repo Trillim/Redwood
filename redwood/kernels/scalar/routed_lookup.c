@@ -93,21 +93,12 @@ REDWOOD_KERNEL RedwoodStatus redwood_scalar_routed_lookup(
 }
 
 REDWOOD_KERNEL const char *redwood_scalar_routed_lookup_rdl(void) {
-    return "from redwood.rdl import *\n"
+    return "from redwood.rdl import RoutedLookup, Tensor\n"
            "from redwood.compiler.kernels.bindings import _contiguous_strides\n"
            "physical_inputs = ('x', 'indices', 'codes', 'scales', 'values', 'factors')\n"
            "def pattern(x: Tensor, indices: Tensor, codes: Tensor, scales: Tensor,\n"
            "            values: Tensor, factors: Tensor) -> tuple[Tensor, ...]:\n"
-           "    tokens, routes = Dim(indices, 0), Dim(indices, 1)\n"
-           "    rows, groups = Dim(codes, 1), Dim(scales, 2)\n"
-           "    selected = Gather(codes, indices=indices)\n"
-           "    scale_ids = Gather(scales, indices=indices)\n"
-           "    decoded = Gather(values, indices=Reshape(Cast(selected, \"int64\"), (-1, 1)))\n"
-           "    scale = Gather(factors, indices=Reshape(Cast(scale_ids, \"int64\"), (-1, 1)))\n"
-           "    blocks = Reshape(decoded, (tokens, routes, rows, groups, -1))\n"
-           "    scaled = Mul(blocks, Reshape(scale, (tokens, routes, rows, groups, 1)))\n"
-           "    weights = Reshape(scaled, (tokens, routes, rows, Dim(x, 3)))\n"
-           "    return (Matmul(x, Permute(weights, (0, 1, 3, 2))),)\n"
+           "    return (RoutedLookup(x, indices, codes, scales, values, factors),)\n"
            "def bind(c):\n"
            "    inputs = tuple(c.inputs[name] for name in physical_inputs)\n"
            "    x, indices, codes, scales, values, factors = inputs\n"

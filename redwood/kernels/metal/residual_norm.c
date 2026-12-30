@@ -216,15 +216,13 @@ REDWOOD_KERNEL RedwoodStatus redwood_metal_residual_norm(
 }
 
 REDWOOD_KERNEL const char *redwood_metal_residual_norm_rdl(void) {
-    return "from redwood.rdl import Add, DType, LayerNorm, RMSNorm, Tensor\n"
+    return "from redwood.rdl import DType, ResidualLayerNorm, ResidualRMSNorm, Tensor\n"
            "from redwood.compiler.kernels.bindings import _contiguous_strides, _product, _DTYPE_IDS\n"
            "def pattern(x: Tensor, residual: Tensor, weight: Tensor, *, eps: float = 1e-6,\n"
            "            weight_offset: float = 0.0, dtype: DType | None = None):\n"
-           "    y = Add(x, residual)\n"
-           "    return y, RMSNorm(y, weight=weight, eps=eps, weight_offset=weight_offset, dtype=dtype)\n"
+           "    return ResidualRMSNorm(x, residual, weight=weight, eps=eps, weight_offset=weight_offset, dtype=dtype)\n"
            "def layer(x: Tensor, residual: Tensor, weight: Tensor, bias: Tensor, *, eps: float = 1e-5):\n"
-           "    y = Add(x, residual)\n"
-           "    return y, LayerNorm(y, weight=weight, bias=bias, eps=eps)\n"
+           "    return ResidualLayerNorm(x, residual, weight=weight, bias=bias, eps=eps)\n"
            "physical_inputs = ('x', 'residual', 'weight', 'weight')\n"
            "pattern_variants = {layer: ('x', 'residual', 'weight', 'bias')}\n"
            "def bind(c):\n"
