@@ -4,6 +4,7 @@
 
 typedef struct {
     size_t rows, width, k, normalize;
+    uint32_t dtype;
 } Parameters;
 
 typedef struct {
@@ -18,8 +19,13 @@ static RedwoodStatus requirements(const void *parameters, size_t *inputs, size_t
     if (!p->width || p->width > 65536 || p->rows > 65536 || !p->k || p->k > 128 || p->k > p->width) {
         return REDWOOD_ERROR;
     }
-    inputs[0] = p->rows * p->width * 4;
-    outputs[0] = p->rows * p->k * 4;
+    if ((p->dtype != REDWOOD_FP32 && p->dtype != REDWOOD_BF16) ||
+        p->normalize > 1 || (p->normalize && p->dtype != REDWOOD_FP32)) {
+        return REDWOOD_ERROR;
+    }
+    size_t bytes = redwood_itemsize(p->dtype);
+    inputs[0] = p->rows * p->width * bytes;
+    outputs[0] = p->rows * p->k * bytes;
     outputs[1] = p->rows * p->k * 8;
     *scratch = 0;
     return REDWOOD_OK;
@@ -29,8 +35,11 @@ __attribute__((target("avx2"))) static RedwoodStatus compute(void *opaque, size_
     (void)worker;
     const Task *t = opaque;
     size_t k = t->p->k, width = t->p->width;
-    const float *x = (const float *)t->in[0] + row * width;
-    float *scores = (float *)t->out[0] + row * k;
+    bool bf16 = t->p->dtype == REDWOOD_BF16;
+    const float *x = bf16 ? NULL : (const float *)t->in[0] + row * width;
+    const uint16_t *bits = bf16 ? (const uint16_t *)t->in[0] + row * width : NULL;
+    float selected[128];
+    float *scores = bf16 ? selected : (float *)t->out[0] + row * k;
     int64_t *idx = (int64_t *)t->out[1] + row * k;
     size_t run = 0;
     enum { LANES = 8 };
@@ -42,14 +51,20 @@ __attribute__((target("avx2"))) static RedwoodStatus compute(void *opaque, size_
         unsigned all = (1u << count) - 1;
         unsigned pending = all;
         if (run == k && count == LANES) {
-            __m256 v = _mm256_loadu_ps(x + base);
+            __m256 v;
+            if (bf16) {
+                __m128i packed = _mm_loadu_si128((const __m128i *)(bits + base));
+                v = _mm256_castsi256_ps(_mm256_slli_epi32(_mm256_cvtepu16_epi32(packed), 16));
+            } else {
+                v = _mm256_loadu_ps(x + base);
+            }
             pending = _mm256_movemask_ps(_mm256_cmp_ps(v, _mm256_set1_ps(scores[k - 1]), _CMP_NLE_UQ));
         }
         while (pending) {
             unsigned lane = (unsigned)__builtin_ctz(pending);
             pending &= pending - 1;
             size_t i = base + lane;
-            float v = x[i];
+            float v = bf16 ? redwood_bf16(bits[i]) : x[i];
             bool nan = isnan(v);
             // NaN resets the ordered maximum. Reconsider every following lane.
             if (nan) pending = all & (~0u << (lane + 1));
@@ -67,7 +82,12 @@ __attribute__((target("avx2"))) static RedwoodStatus compute(void *opaque, size_
             run = nan ? 0 : (run < k ? run + 1 : k);
         }
     }
-    if (t->p->normalize) {
+    if (bf16) {
+        uint16_t *out = (uint16_t *)t->out[0] + row * k;
+        for (size_t j = 0; j < k; ++j) {
+            out[j] = bits[idx[j]];
+        }
+    } else if (t->p->normalize) {
         float maximum = scores[0];
         for (size_t j = 1; j < k; ++j) {
             maximum = maximum >= scores[j] ? maximum : scores[j];
@@ -99,7 +119,7 @@ REDWOOD_KERNEL RedwoodStatus redwood_x86_topk_rows_fp32_avx2(void *const *output
 
 REDWOOD_KERNEL const char *redwood_x86_topk_rows_fp32_avx2_rdl(void) {
     return "from redwood.rdl import Construct, Softmax, Tensor, TopK\n"
-           "from redwood.compiler.kernels.bindings import _contiguous_strides\n"
+           "from redwood.compiler.kernels.bindings import _contiguous_strides, _DTYPE_IDS\n"
            "\n"
            "\n"
            "def pattern(x: Tensor, *, k: int, rank: int) -> tuple[Tensor, ...]:\n"
@@ -118,16 +138,16 @@ REDWOOD_KERNEL const char *redwood_x86_topk_rows_fp32_avx2_rdl(void) {
            "    x = ctx.inputs['logits' if normalize else 'x']\n"
            "    if (\n"
            "        len(x.shape) != 2\n"
-           "        or x.dtype != 'fp32'\n"
+           "        or x.dtype not in ('bf16', 'fp32')\n"
            "        or x.strides\n"
            "        and x.strides != _contiguous_strides(x.shape)\n"
            "    ):\n"
-           "        raise ValueError('expected contiguous FP32 rows')\n"
+           "        raise ValueError('expected contiguous BF16 or FP32 rows')\n"
            "    if (\n"
            "        x.maximum_shape[0] > 65536\n"
            "        or not x.maximum_shape[1]\n"
            "        or x.maximum_shape[1] > 65536\n"
-           "        or ctx.outputs[0].dtype != 'fp32'\n"
+           "        or ctx.outputs[0].dtype != x.dtype\n"
            "        or ctx.outputs[1].dtype != 'int64'\n"
            "        or any(v.strides and v.strides != _contiguous_strides(v.shape) for v in ctx.outputs)\n"
            "    ):\n"
@@ -135,9 +155,9 @@ REDWOOD_KERNEL const char *redwood_x86_topk_rows_fp32_avx2_rdl(void) {
            "    if ctx.outputs[0].shape[-1].value not in range(1, 129):\n"
            "        raise ValueError('supports k from 1 to 128')\n"
            "    k = ctx.outputs[0].shape[-1]\n"
-           "    if normalize and (x.maximum_shape[1] > 512 or k.value > 32):\n"
-           "        raise ValueError('routing requires up to 512 candidates and 32 winners')\n"
-           "    return dict(rows=x.shape[0], width=x.shape[1], k=k, normalize=int(normalize))\n";
+           "    if normalize and (x.dtype != 'fp32' or x.maximum_shape[1] > 512 or k.value > 32):\n"
+           "        raise ValueError('routing requires FP32 with up to 512 candidates and 32 winners')\n"
+           "    return dict(rows=x.shape[0], width=x.shape[1], k=k, normalize=int(normalize), dtype=_DTYPE_IDS[x.dtype])\n";
 }
 
 REDWOOD_KERNEL const RedwoodParameterSchema *redwood_x86_topk_rows_fp32_avx2_parameters(void) {
@@ -146,10 +166,11 @@ REDWOOD_KERNEL const RedwoodParameterSchema *redwood_x86_topk_rows_fp32_avx2_par
         {"width", "size_t", offsetof(Parameters, width), NULL},
         {"k", "size_t", offsetof(Parameters, k), NULL},
         {"normalize", "size_t", offsetof(Parameters, normalize), NULL},
+        {"dtype", "uint32_t", offsetof(Parameters, dtype), NULL},
     };
     static const size_t inputs[] = {4}, outputs[] = {4, 8};
     static const RedwoodParameterSchema schema = {
-        sizeof(Parameters), REDWOOD_ALIGNOF(Parameters), 4, fields, 1, 2, requirements, NULL, inputs, outputs, 1};
+        sizeof(Parameters), REDWOOD_ALIGNOF(Parameters), 5, fields, 1, 2, requirements, NULL, inputs, outputs, 1};
     return &schema;
 }
 
