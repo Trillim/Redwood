@@ -115,6 +115,8 @@ REDWOOD_KERNEL const char *redwood_x86_resize_bilinear_avx2_rdl(void) {
            "\n"
            "def bind(ctx):\n"
            "    x, y = ctx.inputs['x'], ctx.outputs[0]\n"
+           "    if len(ctx.attrs['sizes']) != 2 or x.shape[:1] != y.shape[:1]:\n"
+           "        raise ValueError('expected two spatial sizes and unchanged channels')\n"
            "    for t in (x, y):\n"
            "        if len(t.shape) != 3 or t.dtype != 'fp32' or t.strides and t.strides != _contiguous_strides(t.shape):\n"
            "            raise ValueError('requires contiguous FP32 CHW')\n"

@@ -70,9 +70,10 @@ REDWOOD_KERNEL RedwoodStatus redwood_neon_resize_bilinear(
     const void *parameters, const RedwoodKernelContext *context
 ) {
     const Parameters *p = parameters;
+    if (context->is_cancelled(context->cancellation_context)) return REDWOOD_CANCELLED;
     Sample *columns = scratch;
     for (size_t i = 0; i < p->ow; ++i) {
-        if ((i & 1023) == 0 && context->is_cancelled(context->cancellation_context)) return REDWOOD_CANCELLED;
+        if (i && (i & 1023) == 0 && context->is_cancelled(context->cancellation_context)) return REDWOOD_CANCELLED;
         columns[i] = sample(i, p->w, p->ow, p->align);
     }
     Task task = {p, columns, inputs[0], outputs[0], context};
@@ -88,6 +89,8 @@ REDWOOD_KERNEL const char *redwood_neon_resize_bilinear_rdl(void) {
            "\n"
            "def bind(ctx):\n"
            "    x, y = ctx.inputs['x'], ctx.outputs[0]\n"
+           "    if len(ctx.attrs['sizes']) != 2 or x.shape[:1] != y.shape[:1]:\n"
+           "        raise ValueError('expected two spatial sizes and unchanged channels')\n"
            "    for t in (x, y):\n"
            "        if len(t.shape) != 3 or t.dtype != 'fp32' or t.strides and t.strides != _contiguous_strides(t.shape):\n"
            "            raise ValueError('expected contiguous FP32 CHW images')\n"

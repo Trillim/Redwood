@@ -146,6 +146,8 @@ REDWOOD_KERNEL const char *redwood_metal_conv2d_bias_stride2_rdl(void) {
            "        return (v, v) if isinstance(v, int) else v\n"
            "\n"
            "    k = c.attrs['kernel']\n"
+           "    if tuple(d.value for d in w.shape[2:]) != k:\n"
+           "        raise ValueError('weight dimensions must match the convolution kernel')\n"
            "    stride = pair('stride', 1)\n"
            "    if k not in ((3, 3), (1, 1)) or c.attrs.get('groups', 1) != 1 or pair('dilation', 1) != (1, 1):\n"
            "        raise ValueError('unsupported kernel')\n"
