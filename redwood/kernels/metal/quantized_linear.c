@@ -262,7 +262,7 @@ kernel void project_gate_vector(
     }
 }
 
-template<uint columns_per_simd, typename CodeVector, bool gated = false>
+template<uint columns_per_simd, bool gated = false>
 kernel void project_ternary(
     device const char *x [[buffer(0)]],
     device const uchar *weight [[buffer(1)]],
@@ -282,16 +282,16 @@ kernel void project_ternary(
     constexpr uint streams = gated ? 2 : 1;
     device const uchar *matrices[streams] = {weight};
     if (gated) matrices[1] = extra;
-    CodeVector sums[streams][columns_per_simd] = {};
+    float sums[streams][columns_per_simd] = {};
     uint invalid = 0;
     // Share four activation vectors across several packed output rows.
     uint blocks = (p.width / 128) * 8;
     for (uint block = lane; block < blocks; block += 32) {
         uint k = (block / 8) * 128 + (block % 8) * 4;
-        CodeVector activations[4];
+        half4 activations[4];
         #pragma clang loop unroll(full)
         for (uint j = 0; j < 4; ++j) {
-            activations[j] = CodeVector(load_codes(x + k + 32 * j));
+            activations[j] = half4(load_codes(x + k + 32 * j)) * -0.5h;
         }
         #pragma clang loop unroll(full)
         for (uint j = 0; j < streams; ++j) {
@@ -300,12 +300,19 @@ kernel void project_ternary(
             for (uint c = 0; c < columns_per_simd; ++c) {
                 auto packed = reinterpret_cast<device const packed_uchar4 *>(weights + size_t(c) * pitch);
                 uint bits = as_type<uint>(packed[block]);
-                invalid |= bits & (bits >> 1) & 0x55555555u;
+                invalid |= bits & (bits >> 1);
+                // Flipping the low bit maps codes 0, 1, 2 to +2, 0, -2 in the top two FP16 bits.
+                uint word = bits ^ 0x55555555u;
+                half4 partial(0);
                 #pragma clang loop unroll(full)
                 for (uint k = 0; k < 4; ++k) {
-                    uchar4 codes = as_type<uchar4>((bits >> (6 - 2 * k)) & 0x03030303u);
-                    sums[j][c] += activations[k] * (CodeVector(codes) - 1);
+                    uint even = (word << (8 + 2 * k)) & 0xc000c000u;
+                    uint odd = (word << (2 * k)) & 0xc000c000u;
+                    half4 codes = half4(as_type<half2>(even), as_type<half2>(odd)).xzyw;
+                    partial += activations[k] * codes;
                 }
+                // Each block sums 16 integers with magnitude <= 128, exact even in FP16.
+                sums[j][c] += float(dot(partial, half4(1)));
             }
         }
     }
@@ -318,9 +325,8 @@ kernel void project_ternary(
             tail += int(x[k]) * (code - 1);
         }
     }
-    if (invalid) atomic_store_explicit(error, 1, memory_order_relaxed);
+    if (invalid & 0x55555555u) atomic_store_explicit(error, 1, memory_order_relaxed);
 
-    // The width bound keeps the short accumulators exact. Widen before summing lanes.
     float activation_scale = scales[row];
     #pragma clang loop unroll(full)
     for (uint c = 0; c < columns_per_simd; ++c) {
@@ -328,8 +334,7 @@ kernel void project_ternary(
         float values[streams];
         #pragma clang loop unroll(full)
         for (uint j = 0; j < streams; ++j) {
-            CodeVector sum = sums[j][c];
-            int total = simd_sum(int(sum.x) + int(sum.y) + int(sum.z) + int(sum.w) + tail);
+            int total = simd_sum(int(sums[j][c]) + tail);
             values[j] = precise::divide(float(total) * matrix_scale(matrices[j], p), activation_scale);
         }
         if (!lane) {
@@ -339,9 +344,9 @@ kernel void project_ternary(
     }
 }
 
-template [[host_name("project_ternary_1")]] kernel decltype(project_ternary<1, int4>) project_ternary<1, int4>;
-template [[host_name("project_ternary_2")]] kernel decltype(project_ternary<2, short4>) project_ternary<2, short4>;
-template [[host_name("project_ternary_4")]] kernel decltype(project_ternary<4, short4>) project_ternary<4, short4>;
+template [[host_name("project_ternary_1")]] kernel decltype(project_ternary<1>) project_ternary<1>;
+template [[host_name("project_ternary_2")]] kernel decltype(project_ternary<2>) project_ternary<2>;
+template [[host_name("project_ternary_4")]] kernel decltype(project_ternary<4>) project_ternary<4>;
 
 // INT8 activations and ternary symbols convert exactly to half. Even the
 // largest accepted dot product (131071 terms) remains an exact FP32 integer.
@@ -571,9 +576,9 @@ SPECIALIZE(GRP_TERNARY);
 SPECIALIZE(MXFP4);
 
 template [[host_name("project_gate_ternary_1")]]
-kernel decltype(project_ternary<1, short4, true>) project_ternary<1, short4, true>;
+kernel decltype(project_ternary<1, true>) project_ternary<1, true>;
 template [[host_name("project_gate_ternary_2")]]
-kernel decltype(project_ternary<2, short4, true>) project_ternary<2, short4, true>;
+kernel decltype(project_ternary<2, true>) project_ternary<2, true>;
 template [[host_name("project_gate_matrix_MAT_TERNARY")]]
 kernel decltype(project_matrix<MAT_TERNARY, true>) project_matrix<MAT_TERNARY, true>;
 
@@ -681,8 +686,7 @@ REDWOOD_KERNEL RedwoodStatus redwood_metal_quantized_linear(
         };
         return REDWOOD_METAL_DISPATCH(context, redwood_metal_quantized_linear, "project_vector_row_pair", bindings, grid);
     }
-    if (type == REDWOOD_MAT_TERNARY && p->width % 128 == 0 && p->width <= 8192 &&
-        p->outputs % 2 == 0) {
+    if (type == REDWOOD_MAT_TERNARY && p->width % 128 == 0 && p->outputs % 2 == 0) {
         size_t columns = p->outputs >= 2048 && p->outputs % 4 == 0 ? 4 : 2;
         const RedwoodMetalGrid grid = {
             {((p->outputs / columns + 3) / 4) * 128, p->tokens, 1}, {128, 1, 1}
