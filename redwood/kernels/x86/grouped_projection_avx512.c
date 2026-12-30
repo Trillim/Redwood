@@ -9,7 +9,7 @@ enum { MR = 12, NR = 32, MC = 384, KC = 256, LANES = 32 };
 
 typedef struct {
     size_t rows, width, columns;
-    uint32_t weight_dtype, operation;
+    uint32_t weight_dtype, operation, input_dtype;
 } Parameters;
 
 typedef struct {
@@ -25,19 +25,21 @@ typedef struct {
     uint16_t *output;
     Workspace *workspace;
     size_t rows, width, columns, lanes;
-    bool q4, down;
+    bool q4, fp32;
     int stage;
 } Task;
 
 static RedwoodStatus requirements(const void *parameters, size_t *inputs, size_t *outputs, size_t *scratch) {
     const Parameters *p = parameters;
     const size_t m = p->rows, n = p->columns, k = p->width;
+    if (p->input_dtype != REDWOOD_BF16 && p->input_dtype != REDWOOD_FP32) return REDWOOD_ERROR;
+    const size_t element = p->input_dtype == REDWOOD_FP32 ? sizeof(float) : sizeof(uint16_t);
     if (p->operation > FFN || (p->weight_dtype != REDWOOD_GRP_INT4 && p->weight_dtype != REDWOOD_GRP_INT8) ||
         !k || k > 65536 || k % 32 || !n || n > 65536 || n % NR ||
-        n > SIZE_MAX / k || m > SIZE_MAX / k / sizeof(uint16_t) || m > SIZE_MAX / n / sizeof(uint16_t)) {
+        n > SIZE_MAX / k || m > SIZE_MAX / k / element || m > SIZE_MAX / n / sizeof(uint16_t)) {
         return REDWOOD_ERROR;
     }
-    inputs[0] = m * k * sizeof(uint16_t);
+    inputs[0] = m * k * element;
     if (!redwood_packed_payload_size(n, k, p->weight_dtype, &inputs[1])) return REDWOOD_ERROR;
     inputs[2] = inputs[3] = inputs[0];
     outputs[0] = m * n * sizeof(uint16_t);
@@ -47,7 +49,7 @@ static RedwoodStatus requirements(const void *parameters, size_t *inputs, size_t
         inputs[2] = inputs[1];
         if (!redwood_packed_payload_size(k, n, p->weight_dtype, &inputs[3])) return REDWOOD_ERROR;
         *scratch = (m < MC ? m : MC) * n * sizeof(float);
-        outputs[0] = inputs[0];
+        outputs[0] = m * k * sizeof(uint16_t);
     }
     if (m >= MR) {
         size_t width = p->operation == FFN && n > k ? n : k;
@@ -85,7 +87,7 @@ static inline void store(const Task *t, size_t row, size_t col, float value) {
 }
 
 SIMD static inline __m512 load(const Task *t, size_t index) {
-    if (t->down) return _mm512_loadu_ps((const float *)t->input + index);
+    if (t->fp32) return _mm512_loadu_ps((const uint8_t *)t->input + index * sizeof(float));
     __m256i bits = _mm256_loadu_si256((const __m256i *)((const uint16_t *)t->input + index));
     return _mm512_castsi512_ps(_mm512_slli_epi32(_mm512_cvtepu16_epi32(bits), 16));
 }
@@ -250,9 +252,11 @@ REDWOOD_KERNEL RedwoodStatus redwood_x86_grouped_projection_avx512(
     float *hidden = workspace ? (float *)(workspace + LANES) : scratch;
     float *packed = hidden;
     if (p->operation == FFN) packed += (p->rows < MC ? p->rows : MC) * p->columns;
+    const size_t stride = sizes[0] / p->rows;
     for (size_t row = 0; row < p->rows; row += MC) {
         Task t = {
-            .context = context, .input = (const uint16_t *)inputs[0] + row * p->width,
+            .context = context, .input = (const uint8_t *)inputs[0] + row * stride,
+            .fp32 = p->input_dtype == REDWOOD_FP32,
             .bias = p->operation == BIAS ? inputs[2] : NULL,
             .hidden = hidden, .packed = packed, .workspace = workspace,
             .rows = p->rows - row < MC ? p->rows - row : MC,
@@ -264,12 +268,12 @@ REDWOOD_KERNEL RedwoodStatus redwood_x86_grouped_projection_avx512(
             status = run(&t, inputs[2], GATE);
             if (status != REDWOOD_OK) return status;
             t.input = hidden;
-            t.down = true;
+            t.fp32 = true;
             t.width = p->columns;
             t.columns = p->width;
         }
         t.output = (uint16_t *)outputs[0] + row * t.columns;
-        status = run(&t, inputs[t.down ? 3 : 1], OUTPUT);
+        status = run(&t, inputs[p->operation == FFN ? 3 : 1], OUTPUT);
         if (status != REDWOOD_OK) return status;
     }
     return REDWOOD_OK;
@@ -298,8 +302,8 @@ REDWOOD_KERNEL const char *redwood_x86_grouped_projection_avx512_rdl(void) {
            "    y = c.outputs[0]\n"
            "    ffn = 'up' in c.inputs\n"
            "    w = c.inputs['up' if ffn else 'weight']\n"
-           "    if not x.shape or x.dtype != 'bf16' or y.dtype != 'bf16':\n"
-           "        raise ValueError('requires BF16 activations')\n"
+           "    if not x.shape or x.dtype not in ('bf16', 'fp32') or y.dtype != 'bf16':\n"
+           "        raise ValueError('requires BF16 or FP32 input and BF16 output')\n"
            "    for t in (*c.inputs.values(), y):\n"
            "        if t.strides and t.strides != _contiguous_strides(t.shape):\n"
            "            raise ValueError('requires contiguous operands')\n"
@@ -318,7 +322,7 @@ REDWOOD_KERNEL const char *redwood_x86_grouped_projection_avx512_rdl(void) {
            "    if bias is not None and (bias.dtype != 'fp32' or bias.shape != (n,)):\n"
            "        raise ValueError('requires one FP32 bias per channel')\n"
            "    return dict(rows=_product(x.shape[:-1]), width=k, columns=n, weight_dtype=_DTYPE_IDS[w.dtype],\n"
-           "                operation=2 if ffn else int(bias is not None))\n";
+           "                operation=2 if ffn else int(bias is not None), input_dtype=_DTYPE_IDS[x.dtype])\n";
 }
 
 REDWOOD_KERNEL const RedwoodParameterSchema *redwood_x86_grouped_projection_avx512_parameters(void) {
@@ -328,6 +332,7 @@ REDWOOD_KERNEL const RedwoodParameterSchema *redwood_x86_grouped_projection_avx5
         {"columns", "size_t", offsetof(Parameters, columns), NULL},
         {"weight_dtype", "uint32_t", offsetof(Parameters, weight_dtype), NULL},
         {"operation", "uint32_t", offsetof(Parameters, operation), NULL},
+        {"input_dtype", "uint32_t", offsetof(Parameters, input_dtype), NULL},
     };
     static const size_t inputs[] = {2, 1, 1, 1}, outputs[] = {2};
     static const RedwoodParameterSchema schema = {
