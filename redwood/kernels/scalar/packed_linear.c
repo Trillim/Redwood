@@ -314,14 +314,6 @@ static RedwoodStatus requirements(const void *parameters, size_t *inputs, size_t
     return REDWOOD_OK;
 }
 
-static float multiply_add(float a, float b, float sum) {
-#if defined(__aarch64__) || defined(__ARM_FEATURE_FMA) || defined(FP_FAST_FMAF) || defined(__FP_FAST_FMAF)
-    return fmaf(a, b, sum);
-#else
-    return a * b + sum;
-#endif
-}
-
 static float read_bf16(const uint8_t *data) {
     uint16_t bits;
     memcpy(&bits, data, sizeof(bits));
@@ -462,15 +454,15 @@ static RedwoodStatus project_##NAME(void *opaque, size_t tile, size_t worker) { 
             decode_block(task, column, k, count, decoded); \
             for (size_t i = 0; i < count; ++i) { \
                 float weight = load_fp32(decoded, i); \
-                sums[0] = multiply_add(LOAD(task->input, row * p->width + k + i), weight, sums[0]); \
+                sums[0] += LOAD(task->input, row * p->width + k + i) * weight; \
                 if (rows > 1) { \
-                    sums[1] = multiply_add(LOAD(task->input, (row + 1) * p->width + k + i), weight, sums[1]); \
+                    sums[1] += LOAD(task->input, (row + 1) * p->width + k + i) * weight; \
                 } \
                 if (rows > 2) { \
-                    sums[2] = multiply_add(LOAD(task->input, (row + 2) * p->width + k + i), weight, sums[2]); \
+                    sums[2] += LOAD(task->input, (row + 2) * p->width + k + i) * weight; \
                 } \
                 if (rows > 3) { \
-                    sums[3] = multiply_add(LOAD(task->input, (row + 3) * p->width + k + i), weight, sums[3]); \
+                    sums[3] += LOAD(task->input, (row + 3) * p->width + k + i) * weight; \
                 } \
             } \
         } \
@@ -525,8 +517,8 @@ static RedwoodStatus project_mxfp4_##NAME(void *opaque, size_t tile, size_t work
                 float odd = LOAD(task->input, offset + i * 2 + 1); \
                 for (size_t j = 0; j < 4; ++j) { \
                     uint8_t code = codes[j][i]; \
-                    sums[j] = multiply_add(even, palette[j][code & 15], sums[j]); \
-                    sums[j] = multiply_add(odd, palette[j][code >> 4], sums[j]); \
+                    sums[j] += even * palette[j][code & 15]; \
+                    sums[j] += odd * palette[j][code >> 4]; \
                 } \
             } \
         } \

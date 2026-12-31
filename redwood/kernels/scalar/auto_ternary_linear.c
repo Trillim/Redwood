@@ -7,6 +7,12 @@
 #include <time.h>
 #endif
 
+#if defined(__clang__)
+#pragma clang fp contract(off)
+#elif defined(__GNUC__)
+#pragma GCC optimize ("fp-contract=off")
+#endif
+
 #define LOWBIT_WIDTH 128
 #define LOWBIT_TYPE REDWOOD_GRP_TERNARY
 #define LOWBIT_BYTES 32
@@ -183,7 +189,7 @@ static RedwoodStatus project_single(void *opaque, size_t index, size_t worker) {
                 }
                 uint16_t bits;
                 memcpy(&bits, task->weight + p->outputs * groups * 32 + block * 2, sizeof(bits));
-                total = fmaf((float)sum, redwood_bf16(bits), total);
+                total += (float)sum * redwood_bf16(bits);
             }
             total /= task->scales[row];
         } else {
@@ -194,7 +200,7 @@ static RedwoodStatus project_single(void *opaque, size_t index, size_t worker) {
                 float x = load_activation(task->input, row * p->width + k, p->input_dtype);
                 float w = redwood_packed_read_float(task->weight, column * p->width + k,
                     p->weight_dtype, p->outputs, p->width);
-                total = fmaf(x, w, total);
+                total += x * w;
             }
         }
         store_projection(task->output, row * p->outputs + column, p->output_dtype, total);
@@ -243,7 +249,7 @@ static RedwoodStatus project(void *opaque, size_t index, size_t worker) {
                 uint16_t bits;
                 memcpy(&bits, task->weight + p->outputs * groups * LOWBIT_BYTES + block * 2, sizeof(bits));
                 for (size_t r = 0; r < rows; ++r) {
-                    totals[r] = invalid ? NAN : fmaf((float)sums[r], redwood_bf16(bits), totals[r]);
+                    totals[r] = invalid ? NAN : (float)sums[r] * redwood_bf16(bits) + totals[r];
                 }
             }
             for (size_t r = 0; r < rows; ++r) {
@@ -258,7 +264,7 @@ static RedwoodStatus project(void *opaque, size_t index, size_t worker) {
                     p->weight_dtype, p->outputs, p->width);
                 for (size_t r = 0; r < rows; ++r) {
                     float x = load_activation(task->input, (row + r) * p->width + k, p->input_dtype);
-                    totals[r] = fmaf(x, w, totals[r]);
+                    totals[r] += x * w;
                 }
             }
         }

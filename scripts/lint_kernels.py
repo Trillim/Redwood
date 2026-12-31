@@ -24,6 +24,7 @@ _FORBIDDEN = re.compile(
     r"\b(?:malloc|calloc|realloc|free|aligned_alloc|posix_memalign|_?alloca|__builtin_alloca\w*|"
     r"mmap|VirtualAlloc|_aligned_malloc|pthread_create|thrd_create|CreateThread|_beginthreadex?|"
     r"dlopen|dlsym|LoadLibrary\w*|GetProcAddress|__builtin_cpu_\w+|__\w*cpuid\w*|"
+    r"(?:__)?FP_FAST_FMA\w*|__ARM_FEATURE_\w+|__(?:FMA|AVX|AMX|SSE)\w*__|"
     r"getauxval|sysctlbyname|IsProcessorFeaturePresent|__get_cpuid_count|__builtin_arm_[gs]et_fpscr|fegetround|fesetround|fegetenv|fesetenv|feholdexcept|"
     r"feupdateenv|__builtin_ia32_[ls][dt]mxcsr|_mm_[gs]etcsr|_MM_[GS]ET_\w+_MODE|_controlfp\w*)\b|#\s*pragma\s+omp\b"
 )
@@ -204,7 +205,10 @@ def _blas(code: str, caps: set[str]) -> Iterator[str]:
 def _capabilities(
     backend: str, name: str, source: str, host: str, code: str
 ) -> Iterator[str]:
-    caps = code.partition(f"{name}_capabilities")[2].partition("\n}")[0]
+    before, _, rest = code.partition(f"{name}_capabilities")
+    caps, _, after = rest.partition("\n}")
+    if "REDWOOD_CAP_" in before or "REDWOOD_CAP_" in after:
+        yield "use capability bits only in the capabilities export"
     if not re.search(r"\bREDWOOD_KERNEL_ABI_VERSION\s*,", caps):
         yield "missing kernel ABI version"
     required = set[str]()
@@ -214,6 +218,15 @@ def _capabilities(
             required.add(
                 f"REDWOOD_CAP_{backend.upper()}_{_FEATURES.get(key, key.upper())}"
             )
+    if re.search(
+        r"\b(?:(?:__builtin_)?fma[fl]?|_mm\d*_(?:mask\w*_)?fn?m(?:add|sub)\w*)\b",
+        code,
+    ):
+        if backend == "scalar":
+            yield "use separate multiplication and addition in scalar kernels"
+        if backend == "x86" and "REDWOOD_CAP_X86_FMA" not in required:
+            yield "target fma on x86 compute functions that use FMA"
+            required.add("REDWOOD_CAP_X86_FMA")
     targets = re.findall(r"#define\s+(\w+)\s+__attribute__\(\(target\(", host)
     for signature in re.findall(
         r"^[^;{}\n]*\b(?:\w+_(?:capabilities|parameters|rdl)|requirements|can_alias)\s*\([^;{}]*\)\s*\{",

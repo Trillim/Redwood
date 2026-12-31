@@ -2,7 +2,7 @@
 #include <immintrin.h>
 #include <math.h>
 
-#define REDWOOD_AVX2 __attribute__((target("avx2")))
+#define REDWOOD_AVX2 __attribute__((target("avx2,fma")))
 
 #if defined(__clang__)
 #pragma clang fp contract(off)
@@ -447,14 +447,6 @@ static RedwoodStatus requirements(const void *parameters, size_t *inputs, size_t
     return REDWOOD_OK;
 }
 
-REDWOOD_AVX2 static float multiply_add(float a, float b, float sum) {
-#if defined(__aarch64__) || defined(__ARM_FEATURE_FMA) || defined(FP_FAST_FMAF) || defined(__FP_FAST_FMAF)
-    return fmaf(a, b, sum);
-#else
-    return a * b + sum;
-#endif
-}
-
 REDWOOD_AVX2 static float read_bf16(const uint8_t *data) {
     uint16_t bits;
     memcpy(&bits, data, sizeof(bits));
@@ -669,14 +661,14 @@ REDWOOD_AVX2 static RedwoodStatus project_##NAME(void *opaque, size_t tile, size
                 __m256 weight = _mm256_loadu_ps(decoded + i); \
                 for (size_t r = 0; r < rows; ++r) { \
                     __m256 x = load8(task->input,row * p->width + k + r * p->width + i,p->input_dtype); \
-                    accumulators[r] = _mm256_add_ps(accumulators[r],_mm256_mul_ps(x,weight)); \
+                    accumulators[r] = _mm256_fmadd_ps(x, weight, accumulators[r]); \
                 } \
             } \
             for (size_t r = 0; r < rows; ++r) sums[r] += sum8(accumulators[r]); \
             for (; i < count; ++i) { \
                 float weight = load_fp32(decoded, i); \
                 for (size_t r = 0; r < rows; ++r) { \
-                    sums[r] = multiply_add(LOAD(task->input, (row + r) * p->width + k + i), weight, sums[r]); \
+                    sums[r] = fmaf(LOAD(task->input, (row + r) * p->width + k + i), weight, sums[r]); \
                 } \
             } \
         } \
@@ -801,6 +793,6 @@ REDWOOD_KERNEL const RedwoodParameterSchema *redwood_x86_block_linear_parameters
 }
 
 REDWOOD_KERNEL const RedwoodCapabilities *redwood_x86_block_linear_capabilities(void) {
-    static const RedwoodCapabilities capabilities = {REDWOOD_KERNEL_ABI_VERSION, REDWOOD_CAP_X86_AVX2 | REDWOOD_CAP_LIBM};
+    static const RedwoodCapabilities capabilities = {REDWOOD_KERNEL_ABI_VERSION, REDWOOD_CAP_X86_AVX2 | REDWOOD_CAP_X86_FMA | REDWOOD_CAP_LIBM};
     return &capabilities;
 }

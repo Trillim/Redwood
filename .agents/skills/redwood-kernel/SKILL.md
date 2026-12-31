@@ -9,7 +9,7 @@ description: Implement, optimize or review Redwood CPU kernels in C and Metal ke
 
 - **No heap allocations or variable-length stack arrays.** Use supplied buffers, declared scratch and fixed-size stack temporaries.
 - **No retained invocation pointers.** Finish all CPU tasks before returning.
-- **No capability detection.** Leave device, OS, vendor and instruction probes to the backend.
+- **No capability detection.** Leave device, OS, vendor and instruction probes to the backend. Keep capability bits in the capabilities export. Do not branch on compiler feature macros such as `FP_FAST_FMAF` or `__FMA__`.
 - **No floating-point mode probes or changes.** Never use `fegetround()`, Arm FPCR or x86 MXCSR. Express required rounding in the math. Keep checks for nonfinite values, invalid scales and lossy conversions.
 - **No mixing capability sets.** Give each hardware or library variant its own file and symbols. Never add capability bits to influence selection.
 - **No explicit SIMD in scalar kernels.** Apply instruction-specific target attributes only to compute functions. Metadata and memory callbacks must run on the baseline architecture.
@@ -41,6 +41,7 @@ Use existing bits. A new capability needs matching definitions in `redwood/kerne
 
 ## CPU
 
+- Use separate multiplication and addition in scalar kernels. For x86 FMA, target `fma` on the compute function and declare `REDWOOD_CAP_X86_FMA`.
 - Partition writes and scratch across `context->thread_pool->run` tasks. Poll `context->is_cancelled(context->cancellation_context)` at entry and between bounded chunks inside tasks. Bound external calls too. Return `REDWOOD_CANCELLED` when stopped.
 - Declare `REDWOOD_CAP_PLATFORM_BLAS` or Apple-only `REDWOOD_CAP_ACCELERATE`. Both guarantee `sgemm`. Check optional callbacks and provide fallbacks. Restore threading settings on every exit.
 
