@@ -1952,7 +1952,7 @@ static RedwoodStatus try_wide_bf16(const Task *task, float *scratch, bool *handl
         if (!staged && p->m >= 256 && p->k >= 2048) {
             // Share packing across workers for wide reductions. Narrower panels run independently.
             if (p->k >= 4096) {
-                rows = p->n >= 2048 && p->k >= 4 * p->n ? 1024 : 2048;
+                rows = p->n >= 2048 && p->k >= 3 * p->n ? 1024 : 2048;
                 lanes = 1;
             } else {
                 rows = 1024;
