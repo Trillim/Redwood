@@ -32,6 +32,8 @@ typedef struct {
     uint32_t windowed;
     uint32_t default_scale;
     float scale;
+    const size_t *mask_strides;
+    size_t mask_rows, mask_columns;
 } RedwoodAttentionParameters;
 
 typedef struct {
@@ -43,6 +45,7 @@ typedef struct {
     const RedwoodAttentionParameters *parameters;
     const RedwoodKernelContext *context;
     size_t splits;
+    const void *mask;
 } RedwoodAttentionTask;
 
 static inline bool redwood_attention_span(const size_t *shape, const size_t *strides, size_t rows,
@@ -57,6 +60,11 @@ static size_t prefill_floats(const RedwoodAttentionParameters *p) {
     return PREFILL_ROWS * (2 * p->key_dim + PREFILL_KEYS) + 32 * panel;
 }
 
+static size_t head_floats(const RedwoodAttentionParameters *p) {
+    size_t length = (p->length + 31) & ~(size_t)31;
+    return 2 * length * p->key_dim + 12 * (length + 2 * p->key_dim);
+}
+
 static bool payload(size_t rows, size_t columns, uint32_t dtype, size_t *bytes) {
     if (columns && rows > SIZE_MAX / columns / redwood_itemsize(dtype)) {
         return false;
@@ -68,7 +76,7 @@ static bool payload(size_t rows, size_t columns, uint32_t dtype, size_t *bytes) 
 static RedwoodStatus redwood_attention_requirements(const void *parameters, size_t *inputs, size_t *outputs,
                                                     size_t *scratch) {
     const RedwoodAttentionParameters *p = parameters;
-    inputs[0] = inputs[1] = inputs[2] = outputs[0] = *scratch = 0;
+    inputs[0] = inputs[1] = inputs[2] = inputs[3] = outputs[0] = *scratch = 0;
     if (!p->heads || !p->queries) {
         return REDWOOD_OK;
     }
@@ -92,6 +100,14 @@ static RedwoodStatus redwood_attention_requirements(const void *parameters, size
         return REDWOOD_ERROR;
     }
     *scratch = MAX_TASKS * prefill_floats(p) * sizeof(float);
+    inputs[3] = inputs[0];
+    if (p->mask_rows) {
+        size_t shape[] = {p->heads, p->queries, p->length};
+        if (p->causal || p->q_dtype != REDWOOD_FP32 || p->heads > MAX_TASKS || !p->length || p->length > 1024 ||
+            !redwood_attention_span(shape, p->mask_strides, p->mask_rows, p->mask_columns) ||
+            !payload(p->mask_rows, p->mask_columns, REDWOOD_FP32, &inputs[3])) return REDWOOD_ERROR;
+        *scratch = p->heads * head_floats(p) * sizeof(float);
+    }
     outputs[0] = p->heads * p->queries * p->key_dim * redwood_itemsize(p->output_dtype);
     return REDWOOD_OK;
 }
@@ -376,7 +392,10 @@ SIMD static RedwoodStatus decode_group(void *opaque, size_t tile, size_t worker)
     if ((p->heads / p->kv_heads) % 4 == 0) {
         return decode_heads(task, tile, 4);
     }
-    return decode_heads(task, tile, 2);
+    if ((p->heads / p->kv_heads) % 2 == 0) {
+        return decode_heads(task, tile, 2);
+    }
+    return decode_heads(task, tile, 1);
 }
 
 SIMD static RedwoodStatus merge_splits(const RedwoodAttentionTask *task) {
@@ -486,17 +505,12 @@ SIMD static RedwoodStatus prefill_tile(const RedwoodAttentionTask *task, size_t 
 }
 
 // Reuse packed K and V for the entire head when they fit in the existing per-worker workspace.
-static size_t head_floats(const RedwoodAttentionParameters *p) {
-    size_t length = (p->length + 31) & ~(size_t)31;
-    return 2 * length * p->key_dim + 12 * (length + 2 * p->key_dim);
-}
-
 SIMD static RedwoodStatus full_head(void *opaque, size_t head, size_t worker) {
     const RedwoodAttentionTask *t = opaque;
     const RedwoodAttentionParameters *p = t->parameters;
     size_t width = p->key_dim, length = (p->length + 31) & ~(size_t)31;
     size_t kv = head / (p->heads / p->kv_heads);
-    float *keys = t->scratch + worker * head_floats(p);
+    float *keys = t->scratch + (t->mask ? head : worker) * head_floats(p);
     float *values = keys + length * width;
     float *q = values + length * width;
     float *out = q + 12 * width;
@@ -539,6 +553,12 @@ SIMD static RedwoodStatus full_head(void *opaque, size_t head, size_t worker) {
         float inv[12];
         for (size_t i = 0; i < rows; ++i) {
             float *s = scores + i * length;
+            if (t->mask) {
+                size_t row = head * p->mask_strides[0] + (start + i) * p->mask_strides[1];
+                for (size_t j = 0; j < p->length; ++j) {
+                    s[j] += redwood_load(t->mask, row + j * p->mask_strides[2], REDWOOD_FP32).f;
+                }
+            }
             for (size_t j = p->length; j < length; ++j) {
                 s[j] = -INFINITY;
             }
@@ -608,15 +628,17 @@ REDWOOD_KERNEL RedwoodStatus redwood_x86_attention_prefill_avx512(void *const *o
     if (!p->heads || !p->queries) {
         return REDWOOD_OK;
     }
-    RedwoodAttentionTask task = {outputs[0], inputs[0], inputs[1], inputs[2], scratch, p, context, 1};
+    RedwoodAttentionTask task = {outputs[0], inputs[0], inputs[1], inputs[2], scratch, p, context, 1, p->mask_rows ? inputs[3] : NULL};
     const RedwoodThreadPool *pool = context->thread_pool;
     if (!pool->worker_count) return REDWOOD_ERROR;
+    if (p->mask_rows) return pool->run(pool->context, p->heads, full_head, &task);
     if (!p->causal && p->q_dtype == REDWOOD_FP32 && p->queries >= 64 && p->length >= 128 && p->length <= 4096 &&
         p->heads >= pool->worker_count && head_floats(p) <= MAX_TASKS * prefill_floats(p) / pool->worker_count) {
         return pool->run(pool->context, p->heads, full_head, &task);
     }
-    if (p->queries == 1 && (p->heads / p->kv_heads) % 2 == 0) {
-        size_t batch = (p->heads / p->kv_heads) % 4 == 0 ? 4 : 2;
+    if (p->queries == 1) {
+        size_t group = p->heads / p->kv_heads;
+        size_t batch = group % 4 == 0 ? 4 : group % 2 == 0 ? 2 : 1;
         size_t count = p->heads / batch;
         size_t workers = pool->worker_count < MAX_TASKS ? pool->worker_count : MAX_TASKS;
         // A partial wave can strand cores. At most 4 batches of 4 vectors per worker fit in prefill scratch.
@@ -639,7 +661,7 @@ REDWOOD_KERNEL RedwoodStatus redwood_x86_attention_prefill_avx512(void *const *o
 
 REDWOOD_KERNEL const char *redwood_x86_attention_prefill_avx512_rdl(void) {
     return "from redwood.rdl import *\n"
-           "from redwood.compiler.kernels.bindings import _attention, _contiguous_strides\n"
+           "from redwood.compiler.kernels.bindings import _attention, _constant_expression, _contiguous_strides, _storage_shape\n"
            "def bind(c):\n"
            "    params = _attention(c)\n"
            "    y, = c.outputs\n"
@@ -649,16 +671,33 @@ REDWOOD_KERNEL const char *redwood_x86_attention_prefill_avx512_rdl(void) {
            "    width = q.shape[-1].value\n"
            "    if not width or width % 32 or width > 512 or c.outputs[0].dtype not in ('bf16','fp32'):\n"
            "        raise ValueError('requires aligned heads and BF16 or FP32 output')\n"
-           "    if params['windowed'] or q.maximum_shape[0] < 64 or c.inputs['k'].maximum_shape[0] < 128:\n"
-           "        raise ValueError('requires full attention prefill')\n"
-           "    for t in c.inputs.values():\n"
+           "    if params['windowed'] or 1 < q.maximum_shape[0] < 64 or c.inputs['k'].maximum_shape[0] < 128:\n"
+           "        raise ValueError('requires full attention prefill or single-token decode')\n"
+           "    for t in (q, c.inputs['k'], c.inputs['v']):\n"
            "        strides = t.strides or _contiguous_strides(t.shape)\n"
            "        if t.dtype != q.dtype or t.shape[-1].value != width or strides[-1].value != 1:\n"
            "            raise ValueError('requires matching heads with contiguous channels')\n"
+           "    mask = c.inputs.get('mask')\n"
+           "    params.update(mask_rows=0, mask_columns=0, mask_strides=(_constant_expression(0),) * 3)\n"
+           "    if mask is not None:\n"
+           "        k = c.inputs['k']\n"
+           "        if params['causal'] or mask.dtype != 'fp32' or q.dtype != 'fp32' or c.attrs.get('softcap') is not None:\n"
+           "            raise ValueError('requires noncausal FP32 attention with additive mask')\n"
+           "        if mask.shape != (q.shape[1], q.shape[0], k.shape[0]) or not all(d.value for d in mask.shape):\n"
+           "            raise ValueError('requires a fixed per-head score mask')\n"
+           "        if mask.shape[0].value > 32 or mask.shape[2].value > 1024:\n"
+           "            raise ValueError('requires a short masked attention sequence')\n"
+           "        rows, columns = _storage_shape(mask)\n"
+           "        params.update(mask_rows=rows, mask_columns=columns, mask_strides=mask.strides or _contiguous_strides(mask.shape))\n"
            "    return params\n"
            "def pattern(q: Tensor, k: Tensor, v: Tensor, *, causal: bool = True, scale = None, window = None, dtype: "
            "DType = 'fp32') -> tuple[Tensor, ...]:\n"
-           "    return (Attention(q, k, v, causal=causal, scale=scale, window=window, dtype=dtype),)\n";
+           "    return (Attention(q, k, v, causal=causal, scale=scale, window=window, dtype=dtype),)\n"
+           "def masked(q: Tensor, k: Tensor, v: Tensor, mask: Tensor, *, causal: bool = True, scale = None, window = None,\n"
+           "           softcap = None, dtype: DType = 'fp32') -> tuple[Tensor, ...]:\n"
+           "    return (Attention(q, k, v, mask=mask, causal=causal, scale=scale, window=window, softcap=softcap, dtype=dtype),)\n"
+           "physical_inputs = ('q', 'k', 'v', 'q')\n"
+           "pattern_variants = {masked: ('q', 'k', 'v', 'mask')}\n";
 }
 
 REDWOOD_KERNEL const RedwoodParameterSchema *redwood_x86_attention_prefill_avx512_parameters(void) {
@@ -688,14 +727,17 @@ REDWOOD_KERNEL const RedwoodParameterSchema *redwood_x86_attention_prefill_avx51
         {"windowed", "uint32_t", offsetof(RedwoodAttentionParameters, windowed), NULL},
         {"default_scale", "uint32_t", offsetof(RedwoodAttentionParameters, default_scale), NULL},
         {"scale", "float", offsetof(RedwoodAttentionParameters, scale), NULL},
+        {"mask_strides", "size_t", offsetof(RedwoodAttentionParameters, mask_strides), "rank"},
+        {"mask_rows", "size_t", offsetof(RedwoodAttentionParameters, mask_rows), NULL},
+        {"mask_columns", "size_t", offsetof(RedwoodAttentionParameters, mask_columns), NULL},
     };
-    static const size_t inputs[] = {1, 1, 1};
+    static const size_t inputs[] = {1, 1, 1, 1};
     static const size_t outputs[] = {1};
     static const RedwoodParameterSchema schema = {sizeof(RedwoodAttentionParameters),
                                                   REDWOOD_ALIGNOF(RedwoodAttentionParameters),
                                                   sizeof(fields) / sizeof(fields[0]),
                                                   fields,
-                                                  3,
+                                                  4,
                                                   1,
                                                   redwood_attention_requirements,
                                                   NULL,

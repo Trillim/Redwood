@@ -1,7 +1,7 @@
 #include "common.h"
 #include <immintrin.h>
 
-enum { LANES = 10, TILES = 96 };
+enum { LANES = 10, TILES = 48 };
 
 typedef struct {
     size_t samples, channels, taps, dilation;
@@ -58,6 +58,48 @@ static RedwoodStatus transform(void *opaque, size_t output, size_t worker) {
     return REDWOOD_OK;
 }
 
+#define VECTOR __attribute__((target("avx512f,fma")))
+
+// Transpose four 4x4 tiles at once, retaining the same lane order through the matrix product.
+VECTOR static inline void transpose(__m512 *a, __m512 *b, __m512 *c, __m512 *d) {
+    __m512 ab = _mm512_unpacklo_ps(*a, *b), cd = _mm512_unpacklo_ps(*c, *d);
+    __m512 ef = _mm512_unpackhi_ps(*a, *b), gh = _mm512_unpackhi_ps(*c, *d);
+    *a = _mm512_shuffle_ps(ab, cd, 0x44);
+    *b = _mm512_shuffle_ps(ab, cd, 0xee);
+    *c = _mm512_shuffle_ps(ef, gh, 0x44);
+    *d = _mm512_shuffle_ps(ef, gh, 0xee);
+}
+
+VECTOR static inline void forward16(const float *x, float *p, size_t stride) {
+    __m512 a = _mm512_loadu_ps(x), b = _mm512_loadu_ps(x + 16);
+    __m512 c = _mm512_loadu_ps(x + 32), d = _mm512_loadu_ps(x + 48);
+    transpose(&a, &b, &c, &d);
+    __m512i next = _mm512_setr_epi32(4,5,6,7,8,9,10,11,12,13,14,15,1,2,3,0);
+    __m512 e = _mm512_mask_mov_ps(_mm512_permutexvar_ps(next, a), 0x8000, _mm512_set1_ps(x[64]));
+    __m512 f = _mm512_mask_mov_ps(_mm512_permutexvar_ps(next, b), 0x8000, _mm512_set1_ps(x[65]));
+    _mm512_storeu_ps(p, 4 * a - 5 * c + e);
+    _mm512_storeu_ps(p + stride, (d + e) - 4 * (b + c));
+    _mm512_storeu_ps(p + 2 * stride, (e - d) + 4 * (b - c));
+    _mm512_storeu_ps(p + 3 * stride, (e - c) + 2 * (d - b));
+    _mm512_storeu_ps(p + 4 * stride, (e - c) - 2 * (d - b));
+    _mm512_storeu_ps(p + 5 * stride, 4 * b - 5 * d + f);
+}
+
+VECTOR static inline void inverse16(const float *p, size_t stride, float bias, float *dst) {
+    __m512 a = _mm512_loadu_ps(p + stride), b = _mm512_loadu_ps(p + 2 * stride);
+    __m512 c = _mm512_loadu_ps(p + 3 * stride), d = _mm512_loadu_ps(p + 4 * stride);
+    __m512 v = a + b, w = a - b, r = c + d, z = c - d;
+    __m512 u0 = _mm512_loadu_ps(p) + v + r + bias;
+    __m512 u1 = w + 2 * z + bias;
+    __m512 u2 = v + 4 * r + bias;
+    __m512 u3 = w + 8 * z + _mm512_loadu_ps(p + 5 * stride) + bias;
+    transpose(&u0, &u1, &u2, &u3);
+    _mm512_storeu_ps(dst, u0);
+    _mm512_storeu_ps(dst + 16, u1);
+    _mm512_storeu_ps(dst + 32, u2);
+    _mm512_storeu_ps(dst + 48, u3);
+}
+
 static inline void forward(const float *x, float *p, size_t stride) {
     __m128 a = _mm_loadu_ps(x), b = _mm_loadu_ps(x + 4);
     __m128 c = _mm_loadu_ps(x + 8), d = _mm_loadu_ps(x + 12);
@@ -88,7 +130,7 @@ static inline void inverse(const float *p, size_t stride, float bias, float *dst
     _mm_storeu_ps(dst + 12, u3);
 }
 
-// The 96-column stride includes padding for the tail of each 8x48 tile.
+// One 8x48 register tile spans the temporal panel, including any padded tail.
 __attribute__((target("avx512f,fma")))
 static void multiply(const float *weight, const float *input, float *output, size_t c, size_t count, size_t width) {
     enum { MR = 8, WR = 3 };
@@ -126,14 +168,14 @@ static void multiply(const float *weight, const float *input, float *output, siz
     }
 }
 
+__attribute__((target("avx512f,fma")))
 static RedwoodStatus blocks(void *opaque, size_t lane, size_t worker) {
     (void)worker;
     const Task *t = opaque;
     const Parameters *p = t->p;
     size_t c = p->channels, parts = (p->taps + 2) / 3, width = c * parts;
     size_t n = p->samples, d = p->dilation, pad = d * (p->taps / 2);
-    size_t span = n <= 768 ? 48 : TILES;
-    size_t phases = (span / d) & ~(size_t)3;
+    size_t phases = (TILES / d) & ~(size_t)3;
     size_t step = 4 * phases * d;
     float *a = t->workspace + lane * (width + c) * TILES * 6;
     float *b = a + 6 * width * TILES;
@@ -162,7 +204,11 @@ static RedwoodStatus blocks(void *opaque, size_t lane, size_t worker) {
                 }
                 for (size_t j = 0; j < parts; ++j) {
                     float *target = a + (j * c + i) * TILES + r * group;
-                    for (size_t k = 0; k < group; k += 4) {
+                    size_t k = 0;
+                    for (; k + 16 <= group; k += 16) {
+                        forward16(x + 4 * k + 3 * j, target + k, width * TILES);
+                    }
+                    for (; k < group; k += 4) {
                         forward(x + 4 * k + 3 * j, target + k, width * TILES);
                     }
                 }
@@ -181,7 +227,11 @@ static RedwoodStatus blocks(void *opaque, size_t lane, size_t worker) {
             float block[4 * TILES], phase[4 * TILES];
             for (size_t r = 0; r < d; ++r) {
                 const float *src = b + i * TILES + r * group;
-                for (size_t k = 0; k < group; k += 4) {
+                size_t k = 0;
+                for (; k + 16 <= group; k += 16) {
+                    inverse16(src + k, c * TILES, t->bias[i], (d == 1 ? block : phase) + 4 * k);
+                }
+                for (; k < group; k += 4) {
                     inverse(src + k, c * TILES, t->bias[i], (d == 1 ? block : phase) + 4 * k);
                 }
                 if (d > 1) {
@@ -237,12 +287,12 @@ REDWOOD_KERNEL const char *redwood_x86_conv1d_f4x3_avx512_rdl(void) {
            "from redwood.compiler.kernels.bindings import _contiguous_strides\n"
            "\n"
            "def pattern(x: Tensor, weight: Tensor, bias: Tensor, slope: Tensor, *,\n"
-           "            kernel: tuple[int, ...]=(3,), stride=1, padding=0, dilation=1, groups: int=1) -> tuple[Tensor, ...]:\n"
+           "            kernel: tuple[int, ...], stride=1, padding=0, dilation=1, groups: int=1) -> tuple[Tensor, ...]:\n"
            "    y = Conv(x, weight, bias=bias, kernel=kernel, stride=stride, padding=padding, dilation=dilation, groups=groups)\n"
            "    return (Maximum(y, Mul(y, slope)),)\n"
            "\n"
            "def skip(x: Tensor, weight: Tensor, bias: Tensor, residual: Tensor, *,\n"
-           "         kernel: tuple[int, ...]=(3,), stride=1, padding=0, dilation=1, groups: int=1) -> tuple[Tensor, ...]:\n"
+           "         kernel: tuple[int, ...], stride=1, padding=0, dilation=1, groups: int=1) -> tuple[Tensor, ...]:\n"
            "    y = Conv(x, weight, bias=bias, kernel=kernel, stride=stride, padding=padding, dilation=dilation, groups=groups)\n"
            "    return (Add(residual, y),)\n"
            "\n"

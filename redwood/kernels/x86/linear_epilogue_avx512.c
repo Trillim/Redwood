@@ -1,9 +1,11 @@
 #include "common.h"
 #include <immintrin.h>
 
+enum { ACTIVATION, RESIDUAL, SCALED_RESIDUAL, RELU_FFN };
+
 typedef struct {
     size_t rows, width, channels;
-    uint32_t skip;
+    uint32_t operation;
 } Parameters;
 
 typedef struct {
@@ -74,8 +76,8 @@ VEC static inline __attribute__((always_inline)) RedwoodStatus products(
             return REDWOOD_CANCELLED;
         }
         size_t depth = k - start < kr ? k - start : kr;
-        if (nr == 48 && depth % 16 == 0) {
-            for (size_t c = 0; c < 48; c += 16) {
+        if (depth % 16 == 0) {
+            for (int c = 0; c < nr; c += 16) {
                 for (size_t i = 0; i < depth; i += 16) {
                     __m512 tile[4][4];
 #pragma GCC unroll 4
@@ -153,14 +155,14 @@ VEC static inline __attribute__((always_inline)) RedwoodStatus products(
                         __m512 v = sum[r][j];
                         if (start + depth == k) {
                             size_t c = col + 16 * j;
-                            v = _mm512_add_ps(v, _mm512_loadu_ps(bias + c));
+                            if (bias) v = _mm512_add_ps(v, _mm512_loadu_ps(bias + c));
                             if (residual) {
-                                if (task->p->skip == 2) {
+                                if (task->p->operation == SCALED_RESIDUAL) {
                                     v = _mm512_mul_ps(v, _mm512_loadu_ps(task->scale + c));
                                 }
                                 v = _mm512_add_ps(v, _mm512_loadu_ps(residual + (row + r) * n + c));
                             } else {
-                                v = geluv(v);
+                                v = bias ? geluv(v) : _mm512_max_ps(_mm512_setzero_ps(), v);
                             }
                         }
                         _mm512_storeu_ps(out + r * n + 16 * j, v);
@@ -174,7 +176,7 @@ VEC static inline __attribute__((always_inline)) RedwoodStatus products(
 
 static RedwoodStatus requirements(const void *params, size_t *inputs, size_t *outputs, size_t *scratch) {
     const Parameters *p = params;
-    if (p->skip > 2 || p->rows > 8192 || !p->channels || p->channels % 32 || p->width % 8 || p->width < 64 ||
+    if (p->operation > RELU_FFN || p->rows > 8192 || !p->channels || p->channels % 32 || p->width % 8 || p->width < 64 ||
         p->width > 4096 || p->channels > SIZE_MAX / 8192 / sizeof(float)) {
         return REDWOOD_ERROR;
     }
@@ -182,9 +184,16 @@ static RedwoodStatus requirements(const void *params, size_t *inputs, size_t *ou
     inputs[1] = p->channels * p->width * sizeof(float);
     inputs[2] = p->channels * sizeof(float);
     outputs[0] = p->rows * p->channels * sizeof(float);
-    inputs[3] = p->skip ? outputs[0] : inputs[0];
+    inputs[3] = p->operation ? outputs[0] : inputs[0];
     inputs[4] = inputs[2];
     *scratch = 0;
+    if (p->operation == RELU_FFN) {
+        if (p->width % 32 || p->channels > 4096) return REDWOOD_ERROR;
+        inputs[2] = inputs[1];
+        inputs[3] = inputs[4] = inputs[0];
+        *scratch = outputs[0];
+        outputs[0] = inputs[0];
+    }
     return REDWOOD_OK;
 }
 
@@ -200,7 +209,7 @@ VEC static RedwoodStatus project(void *opaque, size_t index, size_t worker) {
     size_t col = (index % (p->channels / nr)) * nr;
     size_t row = index / (p->channels / nr) * mb;
     size_t rows = p->rows - row < mb ? p->rows - row : mb;
-    const float *residual = p->skip ? t->residual + row * p->channels : NULL;
+    const float *residual = t->residual ? t->residual + row * p->channels : NULL;
     const float *x = t->input + row * p->width;
     float *out = t->output + row * p->channels;
     if (large) {
@@ -209,10 +218,18 @@ VEC static RedwoodStatus project(void *opaque, size_t index, size_t worker) {
     return products(t, x, t->weight, out, rows, p->channels, p->width, col, t->bias, residual, 32, 12, 384);
 }
 
+static RedwoodStatus run(Task *task) {
+    const Parameters *p = task->p;
+    bool large = wide(p);
+    size_t nr = large ? 48 : 32, mb = large ? 192 : 384;
+    size_t tiles = ((p->rows + mb - 1) / mb) * (p->channels / nr);
+    const RedwoodThreadPool *pool = task->context->thread_pool;
+    return pool->run(pool->context, tiles, project, task);
+}
+
 REDWOOD_KERNEL RedwoodStatus redwood_x86_linear_epilogue_avx512(void *const *outputs, const void *const *inputs,
                                                                 void *scratch, const void *parameters,
                                                                 const RedwoodKernelContext *context) {
-    (void)scratch;
     const Parameters *p = parameters;
     if (context->is_cancelled(context->cancellation_context)) {
         return REDWOOD_CANCELLED;
@@ -220,15 +237,22 @@ REDWOOD_KERNEL RedwoodStatus redwood_x86_linear_epilogue_avx512(void *const *out
     if (!p->rows) {
         return REDWOOD_OK;
     }
-    Task task = {p, context, inputs[0], inputs[1], inputs[2], inputs[3], inputs[4], outputs[0]};
-    bool large = wide(p);
-    size_t nr = large ? 48 : 32, mb = large ? 192 : 384;
-    size_t tiles = ((p->rows + mb - 1) / mb) * (p->channels / nr);
-    return context->thread_pool->run(context->thread_pool->context, tiles, project, &task);
+    if (p->operation == RELU_FFN) {
+        if (!scratch) return REDWOOD_ERROR;
+        Task up = {p, context, inputs[0], inputs[1], NULL, NULL, NULL, scratch};
+        RedwoodStatus status = run(&up);
+        if (status != REDWOOD_OK) return status;
+        Parameters back = {p->rows, p->channels, p->width, RESIDUAL};
+        Task down = {&back, context, scratch, inputs[2], NULL, inputs[3], NULL, outputs[0]};
+        return run(&down);
+    }
+    const float *residual = p->operation == ACTIVATION ? NULL : inputs[3];
+    Task task = {p, context, inputs[0], inputs[1], inputs[2], residual, inputs[4], outputs[0]};
+    return run(&task);
 }
 
 REDWOOD_KERNEL const char *redwood_x86_linear_epilogue_avx512_rdl(void) {
-    return "from redwood.rdl import Add, Gelu, Linear, Mul, Tensor\n"
+    return "from redwood.rdl import Add, Gelu, Linear, Matmul, Mul, Permute, Relu, Tensor\n"
            "from redwood.compiler.kernels.bindings import _contiguous_strides, _product\n"
            "\n"
            "def pattern(x: Tensor, weight: Tensor, bias: Tensor, *, approximate: str = 'none') -> tuple[Tensor, ...]:\n"
@@ -239,34 +263,47 @@ REDWOOD_KERNEL const char *redwood_x86_linear_epilogue_avx512_rdl(void) {
            "def skip(x: Tensor, weight: Tensor, bias: Tensor, residual: Tensor) -> tuple[Tensor, ...]:\n"
            "    return (Add(residual, Linear(x, weight, bias=bias)),)\n"
            "\n"
+           "def skip_bias_first(x: Tensor, weight: Tensor, bias: Tensor, residual: Tensor) -> tuple[Tensor, ...]:\n"
+           "    return (Add(residual, Add(bias, Matmul(x, Permute(weight, (1, 0))))),)\n"
+           "\n"
            "def scaled(x: Tensor, weight: Tensor, bias: Tensor, residual: Tensor, scale: Tensor) -> tuple[Tensor, ...]:\n"
            "    return (Add(residual, Mul(Linear(x, weight, bias=bias), scale)),)\n"
            "\n"
+           "def relu_ffn(x: Tensor, weight: Tensor, down: Tensor, residual: Tensor) -> tuple[Tensor, ...]:\n"
+           "    return (Add(residual, Linear(Relu(Linear(x, weight)), down)),)\n"
+           "\n"
            "physical_inputs = ('x', 'weight', 'bias', 'x', 'bias')\n"
            "pattern_variants = {skip: ('x', 'weight', 'bias', 'residual', 'bias'),\n"
-           "                    scaled: ('x', 'weight', 'bias', 'residual', 'scale')}\n"
+           "                    skip_bias_first: ('x', 'weight', 'bias', 'residual', 'bias'),\n"
+           "                    scaled: ('x', 'weight', 'bias', 'residual', 'scale'),\n"
+           "                    relu_ffn: ('x', 'weight', 'down', 'residual', 'x')}\n"
            "\n"
            "def bind(c):\n"
-           "    x, w, b = (c.inputs[k] for k in ('x', 'weight', 'bias'))\n"
+           "    x, w = c.inputs['x'], c.inputs['weight']\n"
            "    y = c.outputs[0]\n"
            "    if c.attrs.get('approximate', 'none') != 'none':\n"
            "        raise ValueError('requires erf GELU')\n"
            "    for t in (*c.inputs.values(), y):\n"
            "        if t.dtype != 'fp32' or (t.strides or _contiguous_strides(t.shape)) != _contiguous_strides(t.shape):\n"
            "            raise ValueError('requires contiguous FP32')\n"
-           "    if len(w.shape) != 2 or not x.shape or w.shape[1] != x.shape[-1] or w.shape[:1] != b.shape:\n"
+           "    if len(w.shape) != 2 or not x.shape or w.shape[1] != x.shape[-1]:\n"
            "        raise ValueError('invalid projection')\n"
            "    residual = c.inputs.get('residual')\n"
-           "    if y.shape != (*x.shape[:-1], *b.shape) or (residual is not None and residual.shape != y.shape):\n"
-           "        raise ValueError('requires matching skip and projection shapes')\n"
            "    rows = _product(x.shape[:-1])\n"
            "    n, k = (d.value for d in w.shape)\n"
            "    if not n or n < 64 or not k or n % 32 or k % 8 or not 32 <= (rows.maximum or 0) <= 8192 or not 64 <= k <= 4096:\n"
            "        raise ValueError('requires an aligned projection')\n"
+           "    if 'down' in c.inputs:\n"
+           "        if k % 32 or n > 4096 or c.inputs['down'].shape != w.shape[::-1] or x.shape != residual.shape or y.shape != x.shape:\n"
+           "            raise ValueError('requires matched hidden, residual and output dimensions')\n"
+           "        return dict(rows=rows, width=k, channels=n, operation=3)\n"
+           "    b = c.inputs['bias']\n"
+           "    if w.shape[:1] != b.shape or y.shape != (*x.shape[:-1], *b.shape) or (residual is not None and residual.shape != y.shape):\n"
+           "        raise ValueError('requires matching bias, skip and projection shapes')\n"
            "    if 'scale' in c.inputs and c.inputs['scale'].shape != b.shape:\n"
            "        raise ValueError('requires channel scales')\n"
            "    op = 2 if 'scale' in c.inputs else int(residual is not None)\n"
-           "    return dict(rows=rows, width=k, channels=n, skip=op)\n";
+           "    return dict(rows=rows, width=k, channels=n, operation=op)\n";
 }
 
 REDWOOD_KERNEL const RedwoodParameterSchema *redwood_x86_linear_epilogue_avx512_parameters(void) {
@@ -274,11 +311,11 @@ REDWOOD_KERNEL const RedwoodParameterSchema *redwood_x86_linear_epilogue_avx512_
         {"rows", "size_t", offsetof(Parameters, rows), NULL},
         {"width", "size_t", offsetof(Parameters, width), NULL},
         {"channels", "size_t", offsetof(Parameters, channels), NULL},
-        {"skip", "uint32_t", offsetof(Parameters, skip), NULL},
+        {"operation", "uint32_t", offsetof(Parameters, operation), NULL},
     };
     static const size_t inputs[] = {4, 4, 4, 4, 4}, outputs[] = {4};
     static const RedwoodParameterSchema schema = {
-        sizeof(Parameters), REDWOOD_ALIGNOF(Parameters), 4, fields, 5, 1, requirements, NULL, inputs, outputs, 1};
+        sizeof(Parameters), REDWOOD_ALIGNOF(Parameters), 4, fields, 5, 1, requirements, NULL, inputs, outputs, REDWOOD_ALIGNOF(float)};
     return &schema;
 }
 

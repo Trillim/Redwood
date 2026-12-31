@@ -7,6 +7,7 @@ _Static_assert(BLOCK_M % MR == 0 && BLOCK_N % NR == 0 && BLOCK_K % 16 == 0, "inv
 
 typedef struct {
     size_t rows, columns, width;
+    uint32_t biased, transposed;
 } Parameters;
 
 typedef struct {
@@ -17,7 +18,7 @@ typedef struct {
 typedef struct {
     const Parameters *p;
     const RedwoodKernelContext *context;
-    const uint16_t *x, *weight;
+    const uint16_t *x, *weight, *bias;
     uint16_t *output;
     Workspace *scratch;
     size_t lanes;
@@ -29,16 +30,17 @@ static size_t lanes(size_t columns) {
 
 static RedwoodStatus requirements(const void *parameters, size_t *inputs, size_t *outputs, size_t *scratch) {
     const Parameters *p = parameters;
-    inputs[0] = inputs[1] = outputs[0] = *scratch = 0;
+    inputs[0] = inputs[1] = inputs[2] = outputs[0] = *scratch = 0;
     if (!p->rows || !p->columns) return REDWOOD_OK;
-    if (!p->width || p->width % 16 || p->columns % NR ||
+    if (p->biased > 1 || p->transposed > 1 || !p->width || p->width % 16 || p->columns % NR ||
         p->rows > SIZE_MAX / p->columns / sizeof(uint16_t) ||
         p->rows > SIZE_MAX / p->width / sizeof(uint16_t) ||
         p->columns > SIZE_MAX / p->width / sizeof(uint16_t)) return REDWOOD_ERROR;
     inputs[0] = p->rows * p->width * sizeof(uint16_t);
     inputs[1] = p->columns * p->width * sizeof(uint16_t);
+    inputs[2] = p->biased ? p->columns * sizeof(uint16_t) : inputs[0];
     outputs[0] = p->rows * p->columns * sizeof(uint16_t);
-    if (p->rows > 4) *scratch = lanes(p->columns) * sizeof(Workspace);
+    if (p->rows > 4 || p->transposed) *scratch = lanes(p->columns) * sizeof(Workspace);
     return REDWOOD_OK;
 }
 
@@ -85,6 +87,28 @@ DOT static inline void pack(const uint16_t *src, size_t stride, uint16_t *dst, s
     }
 }
 
+// Interleave adjacent input channels directly when rows are the innermost axis.
+DOT static void pack_transposed(const uint16_t *x, size_t stride, uint16_t *dst, size_t rows, size_t k) {
+    for (size_t i = 0; i < rows; i += MR) {
+        size_t active = rows - i < MR ? rows - i : MR;
+        for (size_t j = 0; j < k; j += 2) {
+            const uint16_t *a = x + j * stride + i;
+            const uint16_t *b = a + stride;
+            uint16_t *pairs = dst + i * k + j * MR;
+            if (active == MR) {
+                __m128i u = _mm_loadu_si128((const __m128i *)a), v = _mm_loadu_si128((const __m128i *)b);
+                _mm_storeu_si128((__m128i *)pairs, _mm_unpacklo_epi16(u, v));
+                _mm_storeu_si128((__m128i *)(pairs + 8), _mm_unpackhi_epi16(u, v));
+            } else {
+                for (size_t r = 0; r < MR; ++r) {
+                    pairs[2 * r] = r < active ? a[r] : 0;
+                    pairs[2 * r + 1] = r < active ? b[r] : 0;
+                }
+            }
+        }
+    }
+}
+
 DOT static inline __attribute__((always_inline)) void product(
     const uint16_t *a, const uint16_t *b, float *c, size_t k, size_t n, bool first
 ) {
@@ -112,32 +136,33 @@ DOT static inline __attribute__((always_inline)) void product(
     }
 }
 
-// A short dynamic prefill can contain a single token. Stream weights directly in that case.
+// A single activation load serves eight independent weight streams.
 DOT static RedwoodStatus direct(const Task *t, size_t first, size_t end) {
     const Parameters *p = t->p;
     for (size_t row = 0; row < p->rows; ++row) {
         const uint16_t *x = t->x + row * p->width;
-        for (size_t col = first; col < end; ++col) {
+        for (size_t col = first; col < end; col += 8) {
             const uint16_t *w = t->weight + col * p->width;
-            __m512 sums[2] = {0};
+            __m512 sums[8] = {0};
             size_t k = 0;
-            for (; k + 64 <= p->width; k += 64) {
-                if (!(k % 16384) && t->context->is_cancelled(t->context->cancellation_context)) return REDWOOD_CANCELLED;
-                for (size_t i = 0; i < 2; ++i) {
-                    size_t index = k + 32 * i;
-                    __m512bh a = (__m512bh)_mm512_loadu_si512(x + index);
-                    __m512bh b = (__m512bh)_mm512_loadu_si512(w + index);
+            for (; k + 32 <= p->width; k += 32) {
+                if (!(k % 4096) && t->context->is_cancelled(t->context->cancellation_context)) return REDWOOD_CANCELLED;
+                __m512bh a = (__m512bh)_mm512_loadu_si512(x + k);
+                for (size_t i = 0; i < 8; ++i) {
+                    __m512bh b = (__m512bh)_mm512_loadu_si512(w + p->width * i + k);
                     sums[i] = _mm512_dpbf16_ps(sums[i], a, b);
                 }
             }
-            for (; k < p->width; k += 32) {
-                __mmask16 mask = p->width - k < 32 ? 0xff : 0xffff;
-                __m512bh a = (__m512bh)_mm512_maskz_loadu_epi32(mask, x + k);
-                __m512bh b = (__m512bh)_mm512_maskz_loadu_epi32(mask, w + k);
-                sums[0] = _mm512_dpbf16_ps(sums[0], a, b);
+            for (size_t i = 0; i < 8; ++i) {
+                if (k != p->width) {
+                    __m512bh a = (__m512bh)_mm512_maskz_loadu_epi32(0xff, x + k);
+                    __m512bh b = (__m512bh)_mm512_maskz_loadu_epi32(0xff, w + p->width * i + k);
+                    sums[i] = _mm512_dpbf16_ps(sums[i], a, b);
+                }
+                float value = _mm512_reduce_add_ps(sums[i]);
+                if (t->bias) value += redwood_bf16(t->bias[col + i]);
+                t->output[row * p->columns + col + i] = redwood_to_bf16(value);
             }
-            __m512 sum = _mm512_add_ps(sums[0], sums[1]);
-            t->output[row * p->columns + col] = redwood_to_bf16(_mm512_reduce_add_ps(sum));
         }
     }
     return REDWOOD_OK;
@@ -150,7 +175,7 @@ DOT static RedwoodStatus prefill(void *opaque, size_t lane, size_t worker) {
     const RedwoodKernelContext *ctx = t->context;
     size_t first = p->columns / NR * lane / t->lanes * NR;
     size_t end = p->columns / NR * (lane + 1) / t->lanes * NR;
-    if (p->rows <= 4) return direct(t, first, end);
+    if (p->rows <= 4 && !p->transposed) return direct(t, first, end);
     Workspace *ws = t->scratch + lane;
     for (size_t row = 0; row < p->rows; row += BLOCK_M) {
         size_t m = p->rows - row < BLOCK_M ? p->rows - row : BLOCK_M;
@@ -159,7 +184,11 @@ DOT static RedwoodStatus prefill(void *opaque, size_t lane, size_t worker) {
             for (size_t d = 0; d < p->width; d += BLOCK_K) {
                 if (ctx->is_cancelled(ctx->cancellation_context)) return REDWOOD_CANCELLED;
                 size_t k = p->width - d < BLOCK_K ? p->width - d : BLOCK_K;
-                pack(t->x + row * p->width + d, p->width, ws->a, m, k, MR);
+                if (p->transposed) {
+                    pack_transposed(t->x + row + d * p->rows, p->rows, ws->a, m, k);
+                } else {
+                    pack(t->x + row * p->width + d, p->width, ws->a, m, k, MR);
+                }
                 pack(t->weight + col * p->width + d, p->width, ws->b, n, k, NR);
                 for (size_t j = 0; j < n; j += NR) {
                     if (ctx->is_cancelled(ctx->cancellation_context)) return REDWOOD_CANCELLED;
@@ -170,7 +199,11 @@ DOT static RedwoodStatus prefill(void *opaque, size_t lane, size_t worker) {
             }
             for (size_t i = 0; i < m; ++i) {
                 uint16_t *out = t->output + (row + i) * p->columns + col;
-                for (size_t j = 0; j < n; ++j) out[j] = redwood_to_bf16(ws->sums[i * n + j]);
+                for (size_t j = 0; j < n; ++j) {
+                    float value = ws->sums[i * n + j];
+                    if (t->bias) value += redwood_bf16(t->bias[col + j]);
+                    out[j] = redwood_to_bf16(value);
+                }
             }
         }
     }
@@ -183,16 +216,21 @@ REDWOOD_KERNEL RedwoodStatus redwood_x86_linear_bf16_avx512_bf16(
 ) {
     if (context->is_cancelled(context->cancellation_context)) return REDWOOD_CANCELLED;
     const Parameters *p = parameters;
-    size_t sizes[2], bytes, workspace;
+    size_t sizes[3], bytes, workspace;
     RedwoodStatus status = requirements(p, sizes, &bytes, &workspace);
     if (status != REDWOOD_OK || !bytes) return status;
     if (workspace && !scratch) return REDWOOD_ERROR;
     const RedwoodThreadPool *pool = context->thread_pool;
     size_t count = lanes(p->columns);
     size_t workers = pool->worker_count;
-    // A few tasks per worker let faster cores pick up unfinished columns.
-    if (workers && workers <= (count - 1) / 4) count = workers * 4;
-    Task task = {p, context, inputs[0], inputs[1], outputs[0], scratch, count};
+    // Avoid repacking activation panels for many narrow column slices.
+    if (!workers) return REDWOOD_ERROR;
+    if (p->rows > 4 && workers < count) {
+        size_t blocks = 1 + (p->columns - 1) / BLOCK_N;
+        size_t waves = 1 + (blocks - 1) / workers;
+        if (waves <= count / workers) count = waves * workers;
+    }
+    Task task = {p, context, inputs[0], inputs[1], p->biased ? inputs[2] : NULL, outputs[0], scratch, count};
     return pool->run(pool->context, count, prefill, &task);
 }
 
@@ -201,22 +239,37 @@ REDWOOD_KERNEL const char *redwood_x86_linear_bf16_avx512_bf16_rdl(void) {
            "from redwood.compiler.kernels.bindings import _linear, _contiguous_strides, _storage_shape\n"
            "def pattern(x: Tensor, weight: Tensor) -> tuple[Tensor, ...]:\n"
            "    return (Linear(x, weight),)\n"
+           "def biased(x: Tensor, weight: Tensor, bias: Tensor) -> tuple[Tensor, ...]:\n"
+           "    return (Linear(x, weight, bias=bias),)\n"
+           "physical_inputs = ('x', 'weight', 'x')\n"
+           "pattern_variants = {biased: ('x', 'weight', 'bias')}\n"
            "def bind(context):\n"
            "    x, w, y = context.inputs['x'], context.inputs['weight'], context.outputs[0]\n"
            "    if any(t.dtype != 'bf16' for t in (x, w, y)):\n"
            "        raise ValueError('requires BF16 activations, weights and output')\n"
            "    if y.strides and y.strides != _contiguous_strides(y.shape):\n"
            "        raise ValueError('requires contiguous output')\n"
-           "    for t in (x, w):\n"
-           "        if (t.strides or _contiguous_strides(t.shape)) != _contiguous_strides(t.shape) or _storage_shape(t) != t.shape:\n"
-           "            raise ValueError('requires contiguous complete operands')\n"
+           "    if (w.strides or _contiguous_strides(w.shape)) != _contiguous_strides(w.shape) or _storage_shape(w) != w.shape:\n"
+           "        raise ValueError('requires contiguous complete weights')\n"
+           "    strides = x.strides or _contiguous_strides(x.shape)\n"
+           "    transposed = strides != _contiguous_strides(x.shape)\n"
+           "    if transposed and (len(strides) != 2 or strides[0].value != 1 or strides[1] != x.shape[0]):\n"
+           "        raise ValueError('requires complete matrix rows or columns')\n"
+           "    if _storage_shape(x) != (x.shape[::-1] if transposed else x.shape):\n"
+           "        raise ValueError('requires a complete input matrix')\n"
+           "    bias = context.inputs.get('bias')\n"
+           "    if bias is not None and (bias.dtype != 'bf16' or bias.shape != w.shape[:1] or\n"
+           "                             bias.strides and bias.strides != _contiguous_strides(bias.shape)):\n"
+           "        raise ValueError('requires a contiguous BF16 channel bias')\n"
+           "    if len(w.shape) != 2 or len(x.shape) != 2 or x.shape[1] != w.shape[1] or y.shape != (x.shape[0], w.shape[0]):\n"
+           "        raise ValueError('requires matching matrices')\n"
            "    n, k = (dim.value for dim in w.shape)\n"
-           "    if len(x.shape) != 2 or (x.maximum_shape[0] or 0) < 32 or n is None or k is None:\n"
-           "        raise ValueError('requires prefill and fixed weights')\n"
+           "    if n is None or k is None or (4 < (x.maximum_shape[0] or 0) < 32):\n"
+           "        raise ValueError('requires short vectors or a prefill matrix with fixed weights')\n"
            "    if n < 128 or n % 32 or k < 128 or k % 16:\n"
            "        raise ValueError('requires aligned projections')\n"
            "    p = _linear(context)\n"
-           "    return dict(rows=p['m'], columns=p['n'], width=p['k'])\n";
+           "    return dict(rows=p['m'], columns=p['n'], width=p['k'], biased=int(bias is not None), transposed=int(transposed))\n";
 }
 
 REDWOOD_KERNEL const RedwoodParameterSchema *redwood_x86_linear_bf16_avx512_bf16_parameters(void) {
@@ -224,11 +277,13 @@ REDWOOD_KERNEL const RedwoodParameterSchema *redwood_x86_linear_bf16_avx512_bf16
         {"rows", "size_t", offsetof(Parameters, rows), NULL},
         {"columns", "size_t", offsetof(Parameters, columns), NULL},
         {"width", "size_t", offsetof(Parameters, width), NULL},
+        {"biased", "uint32_t", offsetof(Parameters, biased), NULL},
+        {"transposed", "uint32_t", offsetof(Parameters, transposed), NULL},
     };
-    static const size_t inputs[] = {REDWOOD_ALIGNOF(uint16_t), REDWOOD_ALIGNOF(uint16_t)};
+    static const size_t inputs[] = {2, 2, 2};
     static const size_t outputs[] = {REDWOOD_ALIGNOF(uint16_t)};
     static const RedwoodParameterSchema schema = {
-        sizeof(Parameters), REDWOOD_ALIGNOF(Parameters), 3, fields, 2, 1,
+        sizeof(Parameters), REDWOOD_ALIGNOF(Parameters), 5, fields, 3, 1,
         requirements, NULL, inputs, outputs, REDWOOD_ALIGNOF(Workspace)
     };
     return &schema;
