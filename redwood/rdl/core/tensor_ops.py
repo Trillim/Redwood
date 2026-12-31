@@ -70,6 +70,8 @@ def Output(x: Tensor, *, name: str) -> None:
 def Constant(
     value: _Scalar | NDArray[np.generic] | Weight, *, dtype: DType | None = None
 ) -> Tensor:
+    if isinstance(value, Weight) and value.raw and dtype is not None:
+        raise ValueError("raw weights cannot request dtype conversion")
     if isinstance(value, np.ndarray):
         if value.dtype.kind not in "biuf":
             raise ValueError("constant arrays must contain booleans, integers or reals")

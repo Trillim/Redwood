@@ -20,6 +20,7 @@ RDL is not only used to describe model architectures, but also to specify the co
 - Custom computations use core operators and optionally `@Construct` so the composition remains available for lowering and kernel matching
 - Derive weight references from the model checkpoint variables; the references must match the layer names in the safetensors files
 - Use `W["tensor.name"]` to use `tensor.name`'s weights as is, or `Weight(f"{W.root}.tensor.name", dtype=...)` for explicit storage dtypes
+- For custom quantization, use `Weight(f"{W.root}.codes", raw=True)` for packed tensors and express decoding in RDL. Do not request a dtype conversion on raw words.
 - Keep logical shapes, explicit casts and quantization semantics accurate
 - Declare inputs/outputs in the outer graph
 - Bound dynamic dimensions and scalar controls; only fixed cache capacities are supported

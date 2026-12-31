@@ -40,6 +40,37 @@ quantized = Cast(x, "row_int8")
 
 `Cast` converts logical values. Quantizing can lose information.
 
+## Custom quantization
+
+Use `Weight(..., raw=True)` to describe your own packing in RDL without changing Redwood. Each reference names one stored tensor. You can use a custom representation in one layer and request a built-in dtype in another.
+
+For example, suppose each byte stores two unsigned four-bit codes, low nibble first. This layer has four input features. The checkpoint provides `codes` as a `uint8` matrix of shape `[rows, 2]` and one multiplier per row in `gain` of shape `[rows, 1]`.
+
+```python
+from redwood.rdl import *
+
+W = Model("checkpoint")
+with Graph() as graph:
+    codes = Constant(Weight(f"{W.root}.codes", raw=True))
+    scale = Constant(W["gain"])
+    pairs = Stack((Mod(codes, 16), FloorDiv(codes, 16)), axis=2, rank=2)
+    values = Reshape(Cast(pairs, "fp32"), (Dim(codes, 0), -1))
+    weights = Mul(values, Cast(scale, "fp32"))
+    x = Input(name="x", shape=(1, 4), dtype="fp32")
+    Output(Matmul(x, Permute(weights, (1, 0))), name="y")
+```
+
+The compiler can use separate kernels for decoding and multiplication when a cover exists. A [custom kernel](kernels.md) can match the entire computation and read packed codes directly, avoiding the expanded matrix. Installing the kernel requires no change to the model RDL.
+
+### What raw weights preserve
+
+- Ordinary tensors retain their stored shape and scalar type. For example, packed `uint32` words stay `uint32`. E4M3 tensors expose the individual codes as `uint8`.
+- For supported block-quantized GGUF tensors, the last dimension counts bytes per packed row, including the block metadata. The model must interpret the block layout and byte order.
+- The compiler still reads PyTorch views in logical element order and normalizes the byte order of ordinary scalar tensors.
+- The checkpoint reader must recognize the container and the underlying storage types. Unknown quantization metadata can be bypassed. An unknown physical tensor type still requires a reader or external repacking.
+
+Use `raw=True` consistently for every reference to the same tensor, including aliases. Omit `dtype` on both `Weight` and `Constant`. Use RDL operations to interpret the stored bits before casting the decoded values. A cast on a packed word converts the integer itself.
+
 ## Promotion and accumulation
 
 The compiler resolves operation dtypes and inserts required conversions. Common cases include:

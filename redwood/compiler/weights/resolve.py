@@ -8,6 +8,7 @@ from typing import cast
 
 import numpy as np
 from numpy.typing import NDArray
+from pydantic import ValidationError
 
 from ...rdl.core.core_dataclasses import Shape
 from ...rdl.core.core_pydantic_models import Weight, _ConstantArgs
@@ -76,9 +77,9 @@ def _canonical_name(checkpoint: _Checkpoint, name: str) -> str:
 
 
 def _entry(
-    checkpoint: _Checkpoint, name: str, config: _CheckpointConfig
+    checkpoint: _Checkpoint, name: str, config: _CheckpointConfig, *, raw: bool = False
 ) -> _WeightEntry:
-    if checkpoint.gguf:
+    if checkpoint.gguf and not raw:
         source = checkpoint.tensors.get(name)
         if source is None:
             raise ValueError(f"checkpoint {checkpoint.name!r} has no tensor {name!r}")
@@ -101,6 +102,8 @@ def _entry(
     aliases = tuple(f"{checkpoint.name}.{alias}" for alias in alias_names)
     source = checkpoint.tensors.get(canonical)
     if source is None:
+        if raw:
+            raise ValueError(f"no stored tensor for raw weight {name!r}")
         stem = canonical.removesuffix(".weight")
         blocks = checkpoint.tensors.get(stem + "_blocks")
         scales = checkpoint.tensors.get(stem + "_scales")
@@ -133,6 +136,26 @@ def _entry(
         other.shape != source.shape or other.dtype != source.dtype for other in tied
     ):
         raise ValueError(f"tied checkpoint tensors disagree in shape or dtype: {name}")
+
+    if raw:
+        shape = source.shape
+        dtype = _LOGICAL_DTYPES[source.dtype]
+        if source.dtype == "F8_E4M3":
+            dtype = "uint8"
+        elif source.dtype not in _SOURCE_DTYPES:
+            # GGUF records logical columns. Expose each packed row in bytes.
+            group, width = _GGUF_BLOCKS[source.dtype]
+            shape = (*shape[:-1], shape[-1] // group * width)
+            dtype = "uint8"
+        return _WeightEntry(
+            f"{checkpoint.name}.{canonical}",
+            shape,
+            dtype,
+            source,
+            "raw",
+            aliases=aliases,
+            tied_sources=tied,
+        )
 
     def tied_components(
         *components: _WeightSource, strip_weight: bool = False
@@ -281,6 +304,7 @@ def _resolve_weights(
     index = _WeightIndex()
     identities: dict[str, _WeightEntry] = {}
     configurations: dict[str, _CheckpointConfig] = {}
+    custom_quantization: set[str] = set()
     for _, operator in _walk(graph._region):
         args = operator.args
         if not isinstance(args, _ConstantArgs) or not isinstance(args.value, Weight):
@@ -292,7 +316,23 @@ def _resolve_weights(
             if location is None:
                 raise ValueError(f"missing checkpoint binding: {weight._model_name}")
             checkpoint = _load_checkpoint(weight._model_name, location)
-            config = _CheckpointConfig.model_validate(checkpoint.config)
+            try:
+                config = _CheckpointConfig.model_validate(checkpoint.config)
+            except ValidationError as error:
+                # Unknown packing metadata must not block ordinary floating layers.
+                invalid = {e["loc"][0] for e in error.errors() if e["loc"]}
+                if not invalid <= {"quantization", "quantization_config"} or not any(
+                    isinstance(op.args, _ConstantArgs)
+                    and isinstance(op.args.value, Weight)
+                    and op.args.value._model_name == checkpoint.name
+                    and op.args.value.raw
+                    for _, op in _walk(graph._region)
+                ):
+                    raise
+                config = _CheckpointConfig.model_validate(
+                    {k: v for k, v in checkpoint.config.items() if k not in invalid}
+                )
+                custom_quantization.add(checkpoint.name)
             configurations[weight._model_name] = config
             checkpoint.aliases = {
                 key: value
@@ -318,9 +358,24 @@ def _resolve_weights(
                             break
             index.checkpoints[weight._model_name] = checkpoint
         source = _entry(
-            checkpoint, weight._tensor_name, configurations[weight._model_name]
+            checkpoint,
+            weight._tensor_name,
+            configurations[weight._model_name],
+            raw=weight.raw,
         )
+        if (
+            checkpoint.name in custom_quantization
+            and source.method == "native"
+            and source.source.dtype not in ("F16", "BF16", "F32")
+        ):
+            raise ValueError(
+                f"unknown checkpoint quantization requires raw=True for {weight.root}"
+            )
         source = identities.setdefault(source.identity, source)
+        if (source.method == "raw") != weight.raw:
+            raise ValueError(
+                f"cannot mix raw and resolved references to {source.identity}"
+            )
         if weight.shape is not None and (
             len(weight.shape.dimensions) != len(source.shape)
             or any(
@@ -550,7 +605,11 @@ def _mlx_ternary(
 
 
 def _raw_chunks(source: _WeightSource, offset: int = 0) -> Iterator[tuple[int, bytes]]:
-    width = np.dtype(_SOURCE_DTYPES[source.dtype]).itemsize if source.big_endian else 1
+    width = (
+        np.dtype(_SOURCE_DTYPES.get(source.dtype, "u1")).itemsize
+        if source.big_endian
+        else 1
+    )
     for first, count in _chunks(source.size // width, width):
         start = first * width
         raw = _read_bytes(source, start, count * width)
@@ -653,6 +712,13 @@ def _encoded_chunks(
     scales: dict[str, tuple[np.float32, np.float32]],
     packing: str = "canonical",
 ) -> Iterator[tuple[int, bytes]]:
+    if entry.method == "raw":
+        if target != entry.dtype or packing != "canonical":
+            raise ValueError(
+                f"raw weights cannot be converted or repacked: {entry.identity}"
+            )
+        yield from _raw_chunks(entry.source)
+        return
     scale = None
     if entry.method in ("bitnet_absmean", "bitnet_packed"):
         if entry.identity not in scales:

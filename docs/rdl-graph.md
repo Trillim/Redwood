@@ -29,7 +29,7 @@ low_precision = Weight(f"{W.root}.projection.weight", dtype="bf16")
 
 `Model(name)` declares a checkpoint namespace. Names contain only letters. `W["tensor.name"]` references a tensor in that checkpoint; `W.root` gives the namespace string. The first segment of a full weight reference identifies the checkpoint, and the remaining text identifies its tensor.
 
-An omitted weight dtype uses source-resolution information. An explicit dtype requests that logical representation during compilation. Shape comes from the resolved tensor.
+An omitted weight dtype uses source-resolution information. An explicit dtype requests that logical representation during compilation. Shape comes from the resolved tensor. Use [raw weights](rdl-dtypes.md#custom-quantization) to interpret packed codes yourself.
 
 A model with several parts or adapters can declare several bindings:
 
