@@ -290,12 +290,12 @@ REDWOOD_KERNEL RedwoodStatus redwood_metal_linear_bf16(
         if (p->n < 16384 && p->k >= 2048) {
             width = p->k >= 8192 ? 256 : 128;
             if (p->m == 1 && p->k >= 4096 && (p->b_dtype == REDWOOD_BF16 || p->n <= 256)) {
-                width = 512;
+                width = p->n >= 2048 ? 128 : 512;
             }
         }
         const RedwoodMetalGrid grid = {{p->n * width, p->m, 1}, {width == 32 ? 128 : width, 1, 1}};
         const char *name = width == 32 ? "project_vector" : "project_split";
-        if (width == 512 && p->a_dtype == REDWOOD_BF16 && p->b_dtype == REDWOOD_BF16 &&
+        if (width >= 128 && p->m == 1 && p->a_dtype == REDWOOD_BF16 && p->b_dtype == REDWOOD_BF16 &&
             p->b_col_stride == p->k && p->k % 4 == 0 && p->n * p->k <= UINT32_MAX &&
             (((uintptr_t)inputs[0] | (uintptr_t)inputs[1]) & 15) == 0) {
             name = "compact_split";
@@ -327,7 +327,9 @@ REDWOOD_KERNEL const char *redwood_metal_linear_bf16_rdl(void) {
            "    return (Linear(x, weight),)\n"
            "def promoted(x: Tensor, weight: Tensor) -> tuple[Tensor, ...]:\n"
            "    return (Linear(Cast(x, 'fp32'), weight),)\n"
-           "pattern_variants = {promoted: ('x', 'weight')}\n"
+           "def half_output(x: Tensor, weight: Tensor) -> tuple[Tensor, ...]:\n"
+           "    return (Cast(Linear(Cast(x, 'fp32'), weight), 'fp16'),)\n"
+           "pattern_variants = {promoted: ('x', 'weight'), half_output: ('x', 'weight')}\n"
            "def bind(context):\n"
            "    for tensor in (*context.inputs.values(), *context.outputs):\n"
            "        if tensor.dtype not in ('bf16', 'fp16', 'fp32'):\n"
