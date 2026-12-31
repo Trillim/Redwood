@@ -22,6 +22,8 @@ Supply exactly one of `text` and a nonempty `messages` list. Messages contain `r
 | Option | Default | Meaning |
 | --- | --- | --- |
 | `chat` | `true` | Apply the tokenizer's chat template when available |
+| `enable_thinking` | template default | Pass a boolean to chat templates that support switching reasoning mode |
+| `assistant_prefix` | empty | Continue the template's generation prompt with a fixed string, such as a reply channel header. This string counts toward the input length and is excluded from the generated response. |
 | `include_reset` | `true` | Emit the scalar `reset` input. Set to `false` for graphs without that input. |
 | `max_gen_tokens` | omitted | Emit a scalar int64 `max_gen_tokens` input with this positive default. |
 | `vision` | `false` | Add text-only empty vision inputs for the supplied Qwen programs |
@@ -123,7 +125,7 @@ Import these from `redwood.processing.utils`:
 
 | Function | Result |
 | --- | --- |
-| `tokenize(text, assets=..., chat=True, enable_thinking=None)` | Rank-one int32 token array |
+| `tokenize(text, assets=..., chat=True, enable_thinking=None, assistant_prefix="")` | Rank-one int32 token array |
 | `decode_tokens(tokens, assets=..., skip_special_tokens=True)` | Decoded string |
 | `load_audio(value, sample_rate=16000)` | Mono float32 `Audio` at the requested rate |
 | `log_mel(audio, mel_bins=128, n_fft=512, window_length=400, hop_length=160, preemphasis=0.97)` | Normalized `[mel_bins,frames]` features |

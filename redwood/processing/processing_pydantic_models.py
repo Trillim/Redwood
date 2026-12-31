@@ -70,7 +70,18 @@ class _ProcessingSpec(BaseModel):
             raise ValueError("processing requires feature-extractor assets")
         allowed: set[str] = set()
         if self.pre == "text":
-            allowed.update(("chat", "vision", "max_gen_tokens", "include_reset"))
+            allowed.update(
+                (
+                    "chat",
+                    "vision",
+                    "max_gen_tokens",
+                    "include_reset",
+                    "enable_thinking",
+                    "assistant_prefix",
+                )
+            )
+            if not isinstance(self.options.get("assistant_prefix", ""), str):
+                raise ValueError("assistant_prefix must be text")
             if "max_gen_tokens" in self.options:
                 _GENERATION_LIMIT.validate_python(self.options["max_gen_tokens"])
         if self.pre == "whisper":
@@ -86,7 +97,13 @@ class _ProcessingSpec(BaseModel):
             raise ValueError(
                 f"unsupported processing options: {sorted(set(self.options) - allowed)}"
             )
-        for name in ("chat", "vision", "include_reset", "skip_special_tokens"):
+        for name in (
+            "chat",
+            "vision",
+            "include_reset",
+            "skip_special_tokens",
+            "enable_thinking",
+        ):
             if name in self.options and not isinstance(self.options[name], bool):
                 raise ValueError(f"{name} must be boolean")
         return self

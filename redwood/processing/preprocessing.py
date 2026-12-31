@@ -55,7 +55,11 @@ def text(
         else [message.model_dump() for message in request.messages or []]
     )
     tokens = tokenize(
-        content, assets=assets["tokenizer"], chat=options.get("chat", True) is True
+        content,
+        assets=assets["tokenizer"],
+        chat=options.get("chat", True) is True,
+        enable_thinking=cast(bool | None, options.get("enable_thinking")),
+        assistant_prefix=cast(str, options.get("assistant_prefix", "")),
     )
     inputs: dict[str, NDArray[np.generic]] = {"tokens": tokens}
     if options.get("include_reset", True) is True:

@@ -84,12 +84,15 @@ def tokenize(
     assets: str | Path,
     chat: bool = True,
     enable_thinking: bool | None = None,
+    assistant_prefix: str = "",
 ) -> NDArray[np.int32]:
     """Tokenize locally bundled assets, applying their chat template when requested."""
     directory = Path(assets).resolve()
     if _sentencepiece_only(directory):
         from sentencepiece import SentencePieceProcessor
 
+        if assistant_prefix:
+            raise ValueError("assistant_prefix requires a chat template")
         if not isinstance(text, str):
             raise ValueError("this SentencePiece tokenizer accepts plain text")
         tokenizer = cast(SentencePieceProcessor, _sentencepiece(directory))
@@ -111,7 +114,11 @@ def tokenize(
                 enable_thinking=enable_thinking,
                 return_dict=False,
             )
+        if assistant_prefix:
+            ids.extend(tokenizer_hf.encode(assistant_prefix, add_special_tokens=False))
     else:
+        if assistant_prefix:
+            raise ValueError("assistant_prefix requires a chat template")
         if not isinstance(text, str):
             raise ValueError("messages require a tokenizer with a chat template")
         ids = tokenizer_hf.encode(text, add_special_tokens=True)
