@@ -136,9 +136,20 @@ class _ModelRequest(BaseModel):
     timing_only: bool
     profile_steps: tuple[int, ...] | None
     save_outputs: Path | None
+    plan: FilePath | None = None
+    split_generation: str | None = Field(default=None, min_length=1)
 
     @model_validator(mode="after")
     def _indices(self) -> Self:
+        if self.timing_only and (self.plan or self.split_generation):
+            raise ValueError("--plan and --split-generation require profiling")
+        if self.split_generation:
+            if not self.stream:
+                raise ValueError("--split-generation requires --stream")
+            if self.profile_steps is not None and len(self.profile_steps) != 1:
+                raise ValueError("--split-generation profiles one step")
+            if self.profile_steps is None:
+                self.profile_steps = (len(self.inputs) - 1,)
         if self.token_axis and self.token_input is None:
             raise ValueError("--token-axis requires --token-input")
         if self.profile_steps is not None and any(
@@ -173,3 +184,8 @@ class _RunStats(BaseModel):
     first_sample_ns: int | None = None
     decode_ns: int | None = None
     native_by_kernel: dict[str, tuple[int, int]] = Field(default_factory=dict)
+
+
+class _SiteMap(BaseModel):
+    program_id: str
+    call_constructs: list[str]

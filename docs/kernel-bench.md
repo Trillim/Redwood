@@ -60,6 +60,29 @@ Use zero-padded filenames so the shell passes requests in order. `--timing-only`
 * `native_savings_pct_at_2x` estimates the percentage of profiled native time saved if just that kernel took half as long. A kernel with a 30% share would save 15% of native time. The estimate excludes time outside kernels. Use the unprofiled step time to measure end-to-end changes.
 * After recompiling, replay the same files and compare the output fingerprints in `steps[i].outputs` and the selected kernel names. A fingerprint change calls for a numerical or task-specific comparison.
 
+### Find decomposed constructs and separate decode from prefill
+
+Save a plan using the same source, checkpoint, kernel library and input bounds as a depth `none` build. The plan records which RDL construct owns each selected call. It includes constructs that write caches and get inlined. The compiled bundle alone has no construct names.
+
+```sh
+redwood bench plan model.rdl weights=./checkpoint --backend metal -o plan.json
+redwood bench model ./bundle warmup.npz request.npz --plan plan.json \
+  --stream --token-input tokens --split-generation max_gen_tokens -o profile.json
+```
+
+Start with `plan.json`. For each outermost construct, compare `instances` with `call_sites`. Two instances might lower to 248 calls across six kernels. A complete fusion could reduce that to two calls. Nested constructs count toward their outer owner once. A call outside a construct uses the operator at which the compiler selected the kernel.
+
+Check `largest_output_shape`, `largest_output_kernel` and `max_scratch_bytes` for large intermediates. The read and write byte fields sum the logical tensor sizes at their maximum shapes, once per call site. They include both sides of branches and repeated operand reads. Actual traffic depends on executed paths, packing, reuse and caches.
+
+With `--plan`, each profiled step reports `constructs` with actual call counts, kernel counts and synchronized microseconds summed across all instances. The profiler assigns names in a temporary copy of the executable plan. It checks the program fingerprint before replay and leaves the original bundle intact. Internal transfers appear under `runtime`. A native kernel call may submit multiple GPU dispatches.
+
+For a deterministic streaming model, `--split-generation` names the integer scalar input that limits generated tokens. It profiles the last request by default. Pick a different one with a single `--profile-steps` index. After the ordinary and profiled runs, bench replays the same preceding inputs in a fresh session and sets that limit to one. It checks that exactly one matching token arrived.
+
+* `prefill_profile` covers the request through its first generated token.
+* `decode_delta` subtracts that profile from the full request. Divide the counts or times by `decode_delta.tokens` for a per-token estimate. Early stops use the actual generated length. A one-token response has no decode delta.
+
+The subtraction includes any changes in control flow or finalization. Noise can produce negative times. Metal synchronization can dominate both profiles. Use uninstrumented `first_token_ms` and `decode_tokens_per_second` to confirm the impact of a change.
+
 ### Try a kernel edit in a model
 
 If only the implementation changed, replay the original model with the edited C file. This skips graph compilation and weight conversion.

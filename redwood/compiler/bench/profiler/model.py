@@ -18,13 +18,16 @@ from ...artifacts.artifact_pydantic_models import _ExecutableManifest
 from ...kernels.kernel_pydantic_models import _KernelIndex
 from ...kernels.native import _CAPABILITY_FLAGS, _load_library, _read_capabilities
 from .analysis import _scalar_argument_sites
+from .constructs import _group_timings, _label_calls
 from .hardware import _device
 from .profiler_dataclasses import (
     _CacheCopy,
+    _CallTime,
     _InstructionTime,
     _KernelTime,
     _MetalWeights,
     _ModelReport,
+    _Phase,
     _Step,
 )
 from .profiler_pydantic_models import _ModelRequest, _RunStats
@@ -138,7 +141,7 @@ def _record_profile(
 
 
 def _replay(req: _ModelRequest) -> _ModelReport:
-    if not req.replace:
+    if not req.replace and not req.plan:
         return _measure_model(req)
     manifest = _ExecutableManifest.model_validate_json(
         (req.directory / "executable.json").read_bytes()
@@ -175,27 +178,95 @@ def _replay(req: _ModelRequest) -> _ModelReport:
                 for feature, flag in _CAPABILITY_FLAGS[manifest.backend].items()
                 if required & flag
             ]
-        # Share the original weights and libraries. Only the temporary manifest changes.
-        for item in req.directory.iterdir():
-            if item.name != "executable.json":
-                (bundle / item.name).symlink_to(
-                    item.resolve(), target_is_directory=item.is_dir()
-                )
-        (bundle / "executable.json").write_text(
-            manifest.model_dump_json(exclude_unset=True)
-        )
-        report = _measure_model(req.model_copy(update={"directory": bundle}))
+
+        def write_bundle(path: Path) -> None:
+            path.mkdir(exist_ok=True)
+            for item in req.directory.iterdir():
+                if item.name != "executable.json":
+                    (path / item.name).symlink_to(
+                        item.resolve(), target_is_directory=item.is_dir()
+                    )
+            (path / "executable.json").write_text(
+                manifest.model_dump_json(exclude_unset=True)
+            )
+
+        timed = req
+        if req.replace:
+            write_bundle(bundle)
+            timed = req.model_copy(update={"directory": bundle})
+        if req.plan:
+            aliases = _label_calls(manifest, req.plan)
+            profiled = work / "profiled"
+            profiled.mkdir()
+            for item in bundle.glob("candidate-*.so"):
+                (profiled / item.name).symlink_to(item.resolve())
+            write_bundle(profiled)
+            report = _measure_model(timed, profiled, aliases)
+        else:
+            report = _measure_model(timed)
         return replace(report, directory=str(req.directory), replacements=replacements)
 
 
-def _measure_model(req: _ModelRequest) -> _ModelReport:
+def _phase(
+    timings: dict[str, tuple[int, int]],
+    aliases: dict[str, tuple[str, str]],
+    tokens: int | None,
+) -> _Phase:
+    kernels, constructs = _group_timings(timings, aliases)
+    return _Phase(
+        tokens,
+        {
+            name: _CallTime(calls, ns / 1e3)
+            for name, (ns, calls) in sorted(
+                kernels.items(), key=lambda pair: -pair[1][0]
+            )
+        },
+        constructs,
+    )
+
+
+def _prefill(req: _ModelRequest, directory: Path, index: int, first: int) -> _RunStats:
+    assert req.split_generation is not None
+    with Runtime(directory, threads=req.threads) as runtime:
+        worker = runtime._backend
+        worker._profile = False
+        for path in req.inputs[:index]:
+            runtime.run(_inputs(path))
+        inputs = _inputs(req.inputs[index])
+        cap = inputs.get(req.split_generation)
+        if cap is None or cap.shape or cap.dtype.kind not in "iu" or cap.item() < 1:
+            raise ValueError(
+                "--split-generation expects a positive integer scalar input"
+            )
+        inputs[req.split_generation] = np.ones_like(cap)
+        worker._profile = True
+        generated: list[int] = []
+        runtime.run(inputs, on_token=lambda event: generated.append(event.token))
+        if generated != [first]:
+            raise ValueError(
+                "one-token replay changed the first token or did not stop at one token"
+            )
+        return _RunStats.model_validate(worker.last_stats)
+
+
+def _measure_model(
+    req: _ModelRequest,
+    profiled: Path | None = None,
+    labels: dict[str, tuple[str, str]] | None = None,
+) -> _ModelReport:
+    aliases = labels or {}
+    split: tuple[int, int, dict[str, tuple[int, int]]] | None = None
     steps: list[_Step] = []
     previous: dict[tuple[tuple[str, tuple[int, ...]], ...], int] = {}
     runtime_open_ms = 0.0
     tokens_seen = 0
     arrivals: list[int] = []
+    first_token: int | None = None
 
-    def record_token(_: TokenEvent) -> None:
+    def record_token(event: TokenEvent) -> None:
+        nonlocal first_token
+        if not arrivals:
+            first_token = event.token
         arrivals.append(perf_counter_ns())
 
     selected = set(
@@ -204,7 +275,8 @@ def _measure_model(req: _ModelRequest) -> _ModelReport:
     # Replay the prefix from an empty cache. Only the selected steps need per-call fences.
     for replay in (False,) if req.timing_only else (False, True):
         opened = perf_counter_ns()
-        with Runtime(req.directory, threads=req.threads) as runtime:
+        directory = profiled if replay and profiled else req.directory
+        with Runtime(directory, threads=req.threads) as runtime:
             if not replay:
                 runtime_open_ms = (perf_counter_ns() - opened) / 1e6
             worker = runtime._backend
@@ -289,12 +361,43 @@ def _measure_model(req: _ModelRequest) -> _ModelReport:
                 previous[shape] = i
                 step.compared_step = prior
                 step.profiled_outputs_match = digests == step.outputs
+                if req.split_generation:
+                    if (
+                        not arrivals
+                        or first_token is None
+                        or not step.profiled_outputs_match
+                    ):
+                        raise ValueError(
+                            "generation profiling requires reproducible, nonempty streamed output"
+                        )
+                    split = (i, first_token, stats.native_by_kernel)
+                stats.native_by_kernel, step.constructs = _group_timings(
+                    stats.native_by_kernel, aliases
+                )
                 _record_profile(
                     step,
                     stats,
                     steps[prior] if prior is not None else None,
                     metal=manifest.backend == "metal",
                 )
+    if split is not None:
+        index, first, full = split
+        prefix = _prefill(req, profiled or req.directory, index, first).native_by_kernel
+        step = steps[index]
+        assert step.streamed_tokens is not None
+        prompt = (
+            step.input_shapes[req.token_input][req.token_axis]
+            if req.token_input
+            else None
+        )
+        step.prefill_profile = _phase(prefix, aliases, prompt)
+        if step.streamed_tokens > 1:
+            delta: dict[str, tuple[int, int]] = {}
+            for key in full.keys() | prefix.keys():
+                ns, hits = full.get(key, (0, 0))
+                prior, count = prefix.get(key, (0, 0))
+                delta[key] = (ns - prior, hits - count)
+            step.decode_delta = _phase(delta, aliases, step.streamed_tokens - 1)
     threads = None if manifest.backend == "metal" else req.threads or manifest.threads
     weights = {
         buffer.source: buffer.size

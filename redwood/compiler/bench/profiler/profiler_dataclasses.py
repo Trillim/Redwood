@@ -158,6 +158,9 @@ class _Step:
     kernel_call_deltas: dict[str, int] = field(default_factory=dict)
     kernel_time_deltas_us: dict[str, float] = field(default_factory=dict)
     kernels: list[_KernelTime] = field(default_factory=list)
+    constructs: dict[str, _RegionTime] = field(default_factory=dict)
+    prefill_profile: _Phase | None = None
+    decode_delta: _Phase | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -178,3 +181,34 @@ class _ModelReport:
     steps: list[_Step]
     scalar_argument_sites: dict[str, int]
     replacements: dict[str, str] = field(default_factory=dict)
+
+
+@dataclass(slots=True)
+class _ConstructPlan:
+    instances: int = 0
+    call_sites: int = 0
+    kernels: dict[str, int] = field(default_factory=dict)
+    max_read_bytes: int = 0
+    max_write_bytes: int = 0
+    largest_output_bytes: int = 0
+    largest_output_shape: list[int] = field(default_factory=list)
+    largest_output_kernel: str = ""
+    max_scratch_bytes: int = 0
+
+
+@dataclass(slots=True)
+class _CallTime:
+    calls: int = 0
+    total_us: float = 0
+
+
+@dataclass(slots=True)
+class _RegionTime(_CallTime):
+    kernels: dict[str, int] = field(default_factory=dict)
+
+
+@dataclass(slots=True)
+class _Phase:
+    tokens: int | None
+    kernels: dict[str, _CallTime]
+    constructs: dict[str, _RegionTime]

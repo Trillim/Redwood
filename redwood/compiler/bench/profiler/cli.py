@@ -198,10 +198,10 @@ def _write(data: dict[str, object], output: str | None) -> None:
 
 def _plan(arguments: list[str]) -> None:
     from ...cli import _checkpoint
-    from ...compile import _compile_model
     from ...compiler_dataclasses import _DryRun
     from ...compiler_pydantic_models import _CompileRequest
     from .analysis import _calls, _scalar_argument_sites
+    from .constructs import _plan_regions
 
     parser = ArgumentParser(
         prog="redwood bench plan",
@@ -228,7 +228,7 @@ def _plan(arguments: list[str]) -> None:
         phases.append((stage, perf_counter_ns()))
 
     with redirect_stdout(sys.stderr):
-        manifest = _compile_model(request, dry_run=size, progress=started)
+        manifest, regions = _plan_regions(request, size, started)
     started("")
     counts = Counter(name for name, _ in _calls(manifest.program))
     _write(
@@ -246,6 +246,7 @@ def _plan(arguments: list[str]) -> None:
                 for op in manifest.program
                 if op["op"] == "while"
             ],
+            **regions,
             "planning_ms": {
                 name: (end - start) / 1e6
                 for (name, start), (_, end) in pairwise(phases)
@@ -297,6 +298,17 @@ def _bench(arguments: list[str]) -> None:
             action="append",
             default=[],
             help="replay with a compatible implementation of a selected kernel (repeatable)",
+        )
+        parser.add_argument(
+            "--plan",
+            type=Path,
+            metavar="PLAN.json",
+            help="attribute profiled kernel calls to constructs from a matching bench plan",
+        )
+        parser.add_argument(
+            "--split-generation",
+            metavar="CAP_INPUT",
+            help="profile a one-token cap separately and subtract it from the selected streamed request (default last)",
         )
         profiling = parser.add_mutually_exclusive_group()
         profiling.add_argument(
