@@ -453,8 +453,12 @@ static inline RedwoodStatus redwood_attention_requirements(const void *parameter
         static const size_t blas_tiles[][2] = {
             {BLAS_16BIT_QUERIES, BLAS_16BIT_KEYS},
             {BLAS_16BIT_LONG_QUERIES, BLAS_16BIT_LONG_KEYS},
+            {BLAS_MAX_QUERIES, BLAS_MAX_QUERIES},
         };
-        size_t tile_count = p->queries >= BLAS_16BIT_LONG_MIN_LENGTH && p->length >= BLAS_16BIT_LONG_MIN_LENGTH ? 2 : 1;
+        size_t tile_count = 1;
+        if (p->queries >= BLAS_16BIT_LONG_MIN_LENGTH && p->length >= BLAS_16BIT_LONG_MIN_LENGTH) {
+            tile_count = p->causal || p->windowed ? 2 : 3;
+        }
         for (size_t tile = 0; tile < tile_count; ++tile) {
             size_t queries = blas_tiles[tile][0], keys = blas_tiles[tile][1];
             size_t groups = p->queries / queries + (p->queries % queries != 0);
@@ -2994,12 +2998,21 @@ REDWOOD_KERNEL RedwoodStatus redwood_neon_attention_bf16_blas(
                             task.blas_keys = keys;
                         }
                     } else if (!p->causal && workers > 1) {
-                        while (task.blas_keys < BLAS_DENSE_KEYS && task.blas_keys < p->length) {
-                            size_t keys = task.blas_keys * 2;
-                            if (blas_16bit_stride(p->key_dim, p->value_dim, task.blas_queries, keys) > capacity) {
-                                break;
+                        // Reuse each converted KV tile across more queries when enough tiles remain for the pool.
+                        size_t tiles = p->queries / BLAS_MAX_QUERIES + (p->queries % BLAS_MAX_QUERIES != 0);
+                        if (p->queries >= BLAS_MAX_QUERIES && p->length >= BLAS_MAX_QUERIES &&
+                            p->heads * tiles >= workers) {
+                            task.blas_queries = BLAS_MAX_QUERIES;
+                            task.blas_keys = BLAS_MAX_QUERIES;
+                            groups = tiles;
+                        } else {
+                            while (task.blas_keys < BLAS_DENSE_KEYS && task.blas_keys < p->length) {
+                                size_t keys = task.blas_keys * 2;
+                                if (blas_16bit_stride(p->key_dim, p->value_dim, task.blas_queries, keys) > capacity) {
+                                    break;
+                                }
+                                task.blas_keys = keys;
                             }
-                            task.blas_keys = keys;
                         }
                     }
                     if (workers == 1) {
