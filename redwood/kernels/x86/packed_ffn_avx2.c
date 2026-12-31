@@ -475,6 +475,39 @@ REDWOOD_AVX2 static RedwoodStatus dot(
     size_t k = 0;
     float sum = 0.0f;
     __m256 sums = _mm256_setzero_ps();
+    if (input_dtype == REDWOOD_FP32 && width && width % 32 == 0 &&
+        (weight_dtype == REDWOOD_GRP_INT4 || weight_dtype == REDWOOD_GRP_INT8)) {
+        // Each complete group shares a BF16 scale across four vectors.
+        const float *x = (const float *)input + x_start;
+        const uint8_t *codes = weight;
+        size_t bytes = weight_dtype == REDWOOD_GRP_INT4 ? 16 : 32;
+        size_t groups = width / 32;
+        const uint8_t *scales = codes + outputs * groups * bytes;
+        for (size_t g = 0; g < groups; ++g) {
+            if (g % 32 == 0 && context->is_cancelled(context->cancellation_context)) {
+                return REDWOOD_CANCELLED;
+            }
+            size_t block = column * groups + g;
+            __m256 scale = _mm256_set1_ps(redwood_packed_bf16(scales + 2 * block));
+            const uint8_t *data = codes + bytes * block;
+            for (size_t j = 0; j < 32; j += 8) {
+                __m256i values;
+                if (weight_dtype == REDWOOD_GRP_INT4) {
+                    __m128i packed = _mm_loadl_epi64((const __m128i *)(data + j % 16));
+                    if (j >= 16) {
+                        packed = _mm_srli_epi16(packed, 4);
+                    }
+                    __m128i nibble = _mm_and_si128(packed, _mm_set1_epi8(15));
+                    values = _mm256_cvtepi8_epi32(_mm_sub_epi8(nibble, _mm_set1_epi8(8)));
+                } else {
+                    values = _mm256_cvtepi8_epi32(_mm_loadl_epi64((const __m128i *)(data + j)));
+                }
+                __m256 w = _mm256_mul_ps(_mm256_cvtepi32_ps(values), scale);
+                sums = _mm256_add_ps(sums, _mm256_mul_ps(_mm256_loadu_ps(x + 32 * g + j), w));
+            }
+        }
+        k = width;
+    }
     for (; width - k >= 8; k += 8) {
         if (k % 256 == 0 && context->is_cancelled(context->cancellation_context)) {
             return REDWOOD_CANCELLED;

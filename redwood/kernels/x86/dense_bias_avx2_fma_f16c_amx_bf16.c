@@ -45,7 +45,7 @@ static size_t panel_lanes(size_t columns) {
 
 static bool packed_fp32(const Parameters *p) {
     return p->batches == 1 && p->rank == 0 && p->m >= 16 && p->n >= 16 && p->k >= 32 &&
-        p->a_col_stride == 1 && p->b_row_stride == 1 &&
+        (p->a_col_stride == 1 || p->a_row_stride == 1) && p->b_row_stride == 1 &&
         p->a_dtype == REDWOOD_FP32 && p->b_dtype == REDWOOD_FP32 &&
         p->linear_dtype == REDWOOD_FP32 && p->bias_dtype == REDWOOD_FP32 && p->out_dtype == REDWOOD_FP32;
 }
@@ -430,7 +430,7 @@ static void packed_project(const Task *task, const float *weights, size_t first,
                            size_t begin, size_t depth) {
     const Parameters *p = task->p;
     size_t rows = p->m - row < 6 ? p->m - row : 6;
-    const float *input = (const float *)task->input + row * p->a_row_stride + begin;
+    const float *input = (const float *)task->input + row * p->a_row_stride + begin * p->a_col_stride;
     const float *a0 = input;
     const float *a1 = input + (rows > 1 ? p->a_row_stride : 0);
     const float *a2 = input + (rows > 2 ? 2 * p->a_row_stride : 0);
@@ -459,22 +459,22 @@ static void packed_project(const Task *task, const float *weights, size_t first,
     for (size_t k = 0; k < depth; ++k) {
         __m256 w0 = _mm256_loadu_ps(weights + k * 16);
         __m256 w1 = _mm256_loadu_ps(weights + k * 16 + 8);
-        __m256 x = _mm256_broadcast_ss(a0 + k);
+        __m256 x = _mm256_broadcast_ss(a0 + k * p->a_col_stride);
         s00 = _mm256_fmadd_ps(x, w0, s00);
         s01 = _mm256_fmadd_ps(x, w1, s01);
-        x = _mm256_broadcast_ss(a1 + k);
+        x = _mm256_broadcast_ss(a1 + k * p->a_col_stride);
         s10 = _mm256_fmadd_ps(x, w0, s10);
         s11 = _mm256_fmadd_ps(x, w1, s11);
-        x = _mm256_broadcast_ss(a2 + k);
+        x = _mm256_broadcast_ss(a2 + k * p->a_col_stride);
         s20 = _mm256_fmadd_ps(x, w0, s20);
         s21 = _mm256_fmadd_ps(x, w1, s21);
-        x = _mm256_broadcast_ss(a3 + k);
+        x = _mm256_broadcast_ss(a3 + k * p->a_col_stride);
         s30 = _mm256_fmadd_ps(x, w0, s30);
         s31 = _mm256_fmadd_ps(x, w1, s31);
-        x = _mm256_broadcast_ss(a4 + k);
+        x = _mm256_broadcast_ss(a4 + k * p->a_col_stride);
         s40 = _mm256_fmadd_ps(x, w0, s40);
         s41 = _mm256_fmadd_ps(x, w1, s41);
-        x = _mm256_broadcast_ss(a5 + k);
+        x = _mm256_broadcast_ss(a5 + k * p->a_col_stride);
         s50 = _mm256_fmadd_ps(x, w0, s50);
         s51 = _mm256_fmadd_ps(x, w1, s51);
     }

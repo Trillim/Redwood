@@ -9,7 +9,7 @@ _Static_assert(PACK_M % MR == 0 && PACK_N % NR == 0 &&
 #define VECTOR __attribute__((target("avx2,fma")))
 
 typedef struct {
-    size_t rows, columns, width;
+    size_t rows, columns, width, transposed;
 } Parameters;
 
 typedef struct {
@@ -26,7 +26,7 @@ static size_t ceil_div(size_t n, size_t d) {
 }
 
 static bool prefill_shape(const Parameters *p) {
-    return p->rows >= 32 && p->columns >= 128 && p->width >= 256;
+    return (p->transposed && p->width) || (p->rows >= 32 && p->columns >= 128 && p->width >= 256);
 }
 
 static size_t scratch_lanes(const Parameters *p) {
@@ -331,10 +331,14 @@ static RedwoodStatus prefill(void *opaque, size_t lane, size_t worker) {
                 return REDWOOD_CANCELLED;
             }
             size_t k = p->width - start < BLOCK_K ? p->width - start : BLOCK_K;
-            pack(task->input, row, start, p->width, m, k, a);
+            if (p->transposed) {
+                pack(task->input, start, row, p->rows, k, m, a);
+            } else {
+                pack(task->input, row, start, p->width, m, k, a);
+            }
             pack(task->weight, column, start, p->width, n, k, b);
-            blas->sgemm(101, 111, 112, (int)m, (int)n, (int)k, 1.0f,
-                        a, (int)k, b, (int)k, start ? 1.0f : 0.0f, c, (int)n);
+            blas->sgemm(101, p->transposed ? 112 : 111, 112, (int)m, (int)n, (int)k, 1.0f,
+                        a, (int)(p->transposed ? m : k), b, (int)k, start ? 1.0f : 0.0f, c, (int)n);
             start += k;
         }
         if (task->context->is_cancelled(task->context->cancellation_context)) {
@@ -365,7 +369,7 @@ REDWOOD_KERNEL RedwoodStatus redwood_x86_linear_bf16_blas_avx2(
     };
     bool aligned = p->columns % NR == 0 && p->width % 8 == 0;
     size_t workers = pool->worker_count;
-    if (scratch_size && aligned && p->columns < BLOCK_N && p->width <= MAX_NARROW_K &&
+    if (!p->transposed && scratch_size && aligned && p->columns < BLOCK_N && p->width <= MAX_NARROW_K &&
         workers <= p->rows / (4 * MR) && workers <= p->width / (2 * PACK_K)) {
         // Narrow projections share packed weights and split the output by rows.
         status = pool->run(pool->context, ceil_div(p->width, PACK_K), pack_narrow, &task);
@@ -390,11 +394,18 @@ REDWOOD_KERNEL const char *redwood_x86_linear_bf16_blas_avx2_rdl(void) {
            "    x, w, y = context.inputs['x'], context.inputs['weight'], context.outputs[0]\n"
            "    if any(t.dtype != 'bf16' for t in (x, w, y)):\n"
            "        raise ValueError('requires BF16 activations, weights and output')\n"
-           "    for t in (x, w):\n"
-           "        if (t.strides or _contiguous_strides(t.shape)) != _contiguous_strides(t.shape) or _storage_shape(t) != t.shape:\n"
-           "            raise ValueError('requires contiguous complete operands')\n"
+           "    if y.strides and y.strides != _contiguous_strides(y.shape):\n"
+           "        raise ValueError('requires contiguous output')\n"
+           "    if (w.strides and w.strides != _contiguous_strides(w.shape)) or _storage_shape(w) != w.shape:\n"
+           "        raise ValueError('requires complete contiguous weights')\n"
+           "    strides = x.strides or _contiguous_strides(x.shape)\n"
+           "    transposed = strides != _contiguous_strides(x.shape)\n"
+           "    if transposed and (len(strides) != 2 or strides[0].value != 1 or strides[1] != x.shape[0]):\n"
+           "        raise ValueError('requires contiguous matrix rows or columns')\n"
+           "    if _storage_shape(x) != (x.shape[::-1] if transposed else x.shape):\n"
+           "        raise ValueError('requires a complete input matrix')\n"
            "    p = _linear(context)\n"
-           "    return dict(rows=p['m'], columns=p['n'], width=p['k'])\n";
+           "    return dict(rows=p['m'], columns=p['n'], width=p['k'], transposed=int(transposed))\n";
 }
 
 REDWOOD_KERNEL const RedwoodParameterSchema *redwood_x86_linear_bf16_blas_avx2_parameters(void) {
@@ -402,10 +413,11 @@ REDWOOD_KERNEL const RedwoodParameterSchema *redwood_x86_linear_bf16_blas_avx2_p
         {"rows", "size_t", offsetof(Parameters, rows), NULL},
         {"columns", "size_t", offsetof(Parameters, columns), NULL},
         {"width", "size_t", offsetof(Parameters, width), NULL},
+        {"transposed", "size_t", offsetof(Parameters, transposed), NULL},
     };
     static const size_t inputs[] = {1, 1}, outputs[] = {1};
     static const RedwoodParameterSchema schema = {
-        sizeof(Parameters), REDWOOD_ALIGNOF(Parameters), 3, fields, 2, 1,
+        sizeof(Parameters), REDWOOD_ALIGNOF(Parameters), 4, fields, 2, 1,
         requirements, NULL, inputs, outputs, REDWOOD_ALIGNOF(float)
     };
     return &schema;

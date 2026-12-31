@@ -614,11 +614,15 @@ REDWOOD_KERNEL RedwoodStatus redwood_x86_attention_prefill_f16c(void *const *out
     const RedwoodThreadPool *pool = context->thread_pool;
     if (!pool->worker_count) return REDWOOD_ERROR;
     if (!p->causal && p->q_dtype == REDWOOD_FP32 && p->queries >= 64 && p->length >= 128 && p->length <= 4096 &&
-        p->heads >= pool->worker_count && head_floats(p) <= MAX_TASKS * prefill_floats(p) / pool->worker_count) {
-        if (p->heads % pool->worker_count && p->queries >= 384) {
-            task.splits = 2;
+        head_floats(p) <= MAX_TASKS * prefill_floats(p) / pool->worker_count) {
+        // Split independent query ranges when whole heads leave workers idle.
+        while ((p->heads * task.splits) % pool->worker_count && task.splits < 4 &&
+               p->queries / task.splits >= 192) {
+            task.splits *= 2;
         }
-        return pool->run(pool->context, p->heads * task.splits, full_head, &task);
+        if (p->heads * task.splits >= pool->worker_count) {
+            return pool->run(pool->context, p->heads * task.splits, full_head, &task);
+        }
     }
     size_t group = p->heads / p->kv_heads;
     if (p->queries == 1 && (group % 2 == 0 || group % 3 == 0)) {
