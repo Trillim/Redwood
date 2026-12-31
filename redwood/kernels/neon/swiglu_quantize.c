@@ -11,6 +11,7 @@ typedef struct {
     const void *const *in;
     const Parameters *p;
     const RedwoodKernelContext *ctx;
+    float *silu;
 } Task;
 
 static RedwoodStatus requirements(const void *parameters, size_t *inputs, size_t *outputs, size_t *scratch) {
@@ -21,12 +22,30 @@ static RedwoodStatus requirements(const void *parameters, size_t *inputs, size_t
     inputs[0] = p->rows * p->width * 4;
     outputs[0] = p->rows * p->width;
     outputs[1] = p->rows * 4;
-    *scratch = 0;
+    *scratch = p->rows * p->width >= 262144 ? 65536 * sizeof(float) : 0;
     return REDWOOD_OK;
 }
 
 static float bf(float x) {
     return redwood_bf16(redwood_to_bf16(x));
+}
+
+static float silu(uint16_t bits) {
+    float x = redwood_bf16(bits);
+    if (!isfinite(x)) return x;
+    float e = bf(expf(-fabsf(x))), d = bf(1.f + e);
+    return x * (x >= 0 ? 1.f / d : bf(e / d));
+}
+
+// Reuse the exact FP32 result for each BF16 gate across the whole batch.
+static RedwoodStatus tabulate(void *opaque, size_t tile, size_t worker) {
+    (void)worker;
+    const Task *t = opaque;
+    if (t->ctx->is_cancelled(t->ctx->cancellation_context)) return REDWOOD_CANCELLED;
+    for (size_t i = tile * 512; i < (tile + 1) * 512; ++i) {
+        t->silu[i] = silu((uint16_t)i);
+    }
+    return REDWOOD_OK;
 }
 
 static RedwoodStatus compute(void *opaque, size_t row, size_t worker) {
@@ -40,10 +59,9 @@ static RedwoodStatus compute(void *opaque, size_t row, size_t worker) {
             return REDWOOD_CANCELLED;
         }
         float v;
-        float x = redwood_bf16(src[i]);
+        uint16_t x = src[i];
         float y = redwood_bf16(src[i + width]);
-        float e = bf(expf(-fabsf(x))), d = bf(1.f + e);
-        v = (x * (x >= 0 ? 1.f / d : bf(e / d))) * y;
+        v = (t->silu ? t->silu[x] : silu(x)) * y;
         if (!isfinite(v)) {
             return REDWOOD_ERROR;
         }
@@ -54,6 +72,9 @@ static RedwoodStatus compute(void *opaque, size_t row, size_t worker) {
     ((float *)t->out[1])[row] = scale;
     int8_t *dst = (int8_t *)t->out[0] + row * width;
     for (size_t i = 0; i < width; i += 8) {
+        if (!(i % 2048) && t->ctx->is_cancelled(t->ctx->cancellation_context)) {
+            return REDWOOD_CANCELLED;
+        }
         int16x4_t lo = vmovn_s32(vcvtnq_s32_f32(vmulq_n_f32(vld1q_f32(temp + i), scale)));
         int16x4_t hi = vmovn_s32(vcvtnq_s32_f32(vmulq_n_f32(vld1q_f32(temp + i + 4), scale)));
         vst1_s8(dst + i, vmovn_s16(vcombine_s16(lo, hi)));
@@ -64,7 +85,6 @@ static RedwoodStatus compute(void *opaque, size_t row, size_t worker) {
 REDWOOD_KERNEL RedwoodStatus redwood_neon_swiglu_quantize(void *const *outputs, const void *const *inputs,
                                                           void *scratch, const void *parameters,
                                                           const RedwoodKernelContext *context) {
-    (void)scratch;
     if (context->is_cancelled(context->cancellation_context)) {
         return REDWOOD_CANCELLED;
     }
@@ -72,8 +92,12 @@ REDWOOD_KERNEL RedwoodStatus redwood_neon_swiglu_quantize(void *const *outputs, 
     if (!p->rows) {
         return REDWOOD_OK;
     }
-    Task task = {outputs, inputs, p, context};
+    Task task = {outputs, inputs, p, context, p->rows * p->width >= 262144 ? scratch : NULL};
     const RedwoodThreadPool *pool = context->thread_pool;
+    if (task.silu) {
+        RedwoodStatus status = pool->run(pool->context, 128, tabulate, &task);
+        if (status != REDWOOD_OK) return status;
+    }
     return pool->run(pool->context, p->rows, compute, &task);
 }
 
@@ -118,7 +142,7 @@ REDWOOD_KERNEL const RedwoodParameterSchema *redwood_neon_swiglu_quantize_parame
                                                   NULL,
                                                   inputs,
                                                   outputs,
-                                                  1};
+                                                  4};
     return &schema;
 }
 
