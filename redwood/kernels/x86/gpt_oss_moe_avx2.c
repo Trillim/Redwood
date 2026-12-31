@@ -59,14 +59,6 @@ static size_t quantized_pairs(const RoutedParameters *p) {
     return token_rows * route_rows * pairs;
 }
 
-static inline float multiply_add(float a, float b, float sum) {
-#if defined(__aarch64__) || defined(__ARM_FEATURE_FMA) || defined(FP_FAST_FMAF) || defined(__FP_FAST_FMAF)
-    return fmaf(a, b, sum);
-#else
-    return a * b + sum;
-#endif
-}
-
 static inline bool mxfp4_palette(const uint8_t *codes, uint8_t exponent, float palette[16]) {
     static const float magnitudes[] = {0.0f, 0.5f, 1.0f, 1.5f, 2.0f, 3.0f, 4.0f, 6.0f};
     /* The packed gather rejects NaN scales and codes that decode to infinity. */
@@ -311,7 +303,7 @@ static RedwoodStatus check_int8_scales(
     return REDWOOD_OK;
 }
 
-__attribute__((target("avx2")))
+__attribute__((target("avx2,fma")))
 static RedwoodStatus project(void *opaque, size_t tile, size_t worker) {
     (void)worker;
     const RoutedTask *task = opaque;
@@ -360,8 +352,8 @@ static RedwoodStatus project(void *opaque, size_t tile, size_t worker) {
             for (size_t i = 0; i < 16; ++i) {
                 for (size_t j = 0; j < count; ++j) {
                     uint8_t code = codes[j][i];
-                    sums[j] = multiply_add(a[i * 2], palette[j][code & 15], sums[j]);
-                    sums[j] = multiply_add(a[i * 2 + 1], palette[j][code >> 4], sums[j]);
+                    sums[j] = fmaf(a[i * 2], palette[j][code & 15], sums[j]);
+                    sums[j] = fmaf(a[i * 2 + 1], palette[j][code >> 4], sums[j]);
                 }
             }
         }

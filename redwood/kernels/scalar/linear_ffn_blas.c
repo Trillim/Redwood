@@ -1,6 +1,12 @@
 #include "common.h"
 #include <math.h>
 
+#if defined(__clang__)
+#pragma clang fp contract(off)
+#elif defined(__GNUC__)
+#pragma GCC optimize ("fp-contract=off")
+#endif
+
 #if defined(__FLT16_MANT_DIG__)
 __extension__ typedef _Float16 RedwoodFloat16;
 #endif
@@ -547,8 +553,8 @@ static RedwoodStatus glu_small_project(void *opaque, size_t index, size_t worker
             }
             float x = load(t->a, row * p->a_row_stride + k, p->a_dtype);
             size_t weight = column * p->b_col_stride + k;
-            gate = fmaf(x, load(t->b, weight, p->b_dtype), gate);
-            up = fmaf(x, load(t->up, weight, p->b_dtype), up);
+            gate += x * load(t->b, weight, p->b_dtype);
+            up += x * load(t->up, weight, p->b_dtype);
         }
         store(t, row * p->n + column, gate, up);
     }

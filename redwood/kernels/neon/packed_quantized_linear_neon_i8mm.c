@@ -1221,12 +1221,7 @@ REDWOOD_KERNEL RedwoodStatus redwood_neon_packed_quantized_linear_i8mm(
             return prefill(&task, scratch, capacity);
         }
         project_task = project_dotprod;
-        bool prefer_i8mm = p->tokens >= I8MM_ROWS;
-#if defined(__APPLE__)
-        // SDOT is faster for 32-value groups with small Apple Silicon thread pools.
-        prefer_i8mm = prefer_i8mm && (!group32 || workers > 4);
-#endif
-        if (prefer_i8mm) {
+        if (p->tokens >= I8MM_ROWS && (!group32 || workers > 4)) {
             project_task = project_i8mm;
             tile_rows = I8MM_ROWS;
         }

@@ -1,5 +1,11 @@
 #include "common.h"
 
+#if defined(__clang__)
+#pragma clang fp contract(off)
+#elif defined(__GNUC__)
+#pragma GCC optimize ("fp-contract=off")
+#endif
+
 enum { BLOCK_SIZE = 128, OUTPUT_TILE = 16 };
 _Static_assert(BLOCK_SIZE % OUTPUT_TILE == 0, "an output tile must fit within one scale block");
 
@@ -73,7 +79,7 @@ static RedwoodStatus project(void *opaque, size_t index, size_t worker) {
             float sum = sums[column];
             for (size_t k = 0; k < count; ++k) {
                 float value = task->decoded[weight[k]] * scale;
-                sum = fmaf(activations[k], value, sum);
+                sum += activations[k] * value;
             }
             sums[column] = sum;
         }

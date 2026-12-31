@@ -77,16 +77,11 @@ static size_t block_m(const Parameters *p) {
 }
 
 static bool bf16_projection(const Parameters *p) {
-#if defined(__APPLE__)
     return p->a_dtype == REDWOOD_BF16 && p->b_dtype == REDWOOD_BF16 &&
         p->out_dtype == REDWOOD_BF16 &&
         p->rank == 0 && p->batches == 1 &&
         p->a_col_stride == 1 && p->a_row_stride == p->k &&
         p->b_row_stride == 1 && p->b_col_stride == p->k;
-#else
-    (void)p;
-    return false;
-#endif
 }
 
 static bool small(const Parameters *p) {
@@ -480,17 +475,12 @@ static RedwoodStatus grouped_project_impl(void *opaque, size_t index, size_t wor
     return t->context->is_cancelled(t->context->cancellation_context) ? REDWOOD_CANCELLED : REDWOOD_OK;
 }
 
-static size_t wide_height(const Parameters *p, const RedwoodKernelContext *context) {
-#if defined(__APPLE__) && defined(__aarch64__)
-    const RedwoodBlas *blas = redwood_blas(context);
-    if (context->thread_pool->worker_count == 1 && blas->get_threading && blas->set_threading) {
-        /* Each reserved lane fits BLOCK_M rows. Cap the work between cancellation checks. */
+static size_t wide_height(const Parameters *p, size_t workers) {
+    if (workers == 1) {
+        /* One worker can reuse the whole scratch reservation between cancellation checks. */
         size_t rows = (UINT64_C(1) << 32) / (p->n * p->k);
         return rows < LANES * BLOCK_M ? rows : LANES * BLOCK_M;
     }
-#else
-    (void)context;
-#endif
     return BLOCK_M * BLOCK_K / p->k;
 }
 
@@ -498,7 +488,7 @@ static RedwoodStatus project_wide(const BlasTask *job, size_t lane) {
     const Task *task = &job->task;
     const RedwoodBlas *blas = redwood_blas(task->context);
     const Parameters *p = task->p;
-    size_t height = wide_height(p, task->context);
+    size_t height = wide_height(p, task->context->thread_pool->worker_count);
     float *input = job->scratch + lane * WORKSPACE;
     for (size_t tile = lane; tile < job->count; tile += job->lanes) {
         size_t row = tile * height;
@@ -550,7 +540,7 @@ REDWOOD_KERNEL RedwoodStatus redwood_scalar_blas_linear(void *const *outputs, co
             context->thread_pool->run(context->thread_pool->context, count, small_project, &task);
     }
     if (wide_projection(p)) {
-        size_t height = wide_height(p, context);
+        size_t height = wide_height(p, context->thread_pool->worker_count);
         size_t count = p->m / height + (p->m % height != 0);
         size_t lanes = context->thread_pool->worker_count == 1 ? 1 : (count < LANES ? count : LANES);
         BlasTask task = {{outputs[0], inputs[0], inputs[1], p, context}, scratch, count, lanes, 1};

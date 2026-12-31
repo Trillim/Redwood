@@ -1,6 +1,12 @@
 #include "common.h"
 #include <stdatomic.h>
 
+#if defined(__clang__)
+#pragma clang fp contract(off)
+#elif defined(__GNUC__)
+#pragma GCC optimize ("fp-contract=off")
+#endif
+
 enum { WEIGHT_GROUP = 128, ACTIVATION_GROUP = 32, ROWS = 4, COLUMNS = 16 };
 
 typedef struct {
@@ -130,8 +136,7 @@ static RedwoodStatus project(void *opaque, size_t index, size_t worker) {
                         }
                     }
                     for (size_t r = 0; r < rows; ++r) {
-                        partial[r] = fmaf((float)sums[r],
-                            task->scales[(row + r) * task->activation_groups + a], partial[r]);
+                        partial[r] += (float)sums[r] * task->scales[(row + r) * task->activation_groups + a];
                     }
                 }
                 uint16_t bits;
@@ -139,7 +144,7 @@ static RedwoodStatus project(void *opaque, size_t index, size_t worker) {
                 memcpy(&bits, task->weight + p->outputs * groups * 16 + block * 2, sizeof(bits));
                 float scale = redwood_bf16(bits);
                 for (size_t r = 0; r < rows; ++r) {
-                    totals[r] = fmaf(partial[r], scale, totals[r]);
+                    totals[r] += partial[r] * scale;
                 }
             }
         } else {
@@ -151,7 +156,7 @@ static RedwoodStatus project(void *opaque, size_t index, size_t worker) {
                     p->weight_dtype, p->outputs, p->width);
                 for (size_t r = 0; r < rows; ++r) {
                     float x = redwood_load(task->input, (row + r) * p->width + k, p->input_dtype).f;
-                    totals[r] = fmaf(x, w, totals[r]);
+                    totals[r] += x * w;
                 }
             }
         }
