@@ -74,7 +74,7 @@ Start with `plan.json`. For each outermost construct, compare `instances` with `
 
 Check `largest_output_shape`, `largest_output_kernel` and `max_scratch_bytes` for large intermediates. The read and write byte fields sum the logical tensor sizes at their maximum shapes, once per call site. They include both sides of branches and repeated operand reads. Actual traffic depends on executed paths, packing, reuse and caches.
 
-With `--plan`, each profiled step reports `constructs` with actual call counts, kernel counts and synchronized microseconds summed across all instances. The profiler assigns names in a temporary copy of the executable plan. It checks the program fingerprint before replay and leaves the original bundle intact. Internal transfers appear under `runtime`. A native kernel call may submit multiple GPU dispatches.
+With `--plan`, each profiled step reports `constructs` with actual call counts, kernel counts and synchronized microseconds summed across all instances. The profiler assigns names in a temporary copy of the executable plan. It checks the sequence of kernel names, input and output tensor IDs, dtypes, shape bounds and input packings before replay and leaves the original bundle intact. Internal transfers appear under `runtime`. A native kernel call may submit multiple GPU dispatches.
 
 For a deterministic streaming model, `--split-generation` names the integer scalar input that limits generated tokens. It profiles the last request by default. Pick a different one with a single `--profile-steps` index. After the ordinary and profiled runs, bench replays the same preceding inputs in a fresh session and sets that limit to one. It checks that exactly one matching token arrived.
 

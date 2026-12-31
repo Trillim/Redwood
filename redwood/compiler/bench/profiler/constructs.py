@@ -40,11 +40,27 @@ def _sites(program: object) -> Iterator[dict[str, JsonValue]]:
 
 
 def _identity(manifest: _ExecutableManifest) -> str:
-    data = json.dumps(
-        [manifest.backend, manifest.program, manifest.expressions],
-        sort_keys=True,
-        separators=(",", ":"),
-    )
+    # Attribution follows the ordered calls, not the order in which the
+    # compiler emits independent guards or assigns expression IDs.
+    def operands(keys: JsonValue) -> list[tuple[str, str, list[int]]]:
+        assert isinstance(keys, list)
+        result: list[tuple[str, str, list[int]]] = []
+        for key in keys:
+            assert isinstance(key, str)
+            buffer = manifest.buffers[key]
+            result.append((key, buffer.dtype, buffer.maximum_shape))
+        return result
+
+    sites = [
+        (
+            op["kernel"],
+            operands(op["inputs"]),
+            operands(op["outputs"]),
+            op.get("input_packings"),
+        )
+        for op in _sites(manifest.program)
+    ]
+    data = json.dumps([manifest.backend, sites], separators=(",", ":"))
     return hashlib.sha256(data.encode()).hexdigest()
 
 
@@ -151,7 +167,7 @@ def _label_calls(
     plan = _SiteMap.model_validate_json(path.read_bytes())
     if manifest.plans or _identity(manifest) != plan.program_id:
         raise ValueError(
-            "bench plan does not match the executable program; use the same depth-none build"
+            "bench plan does not match the executable call sites; use the same depth-none build"
         )
     aliases: dict[str, tuple[str, str]] = {}
     groups: dict[tuple[str, str], str] = {}
