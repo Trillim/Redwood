@@ -41,6 +41,8 @@ stream, hidden = ResidualRMSNorm(update, stream, weight=W["norm.weight"])
 stream, hidden = ResidualLayerNorm(update, stream, weight=gamma, bias=beta)
 ```
 
+Use `GatedResidualRMSNorm(stream, gate, update, weight, eps=1e-6)` to add a gated update before normalization. For blocks with a separate normalization on the update itself, use `DualRMSNorm(update, weight, stream, next_weight, eps=1e-8, next_eps=1e-5)`. Both return the updated stream and its normalized copy. In `DualRMSNorm`, `weight_offset` and `dtype` apply to both normalizations.
+
 ## Signed rotations
 
 `SignedHadamard(x, signs, block_size=512)` multiplies each row by a sign vector, then applies a normalized Hadamard transform to consecutive blocks. Use a power-of-two block size that divides the row width. The input and result are matrices of the same shape.
@@ -66,6 +68,10 @@ Attention(q, k, v, *, causal=True, scale=None, mask=None,
 ```
 
 Use token-major tensors: Q `[queries,query_heads,key_dim]`, K `[keys,kv_heads,key_dim]`, V `[keys,kv_heads,value_dim]`. Query heads must group compatibly with KV heads. The result is `[queries,query_heads,value_dim]`.
+
+For causal attention over selected blocks, use `BlockSparseAttention(q, k, v, scores, block=4, keep=512)`. Supply one score per query and key block. Each query can see the highest-scoring completed blocks and the visible part of the unfinished block.
+
+`Attention` accepts these options.
 
 | Option | Meaning |
 | --- | --- |
@@ -97,6 +103,8 @@ Default positions align the queries with the right end of the keys, which fits c
 
 The activation functions are `Relu`, `ReluSquared`, `Sigmoid`, `Silu`, `SiluMul`, `SwiGLU`, `Tanh`, `Gelu`, `Elu` and `Softplus`. Choose the exact activation from the architecture, including approximation options where provided.
 
+Use `PackedSwiGLU(x, offset=0, split=width, dtype="bf16")` when a projection stores the gate and up values side by side. In a two-dimensional input, the gate occupies columns from `offset` up to `split` and the equally wide up projection follows it. The product uses FP32 and is cast to `dtype`. Pass `prefix=attention` to prepend the attention features to each result row.
+
 Normalization epsilon and affine parameters affect the model. Batch normalization uses saved statistics during inference.
 
 ## Embeddings and positions
@@ -120,6 +128,8 @@ Follow the model's channel order and interpolation rules in processing and RDL.
 | Composition | Main state/layout |
 | --- | --- |
 | `GatedDelta` | Q/K `[T,H,K]`, V `[T,H,V]`, state `[H,K,V]` |
+| `CausalConvSilu` | Pass a time-major input, a convolution weight and explicit history `[C,K-1]` with `kernel=(K,)` and `groups=C`. Optional channel bias is added before SiLU. Returns the activated output and next history. |
+| `StridedCausalConv` | Pass a channel-first input `[C,T]`, weight and optional bias with `taps=K` and `stride=S`. Left padding gives one output for each complete stride. |
 | `CausalConv` | Input `[T,C]`, history `[C,K-1]` by default or `[K-1,C]` with `time_major=True` |
 | `Mamba` | Input/delta `[T,D]`, state `[D,N]` |
 | `Mamba2` | Input `[T,H,P]`, state `[H,P,N]` |

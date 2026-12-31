@@ -3,6 +3,7 @@
 from .activation import (
     Elu,
     Gelu,
+    PackedSwiGLU,
     Relu,
     ReluSquared,
     Sigmoid,
@@ -14,12 +15,13 @@ from .activation import (
 )
 from .attention import (
     Attention,
+    BlockSparseAttention,
     GatedDelta,
     MergeHeads,
     RelativeAttention,
     SplitHeads,
 )
-from .conv import Conv, ConvTranspose, Resize
+from .conv import Conv, ConvTranspose, Resize, StridedCausalConv
 from .core import (
     Add,
     Broadcast,
@@ -88,6 +90,8 @@ from .multiturn import ReusePrefix
 from .norm import (
     AdaptiveLayerNorm,
     BatchNorm,
+    DualRMSNorm,
+    GatedResidualRMSNorm,
     GroupNorm,
     L2Norm,
     LayerNorm,
@@ -100,7 +104,7 @@ from .pool import AdaptivePool, Pool
 from .position import Sinusoidal
 from .rope import AxialRotary, MRope, Rotary, RotaryFromAngles, YaRN
 from .sampling import Greedy, Sample
-from .ssm import CausalConv, LSTMCell, Mamba, Mamba2
+from .ssm import CausalConv, CausalConvSilu, LSTMCell, Mamba, Mamba2
 
 __all__ = [
     "FFN",
@@ -113,10 +117,12 @@ __all__ = [
     "AxialRotary",
     "BatchNorm",
     "BitLinear",
+    "BlockSparseAttention",
     "Broadcast",
     "Cache",
     "Cast",
     "CausalConv",
+    "CausalConvSilu",
     "Clip",
     "Compare",
     "Concat",
@@ -129,6 +135,7 @@ __all__ = [
     "DType",
     "Dim",
     "Div",
+    "DualRMSNorm",
     "Elu",
     "Embedding",
     "Erf",
@@ -136,6 +143,7 @@ __all__ = [
     "FloorDiv",
     "FullLike",
     "GatedDelta",
+    "GatedResidualRMSNorm",
     "Gather",
     "Gelu",
     "GptOssMoE",
@@ -165,6 +173,7 @@ __all__ = [
     "Model",
     "Mul",
     "Output",
+    "PackedSwiGLU",
     "Pad",
     "Permute",
     "Pool",
@@ -200,6 +209,7 @@ __all__ = [
     "SplitHeads",
     "Sqrt",
     "Stack",
+    "StridedCausalConv",
     "Sub",
     "Sum",
     "SwiGLU",

@@ -74,11 +74,10 @@ REDWOOD_KERNEL RedwoodStatus redwood_metal_gated_residual_rmsnorm(
 }
 
 REDWOOD_KERNEL const char *redwood_metal_gated_residual_rmsnorm_rdl(void) {
-    return "from redwood.rdl import Mul, ResidualRMSNorm, Tensor\n"
+    return "from redwood.rdl import GatedResidualRMSNorm, Tensor\n"
            "from redwood.compiler.kernels.bindings import _contiguous_strides\n"
            "def pattern(x: Tensor, gate: Tensor, value: Tensor, weight: Tensor, *, eps: float = 1e-6):\n"
-           "    residual, normalized = ResidualRMSNorm(x, Mul(gate, value), eps=eps)\n"
-           "    return residual, Mul(normalized, weight)\n"
+           "    return GatedResidualRMSNorm(x, gate, value, weight, eps=eps)\n"
            "def bind(c):\n"
            "    x, gate, value, weight = (c.inputs[name] for name in ('x', 'gate', 'value', 'weight'))\n"
            "    rows, groups, width = x.shape\n"

@@ -98,12 +98,12 @@ REDWOOD_KERNEL RedwoodStatus redwood_metal_dual_rmsnorm(
 }
 
 REDWOOD_KERNEL const char *redwood_metal_dual_rmsnorm_rdl(void) {
-    return "from redwood.rdl import RMSNorm, ResidualRMSNorm, Tensor\n"
+    return "from redwood.rdl import DualRMSNorm, Tensor\n"
            "from redwood.compiler.kernels.bindings import _contiguous_strides, _product\n"
            "def pattern(x: Tensor, weight: Tensor, residual: Tensor, next_weight: Tensor, *,\n"
            "            eps: float, next_eps: float, weight_offset: float) -> tuple[Tensor, ...]:\n"
-           "    update = RMSNorm(x, weight=weight, weight_offset=weight_offset, eps=eps, dtype='bf16')\n"
-           "    return ResidualRMSNorm(residual, update, weight=next_weight, weight_offset=weight_offset, eps=next_eps, dtype='bf16')\n"
+           "    return DualRMSNorm(x, weight, residual, next_weight, eps=eps, next_eps=next_eps,\n"
+           "                       weight_offset=weight_offset, dtype='bf16')\n"
            "def bind(c):\n"
            "    x, w, r, nw = (c.inputs[name] for name in ('x', 'weight', 'residual', 'next_weight'))\n"
            "    if not x.shape or w.shape != x.shape[-1:] or nw.shape != w.shape or x.shape != r.shape:\n"

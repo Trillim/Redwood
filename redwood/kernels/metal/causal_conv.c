@@ -176,17 +176,17 @@ REDWOOD_KERNEL RedwoodStatus redwood_metal_causal_conv(
 }
 
 REDWOOD_KERNEL const char *redwood_metal_causal_conv_rdl(void) {
-    return "from redwood.rdl import Cast, Concat, Conv, DType, Mul, Permute, Sigmoid, Silu, Slice, Tensor\n"
+    return "from redwood.rdl import Cast, CausalConvSilu, Concat, Conv, DType, Mul, Permute, Sigmoid, Slice, Tensor\n"
            "from redwood.compiler.kernels.bindings import _contiguous_strides, _DTYPE_IDS\n"
            "def pattern(x: Tensor, weight: Tensor, previous: Tensor, *, kernel: tuple, groups: int,\n"
            "            dtype: DType | None = None) -> tuple[Tensor, ...]:\n"
            "    if len(kernel) != 1 or kernel[0] < 2:\n"
            "        raise ValueError('causal convolution requires history')\n"
+           "    if dtype == 'fp32':\n"
+           "        return CausalConvSilu(x, weight, previous, kernel=kernel, groups=groups)\n"
            "    sequence = Concat((previous, Permute(x, (1, 0))), axis=1, rank=2)\n"
            "    result = Conv(sequence, weight, kernel=kernel, groups=groups)\n"
-           "    if dtype == 'fp32':\n"
-           "        result = Silu(Permute(result, (1, 0)))\n"
-           "    elif dtype:\n"
+           "    if dtype:\n"
            "        gate = Cast(Permute(result, (1, 0)), dtype)\n"
            "        result = Mul(Cast(gate, 'fp32'), Sigmoid(gate))\n"
            "    tail = Slice(sequence, axis=1, start=-(kernel[0] - 1), rank=2)\n"

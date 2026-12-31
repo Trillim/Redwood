@@ -66,15 +66,12 @@ REDWOOD_KERNEL RedwoodStatus redwood_metal_concat_swiglu_bf16(
 }
 
 REDWOOD_KERNEL const char *redwood_metal_concat_swiglu_bf16_rdl(void) {
-    return "from redwood.rdl import Cast, Concat, SiluMul, Slice, Tensor\n"
+    return "from redwood.rdl import PackedSwiGLU, Tensor\n"
            "from redwood.compiler.kernels.bindings import _contiguous_strides\n"
            "def gated(x: Tensor, *, offset: int, split: int) -> tuple[Tensor, ...]:\n"
-           "    a = Cast(Slice(x, axis=1, start=offset, stop=split, rank=2), 'fp32')\n"
-           "    b = Cast(Slice(x, axis=1, start=split, rank=2), 'fp32')\n"
-           "    return (SiluMul(a, b, dtype='bf16'),)\n"
+           "    return (PackedSwiGLU(x, offset=offset, split=split, dtype='bf16'),)\n"
            "def pattern(prefix: Tensor, x: Tensor, *, offset: int, split: int) -> tuple[Tensor, ...]:\n"
-           "    y, = gated(x, offset=offset, split=split)\n"
-           "    return (Concat((prefix, y), axis=1, rank=2),)\n"
+           "    return (PackedSwiGLU(x, offset=offset, split=split, prefix=prefix, dtype='bf16'),)\n"
            "pattern_variants = {gated: ('x', 'x')}\n"
            "def bind(c):\n"
            "    x = c.inputs['x']\n"
