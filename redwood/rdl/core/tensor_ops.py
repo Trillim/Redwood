@@ -81,6 +81,11 @@ def Constant(
     return _Operator("constant", args, outputs=((None, dtype),)).outputs[0]
 
 
+def Materialize(x: Tensor) -> Tensor:
+    """Evaluate a constant expression once during compilation and store its result."""
+    return _Operator("materialize", _UnaryArgs(x=x)).outputs[0]
+
+
 def Shape(x: Tensor) -> Tensor:
     """Return the runtime dimensions as a rank-one int64 tensor."""
     return _Operator("shape", _UnaryArgs(x=x), outputs=((None, "int64"),)).outputs[0]

@@ -51,6 +51,8 @@ A binding can also supply tokenizer or feature-extractor assets. Express an adap
 
 Redwood streams weight data from all three formats. It limits each payload read to 8 MiB and sizes conversion batches to account for padding and temporary arrays. Large weights can span many batches. A quantizer that needs one scale for a whole row or tensor can scan it twice.
 
+Explicit [materialization](rdl-graph.md#materialize) evaluates a whole expression in memory. Its temporary storage can exceed the conversion batch size.
+
 The compiler also keeps checkpoint metadata and the graph in memory. Total memory use depends on these, conversion buffers and any kernel benchmarks you enable.
 
 ### PyTorch state dictionaries
@@ -117,7 +119,9 @@ Measurements use the selected machine and thread count. Exact workloads and sear
 
 ```text
 RDL + checkpoints
-      -> validate references and infer shapes/dtypes
+      -> prune unused materializations and resolve weights
+      -> evaluate live Materialize expressions
+      -> infer shapes/dtypes for inference
       -> simplify computation and select kernels
       -> pack weights and plan execution/memory
       -> verify and publish a compiled directory

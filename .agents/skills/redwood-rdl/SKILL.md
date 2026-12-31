@@ -28,4 +28,5 @@ RDL is not only used to describe model architectures, but also to specify the co
 - For a complete model, include all steps (for example, prefill, decode, token selection and stopping conditions for LLMs)
 - Use token-major KV caches and explicit reads/writes
 - Session state persists; every `run` starts with caches populated by the previous run; reuse policies like longest common prefix can be implemented in RDL using `ReusePrefix`
+- Use `Materialize` for fixed-shape, weight-only transformations such as packing expert tables. It runs scalar kernels during compilation and holds the expression in memory.
 - Use Redwood's input/output processing functions identifiers when they fit

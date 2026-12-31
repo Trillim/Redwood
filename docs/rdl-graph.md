@@ -93,3 +93,42 @@ A model can return several outputs, such as generated `tokens` and a `truncated`
 `TensorShape((None, 128))` declares shape metadata. Most authoring functions also accept a tuple directly. `Shape(x)` is different: it creates an integer tensor containing dimensions during execution.
 
 `Tensor` is the graph value type used in function annotations. Obtain values through `Input` and operators. Use RDL control flow for decisions based on tensor values.
+
+## `Materialize`
+
+Use `Materialize(x)` for an expression that depends only on constants and checkpoint weights. For example, combine a filter and its normalization coefficients once, then use the result like any other weight.
+
+```python
+v = Constant(W["layer.weight_v"])
+g = Constant(W["layer.weight_g"])
+length = Sqrt(Sum(Mul(v, v), axes=(1, 2), keepdims=True))
+weight = Materialize(Mul(v, Div(g, length)))
+y = Conv(x, weight, kernel=(3,))
+```
+
+Redwood discards unused expressions first. It evaluates each live declaration with scalar CPU kernels during compilation, including when targeting Metal. Reference the resulting tensor in multiple places to share the work. Weights used only to build it stay out of the final model.
+
+The result must have a fixed shape and a regular integer, boolean or floating-point dtype. Use a regular integer tensor for custom packed codes. Built-in packed dtypes such as `grp_int4` cannot be direct results of `Materialize`. Inputs, cache access, randomness and runtime loops cannot supply a materialized value.
+
+### Preparing packed weights
+
+When a checkpoint stores packed rows in the wrong order for your kernel, transform the integer codes once. For example, this transposes a matrix of stored words and preserves the packing inside each word.
+
+```python
+codes = Constant(Weight(f"{W.root}.codes", raw=True))
+packed_rows = Materialize(Permute(codes, (1, 0)))
+```
+
+Use `packed_rows` in the inference graph and reorder any matching scale tables consistently. If a checkpoint stores one matrix per expert, you can also assemble a bank in expert order without expanding the codes.
+
+```python
+parts = tuple(
+    Constant(Weight(f"{W.root}.experts.{i}.down_proj.weight", raw=True))
+    for i in range(expert_count)
+)
+bank = Materialize(Stack(parts, axis=0, rank=2))
+```
+
+To keep the original layout and decode during inference, use the raw tensor directly. To store decoded weights, wrap the entire constant decoding expression in `Materialize`. A decoded matrix can be much larger than the packed codes.
+
+Choose the boundary carefully. The compiler holds the working tensors in memory and uses temporary disk space. A large expression can exhaust memory. A dry run infers the result without executing the expression.

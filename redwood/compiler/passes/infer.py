@@ -1361,7 +1361,9 @@ def _ordinary(
         _store(state, output, shape, args.dtype)
     elif isinstance(args, _UnaryArgs):
         shape = _shape(state, args.x)
-        if op == "shape":
+        if op == "materialize":
+            _store(state, output, shape, _dtype(state, args.x))
+        elif op == "shape":
             # Shape values are nonnegative int64 dimensions, even when their arithmetic has loose bounds.
             values = tuple(
                 replace(
