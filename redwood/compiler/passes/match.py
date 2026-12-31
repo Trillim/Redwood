@@ -1040,21 +1040,6 @@ def _output_binding(tensor: Tensor, state: _MatchingState) -> _TensorBinding:
     )
 
 
-def _materialized_input(tensor: Tensor, binding: _TensorBinding) -> _TensorBinding:
-    producer = tensor._producer
-    if (
-        producer is None
-        or not isinstance(producer.args, _ConstructArgs)
-        or binding.storage_shape is None
-        or not binding.strides
-        or any(stride.value == 0 for stride in binding.strides)
-    ):
-        return binding
-    return replace(
-        binding, strides=_contiguous_strides(binding.shape), storage_shape=None
-    )
-
-
 def _tensor_binding(tensor: Tensor, state: _MatchingState) -> _TensorBinding:
     inference = state.inference
     info = inference.tensors[tensor]
@@ -1119,6 +1104,21 @@ def _tensor_binding(tensor: Tensor, state: _MatchingState) -> _TensorBinding:
             info.values,
         )
     return result
+
+
+def _materialized_input(tensor: Tensor, binding: _TensorBinding) -> _TensorBinding:
+    producer = tensor._producer
+    if (
+        producer is None
+        or not isinstance(producer.args, _ConstructArgs)
+        or binding.storage_shape is None
+        or not binding.strides
+        or any(stride.value == 0 for stride in binding.strides)
+    ):
+        return binding
+    return replace(
+        binding, strides=_contiguous_strides(binding.shape), storage_shape=None
+    )
 
 
 def _tensor_arguments(value: object, name: str) -> dict[str, Tensor]:
