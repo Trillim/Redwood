@@ -29,6 +29,7 @@ from ...rdl.core.core_pydantic_models import (
     _PermuteArgs,
     _RandomArgs,
     _ReshapeArgs,
+    _ScatterArgs,
     _SelectArgs,
     _UnaryArgs,
     _WhileArgs,
@@ -437,6 +438,42 @@ def _weight_view(
     return tensor, ()
 
 
+def _expose_updates(region: _Region, replacements: dict[Tensor, Tensor]) -> None:
+    # Expose functional updates before ordering and simplifying the caller.
+    # A wrapper here hides both fusion inputs and direct writes to the caller's cache.
+    operators: list[_Operator] = []
+    for operator in region.operators:
+        for body in operator.regions:
+            _expose_updates(body, replacements)
+        if isinstance(operator.args, _ConstructArgs):
+            body = operator.regions[0]
+            if _returns_update(body):
+                operators.extend(body.operators)
+                replacements.update(zip(operator.outputs, body.outputs, strict=True))
+                continue
+        operators.append(operator)
+    region.operators = tuple(operators)
+    if replacements:
+        # A parent construct may forward all the same outputs again.
+        region.outputs = tuple(replacements.get(t, t) for t in region.outputs)
+
+
+def _returns_update(body: _Region) -> bool:
+    if body.reads or body.writes or not body.outputs:
+        return False
+    producer = body.outputs[0]._producer
+    if (
+        producer is None
+        or producer.outputs != body.outputs
+        or producer not in body.operators
+    ):
+        return False
+    args = producer.args
+    return isinstance(args, _WhileArgs) or (
+        isinstance(args, _ScatterArgs) and args.mode == "replace" and args.mask is None
+    )
+
+
 def _simplify(region: _Region, state: _OptimizationState) -> None:
     operators: list[_Operator] = []
     common: dict[Hashable, _Operator] = {}
@@ -618,6 +655,11 @@ def _optimize(graph: Graph, inference: _Inference | None = None) -> bool:
     if graph._region is None:
         raise ValueError("graph must be completed before optimization")
     state = _OptimizationState(inference)
+    _expose_updates(graph._region, state.replacements)
+    if state.replacements:
+        _replace_tensors(graph, state.replacements)
+        state.replacements.clear()
+        state.changed = True
     _weight_casts(graph, state)
     _simplify(graph._region, state)
     _replace_tensors(graph, state.replacements)
