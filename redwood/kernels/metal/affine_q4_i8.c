@@ -12,7 +12,7 @@ typedef struct {
 #if defined(__METAL_VERSION__)
 
 kernel void prepare_groups(
-    device const ushort4 *x [[buffer(0)]], device float4 *values [[buffer(1)]],
+    device const ushort4 *x [[buffer(0)]], device half4 *values [[buffer(1)]],
     constant Parameters &p [[buffer(2)]], device atomic_uint *error [[buffer(3)]],
     uint2 id [[thread_position_in_grid]], uint lane [[thread_index_in_simdgroup]]
 ) {
@@ -26,33 +26,52 @@ kernel void prepare_groups(
     }
     float2 peak = max(magnitude.xy, magnitude.zw);
     float multiplier = precise::divide(127.0f, max(1e-5f, simd_max(max(peak.x, peak.y))));
-    values[i] = precise::divide(rint(a * multiplier), float4(multiplier));
-    values[i + 32] = precise::divide(rint(b * multiplier), float4(multiplier));
-}
-
-static inline float4 unpack(ushort bits, float offset, float scale) {
-    ushort4 codes = ushort4(bits) & ushort4(15, 240, 3840, 61440);
-    float4 factors(1, 1.0f / 16, 1.0f / 256, 1.0f / 4096);
-    return (float4(codes) * factors + offset) * scale;
+    a = rint(a * multiplier);
+    b = rint(b * multiplier);
+    // A signed 8-bit code times a nibble is at most 1905, exact in half.
+    // Fold the shifts into the codes once. Accumulate and rescale in FP32.
+    constexpr float4 adjust(1, 0x1p-4f, 0x1p-8f, 0x1p-12f);
+    values[i] = half4(a * adjust);
+    values[i + 32] = half4(b * adjust);
+    float sum = simd_sum(dot(a + b, float4(1)));
+    if (!lane) {
+        auto stats = reinterpret_cast<device float2 *>(values + p.tokens * (p.width / 4));
+        // Eight lanes consume each group, sharing its offset correction.
+        stats[i / 64] = float2(precise::divide(1.0f, multiplier), sum * (1.0f / 8));
+    }
 }
 
 kernel void project(
-    device const float4 *x [[buffer(0)]], device const ushort *packed [[buffer(1)]],
+    device const half4 *x [[buffer(0)]], device const ushort *packed [[buffer(1)]],
     device const half *scales [[buffer(2)]], device const half *offsets [[buffer(3)]],
     device bfloat *out [[buffer(4)]], constant Parameters &p [[buffer(5)]],
     uint2 id [[thread_position_in_grid]], uint lane [[thread_index_in_simdgroup]]
 ) {
-    size_t col = id.x / 32, groups = p.width / 256;
-    x += id.y * (p.width / 4) + lane;
-    packed += col * groups * 64 + lane;
-    float sum = 0;
-    for (size_t g = 0; g < groups; ++g) {
-        float s = scales[col * groups + g], z = offsets[col * groups + g];
-        sum += dot(x[g * 64], unpack(packed[g * 64], z, s));
-        sum += dot(x[g * 64 + 32], unpack(packed[g * 64 + 32], z, s));
+    constexpr uint words = 8;
+    uint col = id.x / 32, groups = uint(p.width / 256);
+    size_t base = size_t(col) * groups;
+    constexpr ushort4 mask(15, 240, 3840, 61440);
+    auto stats = reinterpret_cast<device const float2 *>(x + p.tokens * (p.width / 4)) + size_t(id.y) * groups;
+    x += id.y * (p.width / 4);
+    packed += base * 64;
+    float value = 0;
+    for (uint i = lane * words; i < groups * 64; i += 32 * words) {
+        uint g = i / 64;
+        float4 products = 0;
+        #pragma unroll
+        for (uint b = 0; b < words; b += 4) {
+            ushort4 bits = *reinterpret_cast<device const packed_ushort4 *>(packed + i + b);
+            #pragma unroll
+            for (uint j = 0; j < 4; ++j) {
+                products += float4(x[i + b + j] * half4(ushort4(bits[j]) & mask));
+            }
+        }
+        float z = offsets[base + g], scale = scales[base + g];
+        float2 factors = stats[g];
+        value += (dot(products, float4(1)) + factors.y * z) * (scale * factors.x);
     }
-    sum = simd_sum(sum);
-    if (!lane) out[id.y * p.outputs + col] = bfloat(sum);
+    value = simd_sum(value);
+    if (!lane) out[id.y * p.outputs + col] = bfloat(value);
 }
 
 #else
@@ -70,7 +89,10 @@ static RedwoodStatus requirements(const void *parameters, size_t *inputs, size_t
         return REDWOOD_ERROR;
     }
     inputs[3] = inputs[2];
-    if (!redwood_packed_payload_size(p->tokens, p->width, REDWOOD_FP32, scratch)) return REDWOOD_ERROR;
+    // Half codes followed by one float2 per group.
+    if (!redwood_packed_payload_size(p->tokens, p->width / 256 * 260, REDWOOD_FP16, scratch)) {
+        return REDWOOD_ERROR;
+    }
     return REDWOOD_OK;
 }
 
@@ -90,7 +112,7 @@ REDWOOD_KERNEL RedwoodStatus redwood_metal_affine_q4_i8(
     const RedwoodMetalBinding inputs_and_output[] = {
         {scratch, 0}, {inputs[1], 0}, {inputs[2], 0}, {inputs[3], 0}, {outputs[0], 0}, {p, sizeof(*p)}
     };
-    const RedwoodMetalGrid grid = {{p->outputs * 32, p->tokens, 1}, {128, 1, 1}};
+    const RedwoodMetalGrid grid = {{p->outputs * 32, p->tokens, 1}, {32, 1, 1}};
     return REDWOOD_METAL_DISPATCH(context, redwood_metal_affine_q4_i8, "project", inputs_and_output, grid);
 }
 
