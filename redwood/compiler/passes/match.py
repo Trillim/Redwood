@@ -594,9 +594,14 @@ def _captures(
     outputs: tuple[Tensor, ...],
     state: _MatchingState,
 ) -> Iterator[dict[str, Tensor]]:
-    @cache
     def metadata(tensor: Tensor) -> bool:
+        # Only the pattern determines this, independently of the target operator.
         tensor = _template_value(tensor, state)
+        if tensor not in template.metadata:
+            template.metadata[tensor] = is_metadata(tensor)
+        return template.metadata[tensor]
+
+    def is_metadata(tensor: Tensor) -> bool:
         if tensor in template.inputs or tensor._producer is None:
             return False
         operator = tensor._producer
