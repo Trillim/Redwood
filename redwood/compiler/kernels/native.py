@@ -6,7 +6,7 @@ import shutil
 import sys
 from contextlib import ExitStack
 from pathlib import Path
-from tempfile import TemporaryDirectory
+from tempfile import NamedTemporaryFile
 from typing import cast
 
 from .kernel_dataclasses import _Backend, _ParameterField, _ParameterSchema
@@ -18,11 +18,17 @@ atexit.register(_LOADED_FILES.close)
 def _load_library(path: Path) -> c.CDLL:
     # dlopen caches filenames; a private copy permits rebuilding the custom library.
     with ExitStack() as temporary:
-        directory = Path(
-            temporary.enter_context(TemporaryDirectory(prefix="redwood-kernel-load-"))
+        # NFS can retain a mapped file under a hidden name until unload.
+        # Avoid a private directory that would still be busy during cleanup.
+        target = temporary.enter_context(
+            NamedTemporaryFile(
+                prefix="redwood-kernel-load-", suffix=path.suffix, delete_on_close=False
+            )
         )
-        copy = directory / path.name
-        shutil.copyfile(path, copy)
+        with path.open("rb") as source:
+            shutil.copyfileobj(source, target)
+        target.close()
+        copy = Path(target.name)
         library = c.CDLL(str(copy))
         if sys.platform == "win32":
             release = c.WinDLL("kernel32").FreeLibrary
