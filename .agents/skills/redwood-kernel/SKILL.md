@@ -9,7 +9,7 @@ description: Implement, optimize or review Redwood CPU kernels in C and Metal ke
 
 - **No heap allocations or variable-length stack arrays.** Use supplied buffers, declared scratch and fixed-size stack temporaries.
 - **No retained invocation pointers.** Finish all CPU tasks before returning.
-- **No capability detection.** Leave device, OS, vendor and instruction probes to the backend. Keep capability bits in the capabilities export. Do not branch on compiler feature macros such as `FP_FAST_FMAF` or `__FMA__`.
+- **No capability detection.** Leave device, OS, vendor and instruction probes to the backend. Keep capability bits in the capabilities export. Do not branch on target architecture or instruction macros such as `__aarch64__`, `__x86_64__`, `FP_FAST_FMAF` or `__FMA__`. Choose tiles and instruction paths using workload shape and worker count. Reserve platform guards for platform APIs.
 - **No floating-point mode probes or changes.** Never use `fegetround()`, Arm FPCR or x86 MXCSR. Express required rounding in the math. Keep checks for nonfinite values, invalid scales and lossy conversions.
 - **No mixing capability sets.** Give each hardware or library variant its own file and symbols. Never add capability bits to influence selection.
 - **No explicit SIMD in scalar kernels.** Apply instruction-specific target attributes only to compute functions. Metadata and memory callbacks must run on the baseline architecture.

@@ -81,17 +81,12 @@ static size_t block_m(const Parameters *p) {
 }
 
 static bool bf16_projection(const Parameters *p) {
-#if defined(__APPLE__)
     return p->a_dtype == REDWOOD_BF16 && p->b_dtype == REDWOOD_BF16 &&
         p->out_dtype == REDWOOD_BF16 &&
         p->linear_dtype == REDWOOD_BF16 && p->bias_dtype == REDWOOD_BF16 &&
         p->rank == 0 && p->batches == 1 &&
         p->a_col_stride == 1 && p->a_row_stride == p->k &&
         p->b_row_stride == 1 && p->b_col_stride == p->k;
-#else
-    (void)p;
-    return false;
-#endif
 }
 
 static bool small(const Parameters *p) {
@@ -480,7 +475,7 @@ static RedwoodStatus project(void *opaque, size_t index, size_t worker) {
 typedef struct {
     const Task *task;
     float *activation;
-    size_t rows, width;
+    size_t rows;
 } WideProjection;
 
 static RedwoodStatus project_wide(void *opaque, size_t index, size_t worker) {
@@ -492,9 +487,7 @@ static RedwoodStatus project_wide(void *opaque, size_t index, size_t worker) {
     if (task->context->is_cancelled(task->context->cancellation_context)) {
         return REDWOOD_CANCELLED;
     }
-    size_t tiles = p->n / job->width + (p->n % job->width != 0);
-    size_t row = index / tiles * job->rows, column = index % tiles * job->width;
-    size_t width = p->n - column < job->width ? p->n - column : job->width;
+    size_t row = index * job->rows;
     size_t rows = p->m - row < job->rows ? p->m - row : job->rows;
     size_t start = row * p->k;
     const float *input;
@@ -517,16 +510,15 @@ static RedwoodStatus project_wide(void *opaque, size_t index, size_t worker) {
     if (task->context->is_cancelled(task->context->cancellation_context)) {
         return REDWOOD_CANCELLED;
     }
-    float *output = (float *)task->output + row * p->n + column;
-    const float *weight = (const float *)task->b + column * p->k;
-    blas->sgemm(101, 111, 112, (int)rows, (int)width, (int)p->k, 1.0f,
-                input, (int)p->k, weight, (int)p->k, 0.0f, output, (int)p->n);
-    const float *bias = (const float *)task->bias + column;
+    float *output = (float *)task->output + row * p->n;
+    blas->sgemm(101, 111, 112, (int)rows, (int)p->n, (int)p->k, 1.0f,
+                input, (int)p->k, task->b, (int)p->k, 0.0f, output, (int)p->n);
+    const float *bias = task->bias;
     for (size_t r = 0; r < rows; ++r) {
         if ((r & 15) == 0 && task->context->is_cancelled(task->context->cancellation_context)) {
             return REDWOOD_CANCELLED;
         }
-        for (size_t c = 0; c < width; ++c) {
+        for (size_t c = 0; c < p->n; ++c) {
             output[r * p->n + c] += bias[c];
         }
     }
@@ -551,43 +543,14 @@ REDWOOD_KERNEL RedwoodStatus redwood_scalar_blas_linear_bias(void *const *output
             context->thread_pool->run(context->thread_pool->context, count, small_project, &task);
     }
     if (wide_projection(p)) {
-        const RedwoodThreadPool *pool = context->thread_pool;
-        size_t target = pool->worker_count <= 1 ? 1 : (pool->worker_count < 16 ? pool->worker_count * 2 : 32);
-#if defined(__x86_64__)
-        /* Reuse the weight matrix across more rows per BLAS call. */
-        if (pool->worker_count && p->m / pool->worker_count >= 128) {
-            target = pool->worker_count;
-        }
-#endif
+        size_t workers = context->thread_pool->worker_count;
+        size_t target = workers <= 1 ? 1 : (workers < LANES / 2 ? workers * 2 : LANES);
         size_t rows = p->m / target + (p->m % target != 0);
-        size_t limit = 256;
-#if defined(__APPLE__) && defined(__aarch64__)
-        const RedwoodBlas *blas = redwood_blas(context);
-        if (pool->worker_count == 1 && blas->get_threading && blas->set_threading) {
-            /* Reuse weights across more rows while bounding work between cancellation checks. */
-            limit = (UINT64_C(1) << 32) / (p->n * p->k);
-        }
-#endif
+        size_t limit = workers == 1 ? (UINT64_C(1) << 32) / (p->n * p->k) : 256;
         rows = rows >= limit ? limit : (rows + 15) / 16 * 16;
         const Task task = {outputs[0], inputs[0], inputs[1], inputs[2], p, context};
-        size_t width = p->n;
-#if defined(__x86_64__)
-        /* Split short FP32 projections by output channel to pack each weight once. */
-        if (p->a_dtype == REDWOOD_FP32 && p->m <= limit && pool->worker_count > 1 &&
-            p->n / pool->worker_count >= 32 && p->n % (16 * pool->worker_count) == 0) {
-            rows = p->m;
-            width = p->n / pool->worker_count;
-        }
-#elif defined(__APPLE__) && defined(__aarch64__)
-        /* Tile both dimensions to reuse weights without idling workers. */
-        if (pool->worker_count > 1 && p->a_dtype == REDWOOD_FP32 && p->m >= 512 && p->n >= 512 && p->k >= 512 &&
-            ((p->m + 255) / 256) * ((p->n + 255) / 256) >= pool->worker_count) {
-            rows = 256;
-            width = 256;
-        }
-#endif
-        WideProjection job = {&task, scratch, rows, width};
-        size_t count = (p->m / rows + (p->m % rows != 0)) * (p->n / width + (p->n % width != 0));
+        WideProjection job = {&task, scratch, rows};
+        size_t count = p->m / rows + (p->m % rows != 0);
         return redwood_run_blas(context, count, project_wide, &job);
     }
     size_t rows = p->m / block_m(p) + (p->m % block_m(p) != 0);

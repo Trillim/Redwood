@@ -24,8 +24,9 @@ _FORBIDDEN = re.compile(
     r"\b(?:malloc|calloc|realloc|free|aligned_alloc|posix_memalign|_?alloca|__builtin_alloca\w*|"
     r"mmap|VirtualAlloc|_aligned_malloc|pthread_create|thrd_create|CreateThread|_beginthreadex?|"
     r"dlopen|dlsym|LoadLibrary\w*|GetProcAddress|__builtin_cpu_\w+|__\w*cpuid\w*|"
-    r"(?:__)?FP_FAST_FMA\w*|__ARM_FEATURE_\w+|__(?:FMA|AVX|AMX|SSE)\w*__|"
-    r"getauxval|sysctlbyname|IsProcessorFeaturePresent|__get_cpuid_count|__builtin_arm_[gs]et_fpscr|fegetround|fesetround|fegetenv|fesetenv|feholdexcept|"
+    r"__(?:aarch64|arm64|arm|x86_64|amd64|i[3-6]86)(?:__)?|_M_(?:X64|AMD64|IX86|ARM\w*)|"
+    r"(?:__)?FP_FAST_FMA\w*|__ARM_(?:ARCH|FEATURE|NEON)\w*|__(?:FMA|F16C|AVX|AMX|SSE|SSSE)\w*__|"
+    r"getauxval|elf_aux_info|sysctl|sysctlbyname|IsProcessorFeaturePresent|__get_cpuid_count|__builtin_arm_[gs]et_fpscr|fegetround|fesetround|fegetenv|fesetenv|feholdexcept|"
     r"feupdateenv|__builtin_ia32_[ls][dt]mxcsr|_mm_[gs]etcsr|_MM_[GS]ET_\w+_MODE|_controlfp\w*)\b|#\s*pragma\s+omp\b"
 )
 _EXPORT = re.compile(
@@ -312,7 +313,7 @@ def _check(path: Path, symbols: set[str]) -> Iterator[str]:
     ):
         if not re.search(r"\b(?:static|REDWOOD_KERNEL|else|return)\b", helper[1]):
             yield f"helper {helper[2]} must be static"
-    for identifier in sorted(set(_FORBIDDEN.findall(code))):
+    for identifier in sorted(set(_FORBIDDEN.findall(re.sub(_LITERAL, " ", source)))):
         yield f"forbidden kernel facility {identifier}"
     if re.search(r"\b(?:fpcr|fpscr|mxcsr|ldmxcsr|stmxcsr)\b", host, re.IGNORECASE):
         yield "do not access floating-point control registers"

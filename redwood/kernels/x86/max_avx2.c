@@ -378,13 +378,6 @@ REDWOOD_AVX2 static float native_float(const void *data, size_t index, uint32_t 
     if (dtype == REDWOOD_BF16) {
         return redwood_bf16(value);
     }
-#if defined(__aarch64__) && defined(__FLT16_MANT_DIG__)
-    if ((value & 0x7c00) != 0x7c00) {
-        __extension__ _Float16 half;
-        memcpy(&half, &value, sizeof(half));
-        return (float)half;
-    }
-#endif
     return redwood_fp16(value);
 }
 
