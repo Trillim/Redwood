@@ -135,6 +135,41 @@ static void convert_chunk(
     }
 }
 
+enum { TRANSPOSE_ROWS = 32, TRANSPOSE_COLUMNS = 256 };
+
+static RedwoodStatus transpose_bf16(void *opaque, size_t tile, size_t worker) {
+    (void)worker;
+    const Task *task = opaque;
+    const Parameters *p = task->p;
+    size_t rows = p->shape[0], columns = p->shape[1];
+    size_t tiles = (columns + TRANSPOSE_COLUMNS - 1) / TRANSPOSE_COLUMNS;
+    size_t row = tile / tiles * TRANSPOSE_ROWS;
+    size_t col = tile % tiles * TRANSPOSE_COLUMNS;
+    size_t end = rows - row < TRANSPOSE_ROWS ? rows : row + TRANSPOSE_ROWS;
+    size_t stop = columns - col < TRANSPOSE_COLUMNS ? columns : col + TRANSPOSE_COLUMNS;
+    for (size_t j = col; j < stop; j += 4) {
+        if (task->context->is_cancelled(task->context->cancellation_context)) {
+            return REDWOOD_CANCELLED;
+        }
+        for (size_t i = row; i < end; i += 4) {
+            // Interleave four contiguous column slices into four output rows.
+            uint16x4x4_t block;
+            for (size_t c = 0; c < 4; ++c) {
+                uint32x4_t bits;
+                memcpy(&bits, task->input + ((j + c) * p->strides[1] + i) * sizeof(float), sizeof(bits));
+                block.val[c] = narrow_bf16(bits);
+            }
+            uint16_t values[16];
+            vst4_u16(values, block);
+            for (size_t r = 0; r < 4; ++r) {
+                memcpy(task->output + ((i + r) * columns + j) * sizeof(uint16_t),
+                       values + r * 4, 4 * sizeof(uint16_t));
+            }
+        }
+    }
+    return REDWOOD_OK;
+}
+
 static RedwoodStatus apply(void *opaque, size_t tile, size_t worker) {
     (void)worker;
     const Task *task = opaque;
@@ -187,6 +222,13 @@ REDWOOD_KERNEL RedwoodStatus redwood_neon_cast(
         redwood_itemsize(p->input_dtype), redwood_itemsize(p->output_dtype),
         redwood_contiguous(p->rank, p->shape, p->strides)
     };
+    if (p->rank == 2 && p->input_dtype == REDWOOD_FP32 && p->output_dtype == REDWOOD_BF16 &&
+        p->strides[0] == 1 && p->strides[1] >= p->shape[0] &&
+        p->shape[0] % 4 == 0 && p->shape[1] % 4 == 0) {
+        size_t rows = (p->shape[0] + TRANSPOSE_ROWS - 1) / TRANSPOSE_ROWS;
+        size_t cols = (p->shape[1] + TRANSPOSE_COLUMNS - 1) / TRANSPOSE_COLUMNS;
+        return context->thread_pool->run(context->thread_pool->context, rows * cols, transpose_bf16, &task);
+    }
     size_t tiles = p->count / TILE_ELEMENTS + (p->count % TILE_ELEMENTS != 0);
     if (tiles > 1 && context->thread_pool->worker_count > 1) {
         return context->thread_pool->run(context->thread_pool->context, tiles, apply, &task);

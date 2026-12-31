@@ -53,7 +53,15 @@ typedef struct {
 } Task;
 
 #if defined(__APPLE__)
-enum { PANEL_COLUMNS = 256 };
+enum {
+    PANEL_COLUMNS = 256, TILE_ROWS = 1024, TILE_DEPTH = 2048, PANEL_WORKERS = 24,
+    MAX_WIDTH = 16384, MAX_ACTIVATIONS = 64 * 1024 * 1024
+};
+
+static bool tiled_prefill(const Parameters *p) {
+    return p->output_dtype == REDWOOD_BF16 && p->tokens >= 2048 &&
+           p->width >= 2048 && p->outputs >= 2048;
+}
 
 static size_t panel_rows(const Parameters *p) {
     size_t limit = (2 * 1024 * 1024) / (p->width + PANEL_COLUMNS);
@@ -61,11 +69,18 @@ static size_t panel_rows(const Parameters *p) {
 }
 
 static size_t prefill_bytes(const Parameters *p) {
-    if (p->tokens < 96 || p->outputs < 128 || p->width < 256 || p->width > 4096) {
-        return 0;
+    if (p->tokens < 96 || p->outputs < 128 || p->width < 256) return 0;
+    // Cover narrower runtime widths even when the upper bound uses the i8mm path.
+    if (tiled_prefill(p)) {
+        size_t width = p->width < MAX_WIDTH ? p->width : MAX_WIDTH;
+        size_t activation = p->tokens < MAX_ACTIVATIONS / width ? p->tokens * width : MAX_ACTIVATIONS;
+        size_t panels = PANEL_WORKERS * PANEL_COLUMNS * (TILE_DEPTH + TILE_ROWS);
+        return (activation + panels) * sizeof(float);
     }
-    size_t rows = panel_rows(p);
-    return ((rows + PANEL_COLUMNS) * p->width + rows * PANEL_COLUMNS) * sizeof(float);
+    size_t width = p->width < 4096 ? p->width : 4096;
+    size_t capacity = 2 * 1024 * 1024;
+    if (p->tokens < capacity / (width + PANEL_COLUMNS)) capacity = p->tokens * (width + PANEL_COLUMNS);
+    return (capacity + PANEL_COLUMNS * width) * sizeof(float);
 }
 #endif
 
@@ -330,7 +345,7 @@ static uint16x4_t to_bf16(float32x4_t values) {
 typedef struct {
     const Task *task;
     float *input;
-    size_t row, rows, columns;
+    size_t row, rows, columns, height, depth;
 } Panel;
 
 static RedwoodStatus expand_input(void *opaque, size_t tile, size_t worker) {
@@ -354,33 +369,41 @@ static RedwoodStatus prefill_columns(void *opaque, size_t tile, size_t worker) {
     const Task *task = panel->task;
     const RedwoodBlas *blas = redwood_blas(task->context);
     const Parameters *p = task->p;
-    size_t row = panel->row, rows = panel->rows;
-    size_t col = tile * panel->columns;
+    size_t tiles = (p->outputs + panel->columns - 1) / panel->columns;
+    size_t offset = (tile / tiles) * panel->height;
+    size_t row = panel->row + offset;
+    size_t rows = panel->rows - offset;
+    if (rows > panel->height) rows = panel->height;
+    size_t col = (tile % tiles) * panel->columns;
     size_t cols = p->outputs - col < panel->columns ? p->outputs - col : panel->columns;
-    float *input = panel->input;
-    float *weights = input + rows * p->width + worker * panel->columns * (p->width + rows);
-    float *totals = weights + panel->columns * p->width;
-    if (task->context->is_cancelled(task->context->cancellation_context)) {
-        return REDWOOD_CANCELLED;
-    }
-
-    // INT8 times a BF16 scale fits exactly in the FP32 significand.
-    for (size_t c = 0; c < cols; ++c) {
-        for (size_t k = 0; k < p->width; k += 32) {
-            float scale = weight_scale(task, col + c, k);
-            const int8_t *w = task->weight + (col + c) * p->width + k;
-            float *dst = weights + c * p->width + k;
-            for (size_t j = 0; j < 32; j += 8) {
-                int16x8_t values = vmovl_s8(vld1_s8(w + j));
-                float32x4_t lo = vcvtq_f32_s32(vmovl_s16(vget_low_s16(values)));
-                float32x4_t hi = vcvtq_f32_s32(vmovl_high_s16(values));
-                vst1q_f32(dst + j, vmulq_n_f32(lo, scale));
-                vst1q_f32(dst + j + 4, vmulq_n_f32(hi, scale));
+    size_t depth = panel->depth;
+    float *input = panel->input + offset * p->width;
+    float *weights = panel->input + panel->rows * p->width +
+                     worker * panel->columns * (depth + panel->height);
+    float *totals = weights + panel->columns * depth;
+    for (size_t start = 0; start < p->width; start += depth) {
+        if (task->context->is_cancelled(task->context->cancellation_context)) {
+            return REDWOOD_CANCELLED;
+        }
+        size_t count = p->width - start < depth ? p->width - start : depth;
+        // INT8 times a BF16 scale fits exactly in the FP32 significand.
+        for (size_t c = 0; c < cols; ++c) {
+            for (size_t k = start; k < start + count; k += 32) {
+                float scale = weight_scale(task, col + c, k);
+                const int8_t *w = task->weight + (col + c) * p->width + k;
+                float *dst = weights + c * count + (k - start);
+                for (size_t j = 0; j < 32; j += 8) {
+                    int16x8_t values = vmovl_s8(vld1_s8(w + j));
+                    float32x4_t lo = vcvtq_f32_s32(vmovl_s16(vget_low_s16(values)));
+                    float32x4_t hi = vcvtq_f32_s32(vmovl_high_s16(values));
+                    vst1q_f32(dst + j, vmulq_n_f32(lo, scale));
+                    vst1q_f32(dst + j + 4, vmulq_n_f32(hi, scale));
+                }
             }
         }
+        blas->sgemm(101, 111, 112, (int)rows, (int)cols, (int)count, 1.0f,
+                    input + start, (int)p->width, weights, (int)count, start ? 1.0f : 0.0f, totals, (int)cols);
     }
-    blas->sgemm(101, 111, 112, (int)rows, (int)cols, (int)p->width, 1.0f,
-                input, (int)p->width, weights, (int)p->width, 0.0f, totals, (int)cols);
     for (size_t r = 0; r < rows; ++r) {
         float scale = 1.0f / task->scales[row + r];
         size_t offset = (row + r) * p->outputs + col;
@@ -406,43 +429,24 @@ static RedwoodStatus prefill_columns(void *opaque, size_t tile, size_t worker) {
     return REDWOOD_OK;
 }
 
-static RedwoodStatus project_blas(void *opaque, size_t tile, size_t worker) {
-    const Panel *panel = opaque;
-    const RedwoodBlas *blas = redwood_blas(panel->task->context);
-    unsigned previous = blas->get_threading();
-    if (previous != 1 && blas->set_threading(1) != 0) {
-        return REDWOOD_ERROR;
-    }
-    RedwoodStatus status = prefill_columns(opaque, tile, worker);
-    if (previous != 1) {
-        blas->set_threading(previous);
-    }
-    return status;
-}
-
 static RedwoodStatus prefill(const Task *task, float *input, size_t step, size_t columns) {
     const Parameters *p = task->p;
     const RedwoodThreadPool *pool = task->context->thread_pool;
     for (size_t row = 0; row < p->tokens; row += step) {
         size_t rows = p->tokens - row < step ? p->tokens - row : step;
-        Panel panel = {task, input, row, rows, columns};
-        if (pool->worker_count == 1) {
-            for (size_t i = 0; i < rows * p->width; ++i) {
-                input[i] = task->input[row * p->width + i];
-            }
-            for (size_t col = 0; col < p->outputs; col += columns) {
-                RedwoodStatus status = prefill_columns(&panel, col / columns, 0);
-                if (status != REDWOOD_OK) {
-                    return status;
-                }
-            }
-            continue;
+        size_t height = rows, depth = p->width;
+        if (pool->worker_count > 12) {
+            if (height > TILE_ROWS) height = TILE_ROWS;
+            if (depth > TILE_DEPTH) depth = TILE_DEPTH;
         }
+        Panel panel = {task, input, row, rows, columns, height, depth};
         RedwoodStatus status = pool->run(pool->context, (rows + 15) / 16, expand_input, &panel);
         if (status != REDWOOD_OK) {
             return status;
         }
-        status = pool->run(pool->context, (p->outputs + columns - 1) / columns, project_blas, &panel);
+        size_t tiles = (p->outputs + columns - 1) / columns;
+        tiles *= (rows + height - 1) / height;
+        status = redwood_run_blas(task->context, tiles, prefill_columns, &panel);
         if (status != REDWOOD_OK) {
             return status;
         }
@@ -482,17 +486,16 @@ REDWOOD_KERNEL RedwoodStatus redwood_neon_group_int8_i8mm(
     Task task = {outputs[0], inputs[0], inputs[1], inputs[2], p, columns, context};
 #if defined(__APPLE__)
     const RedwoodBlas *blas = redwood_blas(context);
-    if (workers <= 12 && scratch && prefill_bytes(p) && blas->get_threading && blas->set_threading) {
-        if (workers == 1) {
-            unsigned previous = blas->get_threading();
-            if (previous == 1 || blas->set_threading(1) == 0) {
-                RedwoodStatus status = prefill(&task, scratch, panel_rows(p), PANEL_COLUMNS);
-                if (previous != 1) {
-                    blas->set_threading(previous);
-                }
-                return status;
-            }
-        } else if (p->output_dtype == REDWOOD_FP32) {
+    if (scratch && blas->get_threading && blas->set_threading) {
+        if (workers > 12 && workers <= PANEL_WORKERS && p->width <= MAX_WIDTH && tiled_prefill(p)) {
+            // Split both output dimensions so all workers can share one expanded input panel.
+            size_t rows = MAX_ACTIVATIONS / p->width / TILE_ROWS * TILE_ROWS;
+            return prefill(&task, scratch, rows, PANEL_COLUMNS);
+        }
+        if (workers == 1 && p->width <= 4096 && prefill_bytes(p)) {
+            return prefill(&task, scratch, panel_rows(p), PANEL_COLUMNS);
+        }
+        if (workers > 1 && workers <= 12 && p->width <= 4096 && p->output_dtype == REDWOOD_FP32) {
             // Share expanded activations and reserve private weights and sums per worker.
             size_t capacity = prefill_bytes(p) / sizeof(float);
             size_t tile = workers <= 4 && p->tokens >= 512 ? 128 : 64;

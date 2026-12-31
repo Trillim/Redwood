@@ -1441,10 +1441,8 @@ static RedwoodStatus dense_run(void *const *outputs, const void *const *inputs,
         bool direct_weights = single && direct_weight(p);
         /* With both operands directly addressable, larger tiles need no extra scratch. */
         if (!single && direct_activation(p) && direct_weight(p) && p->m >= 128) {
-            bool large = p->m >= 512 && p->n >= 1024 && p->k >= 256 &&
-                (p->m / 256) * (p->n / 256) >= context->thread_pool->worker_count;
-            height = large ? 256 : 192;
-            width = large ? 256 : 128;
+            height = 256;
+            width = 256;
             depth = 1024;
         }
         if (direct_weights) {
@@ -1567,44 +1565,25 @@ static float gelu(float value) {
     return half * shifted;
 }
 
-static inline float32x4_t exp_negative(float32x4_t x) {
-    float32x4_t original = x;
-    x = vmaxq_f32(vdupq_n_f32(-104.0f), vminq_f32(x, vdupq_n_f32(0)));
-    float32x4_t n = vrndmq_f32(vfmaq_f32(vdupq_n_f32(0.5f), x, vdupq_n_f32(1.4426950408889634f)));
-    float32x4_t r = vfmsq_f32(x, n, vdupq_n_f32(0.693359375f));
-    r = vfmaq_f32(r, n, vdupq_n_f32(0.00021219444005469058f));
-    /* Range reduction bounds |r| by ln(2)/2 for the degree-seven polynomial. */
-    float32x4_t value = vdupq_n_f32(1.0f / 5040.0f);
-    value = vfmaq_f32(vdupq_n_f32(1.0f / 720.0f), value, r);
-    value = vfmaq_f32(vdupq_n_f32(1.0f / 120.0f), value, r);
-    value = vfmaq_f32(vdupq_n_f32(1.0f / 24.0f), value, r);
-    value = vfmaq_f32(vdupq_n_f32(1.0f / 6.0f), value, r);
-    value = vfmaq_f32(vdupq_n_f32(0.5f), value, r);
-    value = vfmaq_f32(vdupq_n_f32(1.0f), value, r);
-    value = vfmaq_f32(vdupq_n_f32(1.0f), value, r);
-    int32x4_t exponent = vcvtq_s32_f32(n);
-    int32x4_t low = vminq_s32(vaddq_s32(exponent, vdupq_n_s32(126)), vdupq_n_s32(0));
-    int32x4_t high = vsubq_s32(exponent, low);
-    float32x4_t main_scale = vreinterpretq_f32_s32(vshlq_n_s32(vaddq_s32(high, vdupq_n_s32(127)), 23));
-    float32x4_t tail_scale = vreinterpretq_f32_s32(vshlq_n_s32(vaddq_s32(low, vdupq_n_s32(127)), 23));
-    value = vmulq_f32(vmulq_f32(value, main_scale), tail_scale);
-    return vbslq_f32(vceqq_f32(original, original), value, original);
-}
-
 static float32x4_t gelu4(float32x4_t x) {
-    uint32x4_t sign = vandq_u32(vreinterpretq_u32_f32(x), vdupq_n_u32(0x80000000));
-    float32x4_t z = vmulq_n_f32(vabsq_f32(x), 0.7071067811865476f);
-    float32x4_t u = vdivq_f32(vdupq_n_f32(1), vfmaq_f32(vdupq_n_f32(1), z, vdupq_n_f32(0.3275911f)));
-    /* The same erf approximation as the standalone FP32 GELU kernel. */
-    float32x4_t value = vdupq_n_f32(1.061405429f);
-    value = vfmaq_f32(vdupq_n_f32(-1.453152027f), value, u);
-    value = vfmaq_f32(vdupq_n_f32(1.421413741f), value, u);
-    value = vfmaq_f32(vdupq_n_f32(-0.284496736f), value, u);
-    value = vfmaq_f32(vdupq_n_f32(0.254829592f), value, u);
-    float32x4_t exponent = exp_negative(vnegq_f32(vmulq_f32(z, z)));
-    value = vfmsq_f32(vdupq_n_f32(1), vmulq_f32(value, u), exponent);
-    value = vreinterpretq_f32_u32(veorq_u32(vreinterpretq_u32_f32(value), sign));
-    return vmulq_f32(vmulq_n_f32(x, 0.5f), vaddq_f32(vdupq_n_f32(1), value));
+    /* Rational fit to erf(x / sqrt(2)) / x on [-5.5, 5.5]. Beyond that range the GELU tail is below 1.1e-7. */
+    float32x4_t clipped = vminq_f32(vabsq_f32(x), vdupq_n_f32(5.5f));
+    float32x4_t z = vmulq_f32(clipped, clipped);
+    float32x4_t p = vdupq_n_f32(4.52221447e-08f);
+    float32x4_t q = vdupq_n_f32(1.20239978e-06f);
+    p = vfmaq_f32(vdupq_n_f32(1.29413463e-05f), p, z);
+    q = vfmaq_f32(vdupq_n_f32(7.64553479e-05f), q, z);
+    p = vfmaq_f32(vdupq_n_f32(3.52863132e-04f), p, z);
+    q = vfmaq_f32(vdupq_n_f32(1.92648994e-03f), q, z);
+    p = vfmaq_f32(vdupq_n_f32(9.44610111e-03f), p, z);
+    q = vfmaq_f32(vdupq_n_f32(2.90449765e-02f), q, z);
+    p = vfmaq_f32(vdupq_n_f32(6.90586655e-02f), p, z);
+    q = vfmaq_f32(vdupq_n_f32(2.53216607e-01f), q, z);
+    p = vfmaq_f32(vdupq_n_f32(7.97884136e-01f), p, z);
+    q = vfmaq_f32(vdupq_n_f32(1.0f), q, z);
+    float32x4_t cdf = vfmaq_f32(vdupq_n_f32(0.5f), vmulq_n_f32(x, 0.5f), vdivq_f32(p, q));
+    float32x4_t y = vmulq_f32(x, cdf);
+    return vbslq_f32(vcagtq_f32(x, vdupq_n_f32(5.5f)), vmaxq_f32(x, vdupq_n_f32(0.0f)), y);
 }
 
 typedef struct {
