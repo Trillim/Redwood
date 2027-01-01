@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from collections.abc import Generator, Hashable, Iterator
 from contextlib import ExitStack, contextmanager
+from dataclasses import replace
 from math import isfinite, prod
 from pathlib import Path
 from statistics import mean
@@ -26,8 +27,8 @@ from ...rdl.core.graph import Graph
 from ...rdl.core.operator import _Operator
 from ...rdl.core.tensor import Tensor
 from .. import dtype as _codec
-from ..artifacts.artifact_dataclasses import _JSON
-from ..artifacts.parameters import _requirements
+from ..artifacts.artifact_dataclasses import _JSON, _Layout
+from ..artifacts.parameters import _bind_call, _requirements
 from ..compiler_dataclasses import _Inference, _ShapeExpression
 from ..compiler_pydantic_models import _CompileRequest
 from ..kernels.build import _build_harness
@@ -431,7 +432,9 @@ def _invocation(
 
 
 def _reference(
-    candidate: _KernelMatch, candidates: tuple[_KernelMatch, ...]
+    candidate: _KernelMatch,
+    candidates: tuple[_KernelMatch, ...],
+    layout: _Layout | None = None,
 ) -> _KernelMatch | None:
     def boundary(value: _KernelMatch) -> set[Tensor]:
         result = set()
@@ -457,14 +460,24 @@ def _reference(
         and boundary(value) == expected
         and value.outputs == candidate.outputs
     ]
-    return max(
+    for reference in sorted(
         references,
         key=lambda value: (
             value.kernel.name == f"redwood_scalar_{family}",
             _specialization(value),
         ),
-        default=None,
-    )
+        reverse=True,
+    ):
+        if layout is None:
+            return reference
+        if not all(t in layout.buffers for t in reference.bindings.values()):
+            continue
+        try:
+            parameters, _ = _bind_call(reference, layout.buffers)
+        except (ValueError, OverflowError):
+            continue
+        return replace(reference, parameters=parameters)
+    return None
 
 
 def _priority(
@@ -853,58 +866,70 @@ def _improve(
 
 def _fastest_binding(
     choices: tuple[_KernelMatch, ...],
+    reference: _KernelMatch | None,
     state: _TuningState,
     harness: dict[_Backend, Path],
     deadline: float,
     result: _Tuning,
 ) -> int:
-    # Give each representative size equal weight relative to the same valid call.
-    costs = [0.0] * len(choices)
-    for point in _representative_tokens(state.request.depth):
+    points = _representative_tokens(state.request.depth)
+    timings: dict[int, list[float]] = {i: [] for i in range(len(choices))}
+    failures: list[str] = []
+    for point in points:
         state.history = min(state.request.max_input_size, 512) if point == 1 else 0
         state.dimensions.clear()
         fixtures: dict[tuple[Tensor, str], bytes | _BenchmarkInput] = {}
-        reference = None
-        for index, candidate in enumerate(choices):
-            if not isfinite(costs[index]):
-                continue
-            if monotonic() >= deadline:
-                return 0
+        if monotonic() >= deadline:
+            break
+        golden = None
+        if reference is not None:
+            try:
+                golden, _ = _invocation(reference, point, state, fixtures)
+            except (ValueError, TypeError, OSError, OverflowError):
+                break
+        for index in tuple(timings):
+            candidate = choices[index]
             try:
                 invocation, _ = _invocation(candidate, point, state, fixtures)
                 remaining = deadline - monotonic()
                 if remaining <= 0:
-                    return 0
+                    break
                 profile = _benchmark(
                     invocation,
                     harness=harness,
-                    golden=reference,
+                    golden=golden,
                     timeout=min(10.0, remaining),
                 )
-                result.measured += 1
-                if (
-                    not profile.correct
-                    or not isfinite(profile.median)
-                    or profile.median <= 0
-                ):
-                    raise ValueError("invalid kernel benchmark")
-            except (
-                ValueError,
-                TypeError,
-                RuntimeError,
-                OSError,
-                OverflowError,
-                TimeoutError,
-            ):
-                if index == 0:
-                    return 0
-                costs[index] = float("inf")
+            except (ValueError, TypeError, OSError, OverflowError):
+                # Unavailable measurements do not establish that a kernel is broken.
                 continue
-            if index == 0:
-                reference = invocation
-                baseline = profile.median
-            costs[index] += profile.median / baseline
-    return min(range(len(choices)), key=costs.__getitem__)
+            except RuntimeError as error:
+                failures.append(f"{candidate.kernel.name}: {error}")
+                del timings[index]
+                continue
+            result.measured += 1
+            if not profile.correct:
+                failures.append(
+                    f"{candidate.kernel.name}: numerical mismatch at {point} rows"
+                )
+                del timings[index]
+            elif isfinite(profile.median) and profile.median > 0:
+                timings[index].append(profile.median)
+        if not timings:
+            raise ValueError(
+                "no kernel passed final-layout benchmarking: " + "; ".join(failures)
+            )
+
+    # Normalize against a surviving implementation, including when the original
+    # failed on a later sample. Never fall back to a rejected implementation.
+    fallback = next(iter(timings))
+    baseline = timings[fallback]
+    if len(baseline) != len(points):
+        return fallback
+    return min(
+        (i for i, samples in timings.items() if len(samples) == len(points)),
+        key=lambda i: sum(t / b for t, b in zip(timings[i], baseline, strict=True)),
+    )
 
 
 @contextmanager
@@ -959,12 +984,26 @@ def _tune(
         state.rewrite = None
         decisions: dict[Hashable, int] = {}
 
-        def choose(choices: tuple[_KernelMatch, ...], final: _Inference) -> int:
-            state.inference = final
-            key = _region_key(choices, choices[:1], state)
+        def choose(choices: tuple[_KernelMatch, ...], layout: _Layout) -> int:
+            state.inference = layout.inference
+            first = choices[0]
+            reference = None
+            if request.backend != "scalar":
+                reference = _reference(
+                    first,
+                    (
+                        *matches.candidates.get(first.anchor, ()),
+                        *matches.materialized.get(first.anchor, ()),
+                    ),
+                    layout,
+                )
+                if reference is None:
+                    return 0
+            region = choices if reference is None else (*choices, reference)
+            key = _region_key(region, choices[:1], state)
             if key not in decisions:
                 decisions[key] = _fastest_binding(
-                    choices, state, harness, deadline, result
+                    choices, reference, state, harness, deadline, result
                 )
             elif decisions[key]:
                 result.propagated += 1

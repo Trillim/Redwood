@@ -332,7 +332,7 @@ def _bind_selected(
     # specialized valid implementation as the reference and fallback.
     if valid[0][0].kernel is not call.kernel:
         valid.sort(key=lambda pair: _specialization(pair[0]), reverse=True)
-    return valid[choose(tuple(bound for bound, _ in valid), layout.inference)]
+    return valid[choose(tuple(bound for bound, _ in valid), layout)]
 
 
 def _allocate(

@@ -40,6 +40,10 @@ def _allocation(size: int, alignment: int = 64) -> _NativeAllocation:
     return _NativeAllocation(owner, address, size)
 
 
+class _NativeFailure(RuntimeError):
+    """The backend ran the kernel and reported failure."""
+
+
 class _Range(c.Structure):
     _fields_ = [("data", c.c_void_p), ("size", c.c_size_t)]
 
@@ -163,7 +167,7 @@ def _invoke(
     finally:
         destroy(context)
     if status != 0:
-        raise RuntimeError(f"native benchmark returned status {status}")
+        raise _NativeFailure(f"native benchmark returned status {status}")
     return (
         tuple(float(sample) for sample in samples),
         tuple(c.string_at(item.address, item.size) for item in outputs),
@@ -178,10 +182,12 @@ def _worker(
     harness: dict[_Backend, Path],
     max_bytes: int,
 ) -> None:
+    completed = False
     try:
         samples, outputs, allocated = _invoke(
             invocation, harness[invocation.backend], max_bytes
         )
+        completed = True
         correct = True
         maximum_error = 0.0
         normalized_error = 0.0
@@ -270,7 +276,9 @@ def _worker(
         MemoryError,
         OverflowError,
     ) as error:
-        result = _BenchmarkFailure(str(error))
+        result = _BenchmarkFailure(
+            str(error), not completed and isinstance(error, _NativeFailure)
+        )
     try:
         connection.send(result)
     except (BrokenPipeError, EOFError):
@@ -310,7 +318,9 @@ def _benchmark(
         if not isinstance(result, (_BenchmarkResult, _BenchmarkFailure)):
             raise TypeError("invalid native benchmark result")
         if isinstance(result, _BenchmarkFailure):
-            raise RuntimeError(result.message)  # noqa: TRY004 - reports a worker failure
+            if result.execution_failed:
+                raise RuntimeError(result.message)
+            raise ValueError(result.message)  # noqa: TRY004 - benchmark unavailable
         return result
     finally:
         parent.close()

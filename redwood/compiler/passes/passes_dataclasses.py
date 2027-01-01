@@ -6,6 +6,7 @@ from dataclasses import dataclass, field
 from ...rdl.core.core_dataclasses import _Region
 from ...rdl.core.operator import _Operator
 from ...rdl.core.tensor import Tensor
+from ..artifacts.artifact_dataclasses import _Layout
 from ..compiler_dataclasses import _Inference, _ShapeExpression
 from ..kernels.kernel_dataclasses import (
     _Backend,
@@ -31,7 +32,7 @@ class _KernelMatch:
     )
 
 
-_ChooseKernel = Callable[[tuple[_KernelMatch, ...], _Inference], int]
+_ChooseKernel = Callable[[tuple[_KernelMatch, ...], _Layout], int]
 
 
 @dataclass(slots=True)
