@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from collections import deque
 from collections.abc import Iterable
+from dataclasses import replace
 
 import numpy as np
 
@@ -19,14 +20,14 @@ from ...rdl.core.core_pydantic_models import (
 from ...rdl.core.graph import Graph
 from ...rdl.core.tensor import Tensor
 from ..artifacts import transfers as _transfers
-from ..artifacts.artifact_dataclasses import _Buffer, _Layout, _Workspace
+from ..artifacts.artifact_dataclasses import _Buffer, _Layout, _Requirements, _Workspace
 from ..artifacts.expressions import (
     _align,
     _byte_size,
     _parameter_references,
     _references,
 )
-from ..artifacts.parameters import _bind_call, _requirements
+from ..artifacts.parameters import _bind_call, _can_alias, _requirements
 from ..compiler_dataclasses import _Inference, _ShapeExpression
 from ..dtype import _encode
 from ..kernels.bindings import (
@@ -35,13 +36,18 @@ from ..kernels.bindings import (
     _product,
     _reshape_strides,
 )
-from ..kernels.kernel_dataclasses import _Kernel, _KernelBindingContext, _TensorBinding
+from ..kernels.kernel_dataclasses import (
+    _Kernel,
+    _KernelBindingContext,
+    _TensorBinding,
+)
 from ..weights.weights_dataclasses import _WeightIndex
 from ..weights.weights_pydantic_models import _WeightManifest
 from .cache import _bind_caches
 from .infer import _constant_expression
-from .passes_dataclasses import _KernelMatch, _Selection
+from .passes_dataclasses import _ChooseKernel, _KernelMatch, _MatchSet, _Selection
 from .reuse import _bind_loops, _inplace, _reuse_loops
+from .select import _same_region, _specialization
 from .walk import _walk
 
 
@@ -270,6 +276,65 @@ def _lifetimes(layout: _Layout, live: set[Tensor]) -> None:
                     queued.add(dependency)
 
 
+def _bind_selected(
+    call: _KernelMatch,
+    layout: _Layout,
+    matches: _MatchSet | None,
+    choose: _ChooseKernel | None,
+) -> tuple[_KernelMatch, _Requirements]:
+    candidates = [call]
+    if matches is not None:
+        candidates.extend(
+            other
+            for other in (
+                *matches.candidates.get(call.anchor, ()),
+                *matches.materialized.get(call.anchor, ()),
+            )
+            if other is not call and _same_region(call, other)
+        )
+    valid: list[tuple[_KernelMatch, _Requirements]] = []
+    for candidate in candidates:
+        try:
+            parameters, required = _bind_call(candidate, layout.buffers)
+            schema = candidate.kernel.parameter_schema
+            for slot, tensor in enumerate(candidate.outputs):
+                if tensor not in layout.cache_writes:
+                    continue
+                alignment, overlapping = layout.cache_writes[tensor]
+                if (
+                    schema.output_alignments[slot] > alignment
+                    or required.outputs[slot] > layout.buffers[tensor].size
+                    or any(
+                        not _can_alias(schema, parameters, slot, i) for i in overlapping
+                    )
+                ):
+                    raise ValueError(
+                        f"{candidate.kernel.name}: incompatible direct cache write"
+                    )
+        except (ValueError, OverflowError) as error:
+            if candidate is call:
+                original = error
+            continue
+        bound = replace(candidate, parameters=parameters)
+        if not any(
+            other.kernel.name == bound.kernel.name and other.parameters == parameters
+            for other, _ in valid
+        ):
+            valid.append((bound, required))
+
+    if not valid:
+        raise original
+    if len(valid) == 1:
+        return valid[0]
+    if choose is None:
+        return max(valid, key=lambda pair: _specialization(pair[0]))
+    # A valid incumbent is the benchmark reference. Otherwise use the most
+    # specialized valid implementation as the reference and fallback.
+    if valid[0][0].kernel is not call.kernel:
+        valid.sort(key=lambda pair: _specialization(pair[0]), reverse=True)
+    return valid[choose(tuple(bound for bound, _ in valid), layout)]
+
+
 def _allocate(
     graph: Graph,
     inference: _Inference,
@@ -278,6 +343,8 @@ def _allocate(
     manifest: _WeightManifest,
     *,
     transfer_kernel: _Kernel | None = None,
+    matches: _MatchSet | None = None,
+    choose: _ChooseKernel | None = None,
 ) -> _Layout:
     if graph._region is None:
         raise ValueError("graph is not complete")
@@ -380,7 +447,11 @@ def _allocate(
     _views(graph._region, writers, layout)
     _lifetimes(layout, live)
     for operator, call in selection.calls.items():
-        parameters, required = _bind_call(call, layout.buffers)
+        call, required = _bind_selected(call, layout, matches, choose)
+        selection.calls[operator] = call
+        for tensor in call.outputs:
+            writers[tensor] = call
+        parameters = call.parameters
         for tensor, size in zip(call.outputs, required.outputs, strict=True):
             buffer = layout.buffers[tensor]
             buffer.size = max(buffer.size, size)

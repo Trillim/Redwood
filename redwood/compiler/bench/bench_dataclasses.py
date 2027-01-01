@@ -61,6 +61,7 @@ class _BenchmarkResult:
 @dataclass(frozen=True, slots=True)
 class _BenchmarkFailure:
     message: str
+    execution_failed: bool
 
 
 @dataclass(slots=True)

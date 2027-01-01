@@ -1,11 +1,12 @@
 from __future__ import annotations
 
-from collections.abc import Hashable
+from collections.abc import Callable, Hashable
 from dataclasses import dataclass, field
 
 from ...rdl.core.core_dataclasses import _Region
 from ...rdl.core.operator import _Operator
 from ...rdl.core.tensor import Tensor
+from ..artifacts.artifact_dataclasses import _Layout
 from ..compiler_dataclasses import _Inference, _ShapeExpression
 from ..kernels.kernel_dataclasses import (
     _Backend,
@@ -29,6 +30,9 @@ class _KernelMatch:
     loop_dimensions: dict[Tensor, tuple[_ShapeExpression, ...]] = field(
         default_factory=dict
     )
+
+
+_ChooseKernel = Callable[[tuple[_KernelMatch, ...], _Layout], int]
 
 
 @dataclass(slots=True)
@@ -56,6 +60,7 @@ class _PatternBindings:
 
 @dataclass(slots=True)
 class _MatchSet:
+    materialized: dict[_Operator, list[_KernelMatch]] = field(default_factory=dict)
     candidates: dict[_Operator, tuple[_KernelMatch, ...]] = field(default_factory=dict)
     views: set[_Operator] = field(default_factory=set)
     rejections: dict[_Operator, dict[str, str]] = field(default_factory=dict)

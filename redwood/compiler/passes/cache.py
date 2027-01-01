@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from collections import ChainMap
 from dataclasses import replace
+from math import gcd
 
 from ...rdl.core.core_dataclasses import _Region
 from ...rdl.core.core_pydantic_models import (
@@ -225,12 +226,14 @@ def _bind_caches(
         schema = call.kernel.parameter_schema
         output_slot = call.outputs.index(output)
         alignment = schema.output_alignments[output_slot]
-        if alignment > 64:
-            continue
+        available = 64
         if args.action == "append":
             assert axis is not None
-            if _byte_size(args.cache.dtype, capacity_shape[axis + 1 :]) % alignment:
-                continue
+            available = gcd(
+                available, _byte_size(args.cache.dtype, capacity_shape[axis + 1 :])
+            )
+        if alignment > available:
+            continue
         start, stop = layout.positions[call.anchor][0], layout.positions[operator][0]
         overlapping = [
             slot
@@ -240,7 +243,10 @@ def _bind_caches(
         if overlapping:
             if args.action != "assign":
                 continue
-            parameters, required = _bind_call(call, layout.buffers)
+            try:
+                parameters, required = _bind_call(call, layout.buffers)
+            except (ValueError, OverflowError):
+                continue
             if required.outputs[output_slot] > _byte_size(
                 args.cache.dtype, capacity_shape
             ):
@@ -299,4 +305,5 @@ def _bind_caches(
             layout.cache_guards.setdefault(call.anchor, []).append(
                 (_expression("add", length, source_buffer.shape[axis]), capacity)
             )
+        layout.cache_writes[output] = available, overlapping
         layout.direct_writes.add(operator)

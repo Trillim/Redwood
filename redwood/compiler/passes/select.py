@@ -93,10 +93,25 @@ def _wide_linear_blas(candidate: _KernelMatch) -> bool:
     return params.get("a_dtype") == fp32 or (bf16_input and m * k <= 8 * 1024 * 1024)
 
 
+def _same_region(call: _KernelMatch, other: _KernelMatch) -> bool:
+    """Only the implementation may change after scheduling and packing."""
+    return (
+        other.kernel.backend == call.kernel.backend
+        and other.covered == call.covered
+        and other.inputs == call.inputs
+        and other.outputs == call.outputs
+        and other.packings == call.packings
+        and other.loop_dimensions == call.loop_dimensions
+        and set(other.bindings.values()) == set(call.bindings.values())
+    )
+
+
 def _specialization(candidate: _KernelMatch) -> tuple[int, int, int, int, int, int]:
     kernel = candidate.kernel
     hardware = kernel.capabilities & 0xFFFFFFFF
-    avx512 = kernel.backend == "x86" and bool(hardware & _CAPABILITY_FLAGS["x86"]["avx512f"])
+    avx512 = kernel.backend == "x86" and bool(
+        hardware & _CAPABILITY_FLAGS["x86"]["avx512f"]
+    )
     blas = kernel.capabilities & (
         _SOFTWARE_CAPABILITIES["openblas"] | _SOFTWARE_CAPABILITIES["accelerate"]
     )
