@@ -87,6 +87,34 @@ def test_qwen_chat_and_complete_history(
         )
 
 
+def test_text_generation_controls(assets: dict[str, Path]) -> None:
+    tokenizer = {"tokenizer": assets["qwen3"]}
+    legacy = preprocessing.text("Hi", assets=tokenizer, options={})
+    assert set(legacy) == {"tokens", "reset"}
+
+    spec = _ProcessingSpec(
+        pre="text",
+        assets={"tokenizer": "checkpoint"},
+        options={"max_gen_tokens": 64, "include_reset": False},
+    )
+    default = preprocessing.text("Hi", assets=tokenizer, options=spec.options)
+    assert set(default) == {"tokens", "max_gen_tokens"}
+    limit = default["max_gen_tokens"]
+    assert isinstance(limit, np.ndarray)
+    assert limit.shape == () and limit.dtype == np.int64 and limit.item() == 64
+
+    request = {"text": "Hi", "max_gen_tokens": 7, "reset": True}
+    inputs = preprocessing.text(
+        request, assets=tokenizer, options={"max_gen_tokens": 64}
+    )
+    np.testing.assert_array_equal(inputs["max_gen_tokens"], np.asarray(7))
+    np.testing.assert_array_equal(inputs["reset"], np.asarray(True))
+    with pytest.raises(ValueError, match="reset"):
+        preprocessing.text(request, assets=tokenizer, options=spec.options)
+    with pytest.raises(ValueError, match="max_gen_tokens"):
+        preprocessing.text(request, assets=tokenizer, options={})
+
+
 def test_text_only_vision_bindings(
     assets: dict[str, Path], expected: dict[str, list[int] | list[float] | str]
 ) -> None:
@@ -132,6 +160,8 @@ def test_text_only_vision_bindings(
         {"text": "a", "messages": []},
         {"messages": []},
         {"text": "a", "reset": "true"},
+        {"text": "a", "max_gen_tokens": 0},
+        {"text": "a", "max_gen_tokens": True},
         {"text": "a", "unknown": True},
         {"messages": [{"role": "user", "content": 123}]},
     ],

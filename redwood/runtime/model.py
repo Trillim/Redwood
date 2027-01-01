@@ -65,6 +65,21 @@ class Model[Input, Output]:
                 "parakeet": preprocessing.parakeet,
                 "pocket_tts": preprocessing.pocket_tts,
                 "image": preprocessing.image,
+                "image_edit": preprocessing.image_edit,
+                "series": preprocessing.series,
+                "voice": preprocessing.voice,
+                "voiced_text": preprocessing.voiced_text,
+                "mms": preprocessing.mms,
+                "woof": preprocessing.woof,
+                "sentences": preprocessing.sentences,
+                "captions": preprocessing.captions,
+                "classification": preprocessing.classification,
+                "video": preprocessing.video,
+                "depth": preprocessing.depth,
+                "printed_text": preprocessing.printed_text,
+                "text_line": preprocessing.text_line,
+                "waveform": preprocessing.waveform,
+                "voxtral": preprocessing.voxtral,
             }
             preprocess = cast(
                 Preprocessor[Input],
@@ -77,6 +92,10 @@ class Model[Input, Output]:
                 "text": postprocessing.text,
                 "audio": postprocessing.audio,
                 "image": postprocessing.image,
+                "array": postprocessing.array,
+                "characters": postprocessing.characters,
+                "transcript": postprocessing.transcript,
+                "tekken": postprocessing.tekken,
             }
             postprocess = cast(
                 Postprocessor[Output],
