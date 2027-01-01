@@ -36,7 +36,7 @@ Compilation validates checkpoint paths early. Ctrl+C stops compilation and remov
 redwood compile model.rdl checkpoint=/path/to/weights --dry-run
 ```
 
-A dry run always uses `--depth none`. It validates the graph and matches kernels without benchmarking, reading weight values or writing a model. Checks that compare tensor values still require a full compile.
+A dry run always uses `--depth none`. It checks kernel coverage for the inference graph on the requested backend and for each live `Materialize` expression on the scalar backend. It skips benchmarking and execution, reads only checkpoint metadata and writes no weights or model files. Checks that compare tensor values still require a full compile.
 
 The JSON includes the backend, threads, processing specification, input and output dtypes and maximum shapes, warnings and errors. Validation errors give exit code 1.
 

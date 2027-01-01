@@ -1,7 +1,11 @@
 from pathlib import Path
+from unittest.mock import Mock, patch
 
 import pytest
 
+from redwood.compiler.compile import _compile_model
+from redwood.compiler.compiler_dataclasses import _DryRun
+from redwood.compiler.compiler_pydantic_models import _CompileRequest
 from redwood.compiler.passes.infer import _infer
 from redwood.compiler.passes.materialize import _materialize, _prune_materializations
 from redwood.compiler.weights.resolve import _resolve_payloads, _resolve_weights
@@ -9,10 +13,6 @@ from redwood.compiler.weights.weights_dataclasses import _WeightIndex
 from redwood.rdl import Constant, Graph, Input, Materialize, Output, Permute, Weight
 
 from ..weights.helpers import checkpoint
-
-
-def _unexpected_compile(graph: Graph, weights: _WeightIndex, path: Path) -> None:
-    pytest.fail("a dry run must not execute the materialization")
 
 
 def test_materialize_prunes_unused_inputs_and_preserves_packed_shape(
@@ -31,7 +31,10 @@ def test_materialize_prunes_unused_inputs_and_preserves_packed_shape(
     assert _prune_materializations(graph)
     weights = _resolve_weights(graph, {"W": path})
     _infer(graph)
-    _materialize(graph, weights, None, _unexpected_compile)
+    compile_scalar = Mock()
+    _materialize(graph, weights, None, compile_scalar)
+    compile_scalar.assert_called_once()
+    assert isinstance(compile_scalar.call_args.args[2], _DryRun)
 
     (result,) = _resolve_payloads(weights, metadata_only=True)
     assert result.record.dtype == "uint32"
@@ -47,4 +50,38 @@ def test_materialize_rejects_request_data_even_with_fixed_shape() -> None:
 
     _infer(graph)
     with pytest.raises(ValueError, match="independent of inputs"):
-        _materialize(graph, _WeightIndex(), None, _unexpected_compile)
+        _materialize(graph, _WeightIndex(), None, Mock())
+
+
+def test_dry_run_requires_scalar_coverage_without_writing_weights(
+    tmp_path: Path,
+) -> None:
+    path = checkpoint(tmp_path / "model.safetensors", {"x": ("F32", (2,), bytes(8))})
+    rdl = tmp_path / "model.rdl"
+    program = (
+        "from redwood.rdl import *\n"
+        "with Graph() as graph:\n"
+        '    x = Constant(Weight("W.x"))\n'
+        "    extra = Materialize(Add(x, 1.0))\n"
+        '    Output(Materialize(x), name="y")\n'
+    )
+    rdl.write_text(program)
+    request = _CompileRequest(
+        rdl_path=rdl, checkpoints={"W": path}, backend="metal", output=tmp_path / "out"
+    )
+    sizes = _DryRun()
+    with (
+        patch("redwood.compiler.compile._discover", return_value=()) as discover,
+        patch(
+            "redwood.compiler.weights.resolve._read_bytes", side_effect=AssertionError
+        ),
+        patch("redwood.compiler.compile._write_weights", side_effect=AssertionError),
+        patch("redwood.runtime.Runtime", side_effect=AssertionError),
+    ):
+        _compile_model(request, dry_run=sizes)
+        assert [c.args[0] for c in discover.call_args_list] == [("scalar",), ("metal",)]
+        assert sizes.weights == 8
+        rdl.write_text(program + '    Output(extra, name="extra")\n')
+        with pytest.raises(ValueError, match="Materialize.*no executable kernel.*add"):
+            _compile_model(request, dry_run=_DryRun())
+    assert set(tmp_path.iterdir()) == {path, rdl}

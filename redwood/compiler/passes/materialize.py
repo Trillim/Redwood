@@ -18,6 +18,7 @@ from ...rdl.core.core_pydantic_models import (
 from ...rdl.core.graph import Graph
 from ...rdl.core.operator import _Operator
 from ...rdl.core.tensor import Tensor
+from ..compiler_dataclasses import _DryRun
 from ..dtype import _NATIVE_DTYPES, _bf16_bits
 from ..weights.resolve import _LOGICAL_DTYPES
 from ..weights.weights_dataclasses import (
@@ -94,7 +95,7 @@ def _materialize(
     graph: Graph,
     weights: _WeightIndex,
     scratch: Path | None,
-    compile_scalar: Callable[[Graph, _WeightIndex, Path], None],
+    compile_scalar: Callable[[Graph, _WeightIndex, Path | _DryRun], None],
 ) -> None:
     from ...runtime import Runtime
 
@@ -122,7 +123,9 @@ def _materialize(
         path = (scratch or Path(prefix)) / str(i)
         size = math.prod(shape) * np.dtype(_SOURCE_DTYPES[storage]).itemsize
         modified = 0
-        if scratch is not None:
+        if scratch is None:
+            compile_scalar(part, inputs, _DryRun())
+        else:
             with tempfile.TemporaryDirectory(dir=scratch) as job:
                 compile_scalar(part, inputs, Path(job))
                 with Runtime(job, threads=1) as runtime:

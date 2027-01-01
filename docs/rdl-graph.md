@@ -131,4 +131,4 @@ bank = Materialize(Stack(parts, axis=0, rank=2))
 
 To keep the original layout and decode during inference, use the raw tensor directly. To store decoded weights, wrap the entire constant decoding expression in `Materialize`. A decoded matrix can be much larger than the packed codes.
 
-Choose the boundary carefully. The compiler holds the working tensors in memory and uses temporary disk space. A large expression can exhaust memory. A dry run infers the result without executing the expression.
+Choose the boundary carefully. The compiler holds the working tensors in memory and uses temporary disk space. A large expression can exhaust memory. A dry run checks that scalar kernels can execute each live expression. It uses only the resulting shape and dtype for inference planning. It writes no temporary or final weights, and the estimates exclude temporary materialization storage.

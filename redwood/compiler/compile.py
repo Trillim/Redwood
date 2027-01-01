@@ -104,11 +104,18 @@ def _compile_graph(
             _optimize(graph, _infer(graph, max_input_size=request.max_input_size))
             report("Materializing constant expressions")
 
-            def compile_scalar(part: Graph, inputs: _WeightIndex, path: Path) -> None:
+            def compile_scalar(
+                part: Graph, inputs: _WeightIndex, destination: Path | _DryRun
+            ) -> None:
                 scalar = request.model_copy(
                     update={"backend": "scalar", "threads": 1, "depth": "none"}
                 )
-                _compile_graph(part, inputs, scalar, path, lambda _: None)
+                try:
+                    _compile_graph(part, inputs, scalar, destination, lambda _: None)
+                except ValueError as error:
+                    raise ValueError(
+                        f"Materialize scalar compilation failed: {error}"
+                    ) from error
 
             scratch = None
             if isinstance(temporary, Path):
