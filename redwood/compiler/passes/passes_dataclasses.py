@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from collections.abc import Hashable
+from collections.abc import Callable, Hashable
 from dataclasses import dataclass, field
 
 from ...rdl.core.core_dataclasses import _Region
@@ -29,6 +29,9 @@ class _KernelMatch:
     loop_dimensions: dict[Tensor, tuple[_ShapeExpression, ...]] = field(
         default_factory=dict
     )
+
+
+_PreferKernel = Callable[[_KernelMatch, _KernelMatch], bool]
 
 
 @dataclass(slots=True)

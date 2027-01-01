@@ -134,38 +134,39 @@ def _compile_model(
             payloads = _resolve_payloads(weights, representations)
             manifest = _write_weights(payloads, bundle)
         if request.depth != "none":
-            assert bundle is not None
             report("Benchmarking representative kernel workloads")
-            tuning = _tune(
+        with _tune(
+            graph,
+            all_matches,
+            inference,
+            weights,
+            manifest,
+            bundle,
+            request,
+            selection,
+            structural,
+        ) as (tuning, prefer):
+            selection = tuning.selection
+            report("Scheduling selected kernels")
+            selected_inference = _selected_loop_inference(inference, selection)
+            _schedule(graph, selected_inference, selection)
+            report("Allocating intermediate and cache memory")
+            layout = _allocate(
                 graph,
-                all_matches,
-                inference,
+                selected_inference,
+                selection,
                 weights,
                 manifest,
-                bundle,
-                request,
-                selection,
-                structural,
+                transfer_kernel=matches.transfers.get(request.backend),
+                matches=matches,
+                prefer=prefer,
             )
-            selection = tuning.selection
+        if request.depth != "none":
             report(
                 f"Measured {tuning.measured} fresh kernel workloads; "
                 f"accepted {tuning.accepted} region improvements "
                 f"({tuning.propagated} propagated to equivalent regions)"
             )
-        report("Scheduling selected kernels")
-        selected_inference = _selected_loop_inference(inference, selection)
-        _schedule(graph, selected_inference, selection)
-        report("Allocating intermediate and cache memory")
-        layout = _allocate(
-            graph,
-            selected_inference,
-            selection,
-            weights,
-            manifest,
-            transfer_kernel=matches.transfers.get(request.backend),
-            matches=matches,
-        )
         used = [
             buffer
             for buffer in layout.buffers.values()

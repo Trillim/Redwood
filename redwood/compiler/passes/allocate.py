@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from collections import deque
 from collections.abc import Iterable
+from dataclasses import replace
 
 import numpy as np
 
@@ -19,7 +20,7 @@ from ...rdl.core.core_pydantic_models import (
 from ...rdl.core.graph import Graph
 from ...rdl.core.tensor import Tensor
 from ..artifacts import transfers as _transfers
-from ..artifacts.artifact_dataclasses import _Buffer, _Layout, _Workspace
+from ..artifacts.artifact_dataclasses import _Buffer, _Layout, _Requirements, _Workspace
 from ..artifacts.expressions import (
     _align,
     _byte_size,
@@ -35,12 +36,17 @@ from ..kernels.bindings import (
     _product,
     _reshape_strides,
 )
-from ..kernels.kernel_dataclasses import _Kernel, _KernelBindingContext, _TensorBinding
+from ..kernels.kernel_dataclasses import (
+    _Kernel,
+    _KernelBindingContext,
+    _ParameterValue,
+    _TensorBinding,
+)
 from ..weights.weights_dataclasses import _WeightIndex
 from ..weights.weights_pydantic_models import _WeightManifest
 from .cache import _bind_caches
 from .infer import _constant_expression
-from .passes_dataclasses import _KernelMatch, _MatchSet, _Selection
+from .passes_dataclasses import _KernelMatch, _MatchSet, _PreferKernel, _Selection
 from .reuse import _bind_loops, _inplace, _reuse_loops
 from .select import _specialization
 from .walk import _walk
@@ -271,17 +277,17 @@ def _lifetimes(layout: _Layout, live: set[Tensor]) -> None:
                     queued.add(dependency)
 
 
-def _binding_choices(
-    call: _KernelMatch, matches: _MatchSet | None
-) -> Iterable[_KernelMatch]:
-    if matches is None:
-        yield call
-        return
-
+def _bind_selected(
+    call: _KernelMatch,
+    buffers: dict[Tensor, _Buffer],
+    matches: _MatchSet | None,
+    prefer: _PreferKernel | None,
+) -> tuple[_KernelMatch, dict[str, _ParameterValue], _Requirements]:
     # Only change the implementation of the identical scheduled region and storage.
     def compatible(other: _KernelMatch) -> bool:
         return (
             other is not call
+            and other.kernel.backend == call.kernel.backend
             and other.covered == call.covered
             and other.inputs == call.inputs
             and other.outputs == call.outputs
@@ -290,15 +296,39 @@ def _binding_choices(
             and set(other.bindings.values()) == set(call.bindings.values())
         )
 
-    deferred = matches.materialized.get(call.anchor, ())
+    deferred = matches.materialized.get(call.anchor, ()) if matches else ()
+    try:
+        parameters, required = _bind_call(call, buffers)
+    except (ValueError, OverflowError):
+        # An invalid incumbent cannot be timed. Recover the same cover if possible.
+        if matches is not None:
+            choices = (*deferred, *matches.candidates.get(call.anchor, ()))
+            for other in sorted(
+                filter(compatible, choices), key=_specialization, reverse=True
+            ):
+                try:
+                    return other, *_bind_call(other, buffers)
+                except (ValueError, OverflowError):
+                    continue
+        raise
+
+    if not deferred:
+        return call, parameters, required
     rank = _specialization(call)
-    for other in sorted(deferred, key=_specialization, reverse=True):
-        if _specialization(other) > rank and compatible(other):
-            yield other
-    yield call
-    remaining = [other for other in deferred if _specialization(other) <= rank]
-    remaining.extend(matches.candidates.get(call.anchor, ()))
-    yield from sorted(filter(compatible, remaining), key=_specialization, reverse=True)
+    for other in sorted(
+        filter(compatible, deferred), key=_specialization, reverse=True
+    ):
+        if _specialization(other) <= rank:
+            break
+        try:
+            proposed, footprint = _bind_call(other, buffers)
+        except (ValueError, OverflowError):
+            continue
+        if prefer is None or prefer(
+            replace(call, parameters=parameters), replace(other, parameters=proposed)
+        ):
+            return other, proposed, footprint
+    return call, parameters, required
 
 
 def _allocate(
@@ -310,6 +340,7 @@ def _allocate(
     *,
     transfer_kernel: _Kernel | None = None,
     matches: _MatchSet | None = None,
+    prefer: _PreferKernel | None = None,
 ) -> _Layout:
     if graph._region is None:
         raise ValueError("graph is not complete")
@@ -412,21 +443,14 @@ def _allocate(
     _views(graph._region, writers, layout)
     _lifetimes(layout, live)
     for operator, call in selection.calls.items():
-        for other in _binding_choices(call, matches):
-            try:
-                parameters, required = _bind_call(other, layout.buffers)
-            except (ValueError, OverflowError) as error:
-                if other is call:
-                    original = error
-                continue
-            if other is not call:
-                call = other
-                selection.calls[operator] = call
-                for tensor in call.outputs:
-                    writers[tensor] = call
-            break
-        else:
-            raise original
+        bound, parameters, required = _bind_selected(
+            call, layout.buffers, matches, prefer
+        )
+        if bound is not call:
+            call = bound
+            selection.calls[operator] = call
+            for tensor in call.outputs:
+                writers[tensor] = call
         for tensor, size in zip(call.outputs, required.outputs, strict=True):
             buffer = layout.buffers[tensor]
             buffer.size = max(buffer.size, size)
