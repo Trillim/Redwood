@@ -6,6 +6,7 @@ import sys
 from argparse import ArgumentParser
 from pathlib import Path
 
+import numpy as np
 import soundfile as sf
 from PIL import Image
 from pydantic import JsonValue, TypeAdapter
@@ -63,6 +64,8 @@ def _run(arguments: list[str]) -> None:
                 elif isinstance(result, str):
                     print(result if on_text is None else "", flush=True)
                 else:
+                    if isinstance(result, np.ndarray):
+                        result = result.tolist()
                     print(
                         json.dumps(result, separators=(",", ":"), allow_nan=False),
                         flush=True,
