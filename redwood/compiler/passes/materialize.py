@@ -28,26 +28,9 @@ from ..weights.weights_dataclasses import (
     _WeightIndex,
     _WeightSource,
 )
-from .optimize import _dead, _observable
+from .optimize import _observable, _prune
 from .rewrite import _rebuild
 from .walk import _walk
-
-
-def _prune(graph: Graph) -> None:
-    assert graph._region is not None
-    # Removing a nested expression can make its former captures dead in the parent.
-    while _dead(graph._region):
-        _rebuild(graph)
-
-
-def _prune_materializations(graph: Graph) -> bool:
-    if not any(
-        t._producer is not None and t._producer.op == "materialize"
-        for t in graph._tensor_scopes
-    ):
-        return False
-    _prune(graph)
-    return True
 
 
 def _expression(value: Tensor, weights: _WeightIndex) -> tuple[Graph, _WeightIndex]:
@@ -163,7 +146,6 @@ def _materialize(
         weights.sources[name] = entry
         weights.bindings[tensor] = _WeightBinding(name, entry, dtype)
 
-    _rebuild(graph)
     _prune(graph)
     weights.bindings = {
         t: b for t, b in weights.bindings.items() if t in graph._tensor_scopes

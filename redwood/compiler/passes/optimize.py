@@ -40,7 +40,7 @@ from ...rdl.core.types import DType
 from ..compiler_dataclasses import _Inference, _OptimizationState, _TensorInfo
 from ..dtype import _NATIVE_DTYPES, _QUANTIZED_DTYPES, _decode, _encode
 from .infer import _type_range
-from .rewrite import _rebuild, _replace_arguments, _replace_tensors
+from .rewrite import _rebuild, _replace, _replace_arguments
 from .walk import _ordered_operators, _walk
 
 _LIMIT = 65536
@@ -557,6 +557,18 @@ def _dead(region: _Region) -> bool:
     return changed
 
 
+def _prune(graph: Graph) -> bool:
+    """Refresh dependencies and discard work that no longer reaches an output or effect."""
+    assert graph._region is not None
+    _rebuild(graph)
+    changed = False
+    # Removing a nested computation can release captures in its parent.
+    while _dead(graph._region):
+        changed = True
+        _rebuild(graph)
+    return changed
+
+
 def _total(operator: _Operator, state: _OptimizationState) -> bool:
     if (
         _observable(operator)
@@ -620,9 +632,8 @@ def _optimize(graph: Graph, inference: _Inference | None = None) -> bool:
     state = _OptimizationState(inference)
     _weight_casts(graph, state)
     _simplify(graph._region, state)
-    _replace_tensors(graph, state.replacements)
-    state.changed = _dead(graph._region) or state.changed
-    _rebuild(graph)
+    _replace(graph._region, state.replacements)
+    state.changed = _prune(graph) or state.changed
     _hoist(graph._region, state)
     _rebuild(graph)
     return state.changed

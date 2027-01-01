@@ -119,13 +119,15 @@ Measurements use the selected machine and thread count. Exact workloads and sear
 
 ```text
 RDL + checkpoints
-      -> prune unused materializations and resolve weights
+      -> prune unused computations and resolve weights
       -> evaluate live Materialize expressions
       -> infer shapes/dtypes for inference
       -> simplify computation and select kernels
       -> pack weights and plan execution/memory
       -> verify and publish a compiled directory
 ```
+
+After each graph rewrite, a construct keeps only the tensor arguments used by its body. A weight used solely to compute a materialized constant can therefore be dropped even when it was passed through several constructs.
 
 Kernel selection considers the computation, supported dtypes/layouts and available hardware/software. It can retain different choices for different workload sizes. Memory planning reuses intermediate storage after its consumers finish; caches remain persistent state.
 

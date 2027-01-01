@@ -7,10 +7,21 @@ from redwood.compiler.compile import _compile_model
 from redwood.compiler.compiler_dataclasses import _DryRun
 from redwood.compiler.compiler_pydantic_models import _CompileRequest
 from redwood.compiler.passes.infer import _infer
-from redwood.compiler.passes.materialize import _materialize, _prune_materializations
+from redwood.compiler.passes.materialize import _materialize
+from redwood.compiler.passes.optimize import _prune
 from redwood.compiler.weights.resolve import _resolve_payloads, _resolve_weights
 from redwood.compiler.weights.weights_dataclasses import _WeightIndex
-from redwood.rdl import Constant, Graph, Input, Materialize, Output, Permute, Weight
+from redwood.rdl import (
+    Constant,
+    Construct,
+    Graph,
+    Input,
+    Materialize,
+    Output,
+    Permute,
+    Tensor,
+    Weight,
+)
 
 from ..weights.helpers import checkpoint
 
@@ -22,13 +33,22 @@ def test_materialize_prunes_unused_inputs_and_preserves_packed_shape(
         tmp_path / "model.safetensors",
         {"codes": ("U32", (2, 3), bytes(24))},
     )
+
+    @Construct
+    def transpose(codes: Tensor) -> Tensor:
+        return Materialize(Permute(codes, (1, 0)))
+
+    @Construct
+    def prepare(weights: tuple[Tensor, Tensor]) -> Tensor:
+        return transpose(weights[1])
+
     with Graph() as graph:
-        Materialize(Constant(Weight("W.missing")))
+        unused = Materialize(Constant(Weight("W.missing")))
         codes = Constant(Weight("W.codes"))
-        rows = Materialize(Permute(codes, (1, 0)))
+        rows = prepare((unused, codes))
         Output(rows, name="rows")
 
-    assert _prune_materializations(graph)
+    assert _prune(graph)
     weights = _resolve_weights(graph, {"W": path})
     _infer(graph)
     compile_scalar = Mock()
@@ -40,7 +60,9 @@ def test_materialize_prunes_unused_inputs_and_preserves_packed_shape(
     assert result.record.dtype == "uint32"
     assert result.record.shape == [3, 2]
     assert result.record.size == 24
-    assert rows in weights.bindings and codes not in weights.bindings
+    assert result.record.provenance[0].file == "materialized"
+    assert codes not in weights.bindings
+    assert rows._producer is not None and not rows._producer.inputs
 
 
 def test_materialize_rejects_request_data_even_with_fixed_shape() -> None:

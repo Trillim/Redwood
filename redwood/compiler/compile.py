@@ -20,8 +20,8 @@ from .passes.allocate import _allocate
 from .passes.emit import _emit
 from .passes.infer import _infer
 from .passes.match import _match, _selected_loop_inference
-from .passes.materialize import _materialize, _prune_materializations
-from .passes.optimize import _optimize
+from .passes.materialize import _materialize
+from .passes.optimize import _optimize, _prune
 from .passes.packing import _set_packings
 from .passes.processing import _processing
 from .passes.schedule import _schedule
@@ -67,7 +67,11 @@ def _compile_model(
         report("Tracing and validating RDL")
         graph = _trace(request)
         _validate(graph)
-        materialize = _prune_materializations(graph)
+        _prune(graph)
+        materialize = any(
+            t._producer is not None and t._producer.op == "materialize"
+            for t in graph._tensor_scopes
+        )
         report("Resolving checkpoint tensors")
         assert graph._region is not None
         _collect_checkpoints(graph._region, request.checkpoints)
