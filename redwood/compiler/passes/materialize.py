@@ -13,6 +13,7 @@ from ...rdl.core.core_pydantic_models import (
     Weight,
     _CacheReadArgs,
     _ConstantArgs,
+    _ConstructArgs,
     _OutputArgs,
 )
 from ...rdl.core.graph import Graph
@@ -36,8 +37,15 @@ from .walk import _walk
 def _expression(value: Tensor, weights: _WeightIndex) -> tuple[Graph, _WeightIndex]:
     pending = [value]
     operators: dict[_Operator, None] = {}
+    aliases: dict[Tensor, Tensor] = {}
     while pending:
-        op = pending.pop()._producer
+        tensor = pending.pop()
+        source = tensor
+        op = source._producer
+        # A sibling result can depend on request data even when this one is constant.
+        while op is not None and isinstance(op.args, _ConstructArgs):
+            source = op.regions[0].outputs[op.outputs.index(source)]
+            op = source._producer
         if (
             op is None
             or _observable(op)
@@ -47,17 +55,22 @@ def _expression(value: Tensor, weights: _WeightIndex) -> tuple[Graph, _WeightInd
             raise ValueError(
                 "Materialize requires a constant expression independent of inputs, state and randomness"
             )
+        if source is not tensor:
+            aliases[tensor] = source
         if op not in operators:
             operators[op] = None
             pending.extend(op.inputs)
 
-    # Copy just the producer slice. Following consumer links would copy the whole model.
     region = _Region((), (value,), tuple(operators), (), (), ())
+    # Detach tensor links in every region before copying. Rebuild restores
+    # the selected producers without following consumers into the request graph.
     memo: dict[int, object] = {
-        id(t._consumers): [] for _, op in _walk(region) for t in op.outputs
+        id(t): Tensor(shape=t.shape, dtype=t.dtype, _parameter=True)
+        for _, op in _walk(region)
+        for t in op.outputs
     }
-    for _, op in _walk(region):
-        deepcopy(op, memo)
+    for tensor, source in aliases.items():
+        memo[id(tensor)] = memo[id(source)]
     region = deepcopy(region, memo)
     output = _Operator(
         "output", _OutputArgs(x=region.outputs[0], name="value"), outputs=()

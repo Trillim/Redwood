@@ -533,27 +533,32 @@ def _replacement(tensor: Tensor, replacements: dict[Tensor, Tensor]) -> Tensor:
     return tensor
 
 
-def _dead(region: _Region) -> bool:
+def _dead(region: _Region, live: set[Tensor]) -> bool:
     changed = False
-    for operator in region.operators:
-        for body in operator.regions:
-            changed = _dead(body) or changed
-    local = set(region.operators)
-    needed = {operator for operator in local if _observable(operator)}
-    needed.update(
-        tensor._producer for tensor in region.outputs if tensor._producer in local
-    )
-    pending = list(needed)
-    while pending:
-        operator = pending.pop()
-        for tensor in operator.inputs:
-            if tensor._producer in local and tensor._producer not in needed:
-                assert tensor._producer is not None
-                needed.add(tensor._producer)
-                pending.append(tensor._producer)
-    kept = tuple(operator for operator in region.operators if operator in needed)
-    changed = changed or len(kept) != len(region.operators)
-    region.operators = kept
+    kept: list[_Operator] = []
+    for operator in reversed(region.operators):
+        if live.isdisjoint(operator.outputs) and not _observable(operator):
+            changed = True
+            continue
+        if isinstance(operator.args, _ConstructArgs):
+            body = operator.regions[0]
+            pairs = tuple(zip(operator.outputs, body.outputs, strict=True))
+            required = {value for output, value in pairs if output in live}
+            changed = _dead(body, required) or changed
+            # Keep intermediate results used by the body available for fusion,
+            # e.g. the residual stream that also feeds normalization.
+            if not required.issuperset(body.outputs):
+                operator.outputs = tuple(t for t, value in pairs if value in required)
+                body.outputs = tuple(
+                    value for value in body.outputs if value in required
+                )
+                changed = True
+        else:
+            for body in operator.regions:
+                changed = _dead(body, set(body.outputs)) or changed
+        live.update(operator.inputs)
+        kept.append(operator)
+    region.operators = tuple(reversed(kept))
     return changed
 
 
@@ -563,7 +568,7 @@ def _prune(graph: Graph) -> bool:
     _rebuild(graph)
     changed = False
     # Removing a nested computation can release captures in its parent.
-    while _dead(graph._region):
+    while _dead(graph._region, set(graph._region.outputs)):
         changed = True
         _rebuild(graph)
     return changed

@@ -9,6 +9,7 @@ from redwood.compiler.compiler_pydantic_models import _CompileRequest
 from redwood.compiler.passes.infer import _infer
 from redwood.compiler.passes.materialize import _materialize
 from redwood.compiler.passes.optimize import _prune
+from redwood.compiler.passes.validate import _validate
 from redwood.compiler.weights.resolve import _resolve_payloads, _resolve_weights
 from redwood.compiler.weights.weights_dataclasses import _WeightIndex
 from redwood.rdl import (
@@ -39,13 +40,13 @@ def test_materialize_prunes_unused_inputs_and_preserves_packed_shape(
         return Materialize(Permute(codes, (1, 0)))
 
     @Construct
-    def prepare(weights: tuple[Tensor, Tensor]) -> Tensor:
-        return transpose(weights[1])
+    def prepare(weights: tuple[Tensor, Tensor]) -> tuple[Tensor, Tensor]:
+        return Materialize(weights[0]), transpose(weights[1])
 
     with Graph() as graph:
-        unused = Materialize(Constant(Weight("W.missing")))
+        unused = Constant(Weight("W.missing"))
         codes = Constant(Weight("W.codes"))
-        rows = prepare((unused, codes))
+        _, rows = prepare((unused, codes))
         Output(rows, name="rows")
 
     assert _prune(graph)
@@ -63,6 +64,33 @@ def test_materialize_prunes_unused_inputs_and_preserves_packed_shape(
     assert result.record.provenance[0].file == "materialized"
     assert codes not in weights.bindings
     assert rows._producer is not None and not rows._producer.inputs
+
+
+def test_materialize_isolates_one_of_two_live_construct_results(tmp_path: Path) -> None:
+    path = checkpoint(tmp_path / "model.safetensors", {"w": ("F32", (2, 3), bytes(24))})
+
+    @Construct
+    def pair(x: Tensor, w: Tensor) -> tuple[Tensor, Tensor]:
+        return Permute(w, (1, 0)), x
+
+    with Graph() as graph:
+        x = Input(name="x", shape=(2,), dtype="fp32")
+        matrix, request = pair(x, Constant(Weight("W.w")))
+        Output(request, name="request")
+        Output(Materialize(matrix), name="matrix")
+
+    def check_scalar(part: Graph, inputs: _WeightIndex, output: Path | _DryRun) -> None:
+        _validate(part)
+        assert not part._inputs
+        assert [b.logical for b in inputs.bindings.values()] == ["W.w"]
+
+    weights = _resolve_weights(graph, {"W": path})
+    _infer(graph)
+    _materialize(graph, weights, None, check_scalar)
+    _validate(graph)
+    (result,) = _resolve_payloads(weights, metadata_only=True)
+    assert result.record.shape == [3, 2]
+    assert request in graph._tensor_scopes and matrix not in graph._tensor_scopes
 
 
 def test_materialize_rejects_request_data_even_with_fixed_shape() -> None:
