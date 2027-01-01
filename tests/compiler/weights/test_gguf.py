@@ -585,3 +585,17 @@ def test_corrupt_last_block_rejected_on_import_and_override(
         with pytest.raises(ValueError, match=error):
             entry = _entry(_load_checkpoint("Model", path), "x", _CheckpointConfig())
             payload(entry, target)
+
+
+def test_raw_gguf_keeps_packed_rows(tmp_path: Path) -> None:
+    header = struct.pack("<4sIQQ", b"GGUF", 3, 1, 0) + _tensor("w", 64, 2)
+    blocks = bytes(range(72))
+    path = tmp_path / "model.gguf"
+    path.write_bytes(header + bytes(-len(header) % 32) + blocks)
+    with Graph() as graph:
+        w = Constant(Weight("Model.w", raw=True))
+        Output(w, name="w")
+    index = _resolve_weights(graph, {"Model": path})
+    assert w.shape is not None and w.shape.dimensions == (2, 36)
+    assert w.dtype == "uint8"
+    assert payload(index.bindings[w].source, "uint8") == blocks

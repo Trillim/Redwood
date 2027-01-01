@@ -62,6 +62,7 @@ _SOURCE_DTYPES: dict[_SourceDType, str] = {
 _ImportMethod = Literal[
     "gguf",
     "native",
+    "raw",
     "bitnet_absmean",
     "bitnet_packed",
     "mxfp4",

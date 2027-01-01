@@ -31,9 +31,18 @@ class Weight(BaseModel):
     root: str
     shape: Shape | None = None
     dtype: DType | None = None
+    raw: bool = False
 
-    def __init__(self, root: str, *, dtype: DType | None = None) -> None:
-        super().__init__(root=root, dtype=dtype)
+    def __init__(
+        self, root: str, *, dtype: DType | None = None, raw: bool = False
+    ) -> None:
+        super().__init__(root=root, dtype=dtype, raw=raw)
+
+    @model_validator(mode="after")
+    def _validate_storage(self) -> Weight:
+        if self.raw and self.dtype is not None:
+            raise ValueError("raw weights cannot request dtype conversion")
+        return self
 
     @field_validator("root")
     @classmethod

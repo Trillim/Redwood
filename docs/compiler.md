@@ -43,6 +43,8 @@ In a directory, Redwood looks for safetensors first, then GGUF, then a PyTorch s
 
 PyTorch and safetensors use the same quantization rules. Keep any required `config.json` beside the weights. Unsupported encodings, including PyTorch quantized tensors such as `qint8`, raise an error.
 
+For custom quantization, [request raw weights](rdl-dtypes.md#custom-quantization) in the model RDL. The checkpoint reader still checks the container, tensor types, shapes and byte ranges. The resolver skips quantization interpretation for those weights. If the checkpoint declares an unknown quantization scheme, mark its integer and E4M3 tensors as raw. Ordinary FP16, BF16 and FP32 layers can still use the usual conversions.
+
 A binding can also supply tokenizer or feature-extractor assets. Express an adapter's computation in RDL and supply its checkpoint path during compilation.
 
 ### Conversion memory
