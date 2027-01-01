@@ -7,6 +7,7 @@ from ...rdl.core.core_pydantic_models import (
     _CacheArgs,
     _CacheAssignArgs,
     _CacheReadArgs,
+    _ConstructArgs,
     _InputArgs,
     _OperatorArgs,
     _OutputArgs,
@@ -17,10 +18,10 @@ from ...rdl.core.tensor import Tensor
 from .walk import _ordered_operators, _predecessors
 
 
-def _value(value: object, replacements: Mapping[Tensor, Tensor]) -> object:
+def _value(value: object, replacements: Mapping[Tensor, Tensor | None]) -> object:
     if isinstance(value, Tensor):
         visited: set[Tensor] = set()
-        while value in replacements:
+        while value is not None and value in replacements:
             if value in visited:
                 raise ValueError("cyclic tensor replacement")
             visited.add(value)
@@ -63,11 +64,15 @@ def _tensor(value: Tensor, replacements: Mapping[Tensor, Tensor]) -> Tensor:
     return result
 
 
-def _replace_tensors(graph: Graph, replacements: Mapping[Tensor, Tensor]) -> None:
-    if graph._region is None:
-        raise ValueError("graph must be completed before rewriting")
-    _replace(graph._region, replacements)
-    _rebuild(graph)
+def _live_arguments(args: _ConstructArgs, unused: set[Tensor]) -> _ConstructArgs:
+    replacements = dict.fromkeys(unused)
+    # Keep nested positions stable for pattern bindings such as weights.2.
+    arguments = {
+        name: _value(value, replacements)
+        for name, value in args.arguments.items()
+        if not (isinstance(value, Tensor) and value in unused)
+    }
+    return _ConstructArgs(arguments=arguments)
 
 
 def _summarize(
@@ -87,11 +92,16 @@ def _summarize(
             reads.update(dict.fromkeys(body.reads))
             writes.update(dict.fromkeys(body.writes))
         args = operator.args
-        if isinstance(args, _CacheAssignArgs):
+        operator.inputs = _inputs(args, operator.regions)
+        if isinstance(args, _ConstructArgs):
+            unused = set(operator.inputs).difference(operator.regions[0].captures)
+            if unused:
+                operator.args = _live_arguments(args, unused)
+                operator.inputs = _inputs(operator.args, operator.regions)
+        elif isinstance(args, _CacheAssignArgs):
             writes[args.cache] = None
         elif isinstance(args, _CacheReadArgs):
             reads[args.cache] = None
-        operator.inputs = _inputs(args, operator.regions)
         tensors.update(operator.inputs)
         for output in operator.outputs:
             output._producer = operator

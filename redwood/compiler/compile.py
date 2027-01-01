@@ -4,10 +4,12 @@ import shutil
 import tempfile
 import warnings
 from collections.abc import Callable
+from contextlib import ExitStack
 from dataclasses import replace
 from pathlib import Path
 
 from .. import _VERSION_ROOT
+from ..rdl.core.graph import Graph
 from .artifacts.artifact_pydantic_models import _ExecutableManifest
 from .bench.tune import _tune
 from .compiler_dataclasses import _DryRun
@@ -18,7 +20,8 @@ from .passes.allocate import _allocate
 from .passes.emit import _emit
 from .passes.infer import _infer
 from .passes.match import _match, _selected_loop_inference
-from .passes.optimize import _optimize
+from .passes.materialize import _materialize
+from .passes.optimize import _optimize, _prune
 from .passes.packing import _set_packings
 from .passes.processing import _processing
 from .passes.schedule import _schedule
@@ -29,7 +32,7 @@ from .passes.verify import _verify, _verify_plan
 from .passes.walk import _collect_checkpoints
 from .weights.bundle import _compact_weights, _plan_weights, _write_weights
 from .weights.resolve import _resolve_payloads, _resolve_weights
-from .weights.weights_dataclasses import _WeightRequest
+from .weights.weights_dataclasses import _WeightIndex, _WeightRequest
 
 
 def _compile_model(
@@ -64,11 +67,67 @@ def _compile_model(
         report("Tracing and validating RDL")
         graph = _trace(request)
         _validate(graph)
-        processing = _processing(graph, request.checkpoints, temporary)
+        _prune(graph)
+        materialize = any(
+            t._producer is not None and t._producer.op == "materialize"
+            for t in graph._tensor_scopes
+        )
         report("Resolving checkpoint tensors")
         assert graph._region is not None
         _collect_checkpoints(graph._region, request.checkpoints)
         weights = _resolve_weights(graph, request.checkpoints)
+        executable = _compile_graph(
+            graph, weights, request, temporary, report, materialize=materialize
+        )
+        if isinstance(temporary, _DryRun):
+            return executable
+        if output.exists():
+            raise FileExistsError(
+                f"output directory appeared during compilation: {output}"
+            )
+        temporary.rename(output)
+        report(f"Compiled model written to {output}")
+        return executable
+    finally:
+        if isinstance(temporary, Path) and temporary.exists():
+            shutil.rmtree(temporary)
+
+
+def _compile_graph(
+    graph: Graph,
+    weights: _WeightIndex,
+    request: _CompileRequest,
+    temporary: Path | _DryRun,
+    report: Callable[[str], None],
+    *,
+    materialize: bool = False,
+) -> _ExecutableManifest:
+    with ExitStack() as resources:
+        if materialize:
+            report("Simplifying constant expressions")
+            _optimize(graph, _infer(graph, max_input_size=request.max_input_size))
+            report("Materializing constant expressions")
+
+            def compile_scalar(
+                part: Graph, inputs: _WeightIndex, destination: Path | _DryRun
+            ) -> None:
+                scalar = request.model_copy(
+                    update={"backend": "scalar", "threads": 1, "depth": "none"}
+                )
+                try:
+                    _compile_graph(part, inputs, scalar, destination, lambda _: None)
+                except ValueError as error:
+                    raise ValueError(
+                        f"Materialize scalar compilation failed: {error}"
+                    ) from error
+
+            scratch = None
+            if isinstance(temporary, Path):
+                scratch = Path(
+                    resources.enter_context(tempfile.TemporaryDirectory(dir=temporary))
+                )
+            _materialize(graph, weights, scratch, compile_scalar)
+        processing = _processing(graph, request.checkpoints, temporary)
         report("Inferring shapes and dtypes")
         inference = _infer(
             graph,
@@ -209,13 +268,4 @@ def _compile_model(
             return executable
         (temporary / "executable.json").write_text(serialized)
         _verify(temporary)
-        if output.exists():
-            raise FileExistsError(
-                f"output directory appeared during compilation: {output}"
-            )
-        temporary.rename(output)
-        report(f"Compiled model written to {output}")
         return executable
-    finally:
-        if isinstance(temporary, Path) and temporary.exists():
-            shutil.rmtree(temporary)

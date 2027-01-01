@@ -29,6 +29,7 @@ from redwood.rdl import (
     Output,
     Permute,
     Reshape,
+    ResidualLayerNorm,
     Silu,
     Sin,
     Sub,
@@ -107,6 +108,19 @@ def test_folded_checkpoint_computations_match_numpy(algorithm: str) -> None:
     )
     assert actual.shape == expected.shape
     assert not _optimize(graph, _infer(graph))
+
+
+def test_unreturned_residual_remains_available_for_fused_normalization() -> None:
+    with Graph() as graph:
+        x = Input(name="x", shape=(4, 32), dtype="fp32")
+        update = Input(name="update", shape=(4, 32), dtype="fp32")
+        stream, normalized = ResidualLayerNorm(x, update)
+        Output(normalized, name="normalized")
+
+    _optimize(graph, _infer(graph))
+    _validate(graph)
+    assert normalized._producer is not None
+    assert normalized._producer.outputs == (stream, normalized)
 
 
 def test_effectful_checkpoint_cache_update_survives_dead_code_elimination() -> None:

@@ -426,7 +426,7 @@ def _provenance(source: _WeightSource, metadata_only: bool) -> _SourceProvenance
     return _SourceProvenance(
         checkpoint=source.checkpoint,
         tensor=source.tensor,
-        file=str(source.path),
+        file=source.provenance_file or str(source.path),
         dtype=source.dtype,
         shape=list(source.shape),
         offset=source.offset,
