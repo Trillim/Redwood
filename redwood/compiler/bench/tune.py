@@ -35,12 +35,18 @@ from ..kernels.kernel_dataclasses import _Backend, _ParameterValue
 from ..passes.match import _shape_rewriter
 from ..passes.packing import _bind_packings, _packing_requirements, _weight_root
 from ..passes.passes_dataclasses import (
+    _ChooseKernel,
     _KernelMatch,
     _MatchSet,
-    _PreferKernel,
     _Selection,
 )
-from ..passes.select import _INTRINSICS, _anchors, _greedy, _specialization
+from ..passes.select import (
+    _INTRINSICS,
+    _anchors,
+    _greedy,
+    _same_region,
+    _specialization,
+)
 from ..weights.weights_dataclasses import _WeightBinding, _WeightIndex
 from ..weights.weights_pydantic_models import _WeightManifest
 from .bench_dataclasses import (
@@ -497,10 +503,11 @@ def _regions(
     *,
     high: bool,
 ) -> list[tuple[_KernelMatch, ...]]:
+    # Time interchangeable implementations once their final strides are known.
     choices: list[tuple[_KernelMatch, ...]] = [
         (candidate,)
         for candidate in matches.candidates.get(call.anchor, ())
-        if candidate.covered == call.covered and candidate != call
+        if candidate.covered == call.covered and not _same_region(call, candidate)
     ]
     candidates = {
         operator: tuple(
@@ -844,43 +851,60 @@ def _improve(
         result.selection = proposed_selection
 
 
-def _faster_binding(
-    current: _KernelMatch,
-    proposed: _KernelMatch,
+def _fastest_binding(
+    choices: tuple[_KernelMatch, ...],
     state: _TuningState,
     harness: dict[_Backend, Path],
     deadline: float,
     result: _Tuning,
-) -> bool:
-    ratios = []
+) -> int:
+    # Give each representative size equal weight relative to the same valid call.
+    costs = [0.0] * len(choices)
     for point in _representative_tokens(state.request.depth):
         state.history = min(state.request.max_input_size, 512) if point == 1 else 0
         state.dimensions.clear()
         fixtures: dict[tuple[Tensor, str], bytes | _BenchmarkInput] = {}
-        # Both calls use the final strides. A reference from matching may still
-        # describe the view that fusion eliminated.
-        baseline, _ = _invocation(current, point, state, fixtures)
-        alternative, _ = _invocation(proposed, point, state, fixtures)
-        timings = []
-        for invocation, golden in ((baseline, None), (alternative, baseline)):
-            remaining = deadline - monotonic()
-            if remaining <= 0:
-                return False
-            profile = _benchmark(
-                invocation, harness=harness, golden=golden, timeout=min(10.0, remaining)
-            )
-            result.measured += 1
-            if (
-                not profile.correct
-                or not isfinite(profile.median)
-                or profile.median <= 0
+        reference = None
+        for index, candidate in enumerate(choices):
+            if not isfinite(costs[index]):
+                continue
+            if monotonic() >= deadline:
+                return 0
+            try:
+                invocation, _ = _invocation(candidate, point, state, fixtures)
+                remaining = deadline - monotonic()
+                if remaining <= 0:
+                    return 0
+                profile = _benchmark(
+                    invocation,
+                    harness=harness,
+                    golden=reference,
+                    timeout=min(10.0, remaining),
+                )
+                result.measured += 1
+                if (
+                    not profile.correct
+                    or not isfinite(profile.median)
+                    or profile.median <= 0
+                ):
+                    raise ValueError("invalid kernel benchmark")
+            except (
+                ValueError,
+                TypeError,
+                RuntimeError,
+                OSError,
+                OverflowError,
+                TimeoutError,
             ):
-                return False
-            timings.append(profile.median)
-        if timings[1] > timings[0]:
-            return False
-        ratios.append(timings[1] / timings[0])
-    return bool(ratios) and mean(ratios) < 0.97
+                if index == 0:
+                    return 0
+                costs[index] = float("inf")
+                continue
+            if index == 0:
+                reference = invocation
+                baseline = profile.median
+            costs[index] += profile.median / baseline
+    return min(range(len(choices)), key=costs.__getitem__)
 
 
 @contextmanager
@@ -894,7 +918,7 @@ def _tune(
     request: _CompileRequest,
     selection: _Selection,
     structural: _MatchSet,
-) -> Generator[tuple[_Tuning, _PreferKernel | None]]:
+) -> Generator[tuple[_Tuning, _ChooseKernel | None]]:
     """Refine the incumbent with freshly measured, non-regressing region choices."""
     result = _Tuning(selection)
     if request.depth == "none":
@@ -933,30 +957,19 @@ def _tune(
             )
 
         state.rewrite = None
-        decisions: dict[Hashable, bool] = {}
+        decisions: dict[Hashable, int] = {}
 
-        def prefer(current: _KernelMatch, proposed: _KernelMatch) -> bool:
-            key = _region_key((current, proposed), (current,), state)
+        def choose(choices: tuple[_KernelMatch, ...], final: _Inference) -> int:
+            state.inference = final
+            key = _region_key(choices, choices[:1], state)
             if key not in decisions:
-                if monotonic() >= deadline:
-                    return False
-                try:
-                    decisions[key] = _faster_binding(
-                        current, proposed, state, harness, deadline, result
-                    )
-                except (
-                    ValueError,
-                    TypeError,
-                    RuntimeError,
-                    OSError,
-                    OverflowError,
-                    TimeoutError,
-                ):
-                    decisions[key] = False
+                decisions[key] = _fastest_binding(
+                    choices, state, harness, deadline, result
+                )
             elif decisions[key]:
                 result.propagated += 1
             if decisions[key]:
                 result.accepted += 1
             return decisions[key]
 
-        yield result, prefer
+        yield result, choose

@@ -145,7 +145,7 @@ def _compile_model(
             request,
             selection,
             structural,
-        ) as (tuning, prefer):
+        ) as (tuning, choose):
             selection = tuning.selection
             report("Scheduling selected kernels")
             selected_inference = _selected_loop_inference(inference, selection)
@@ -158,8 +158,8 @@ def _compile_model(
                 weights,
                 manifest,
                 transfer_kernel=matches.transfers.get(request.backend),
-                matches=matches,
-                prefer=prefer,
+                matches=all_matches,
+                choose=choose,
             )
         if request.depth != "none":
             report(

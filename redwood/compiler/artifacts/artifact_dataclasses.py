@@ -69,6 +69,7 @@ class _Layout:
     cache_size: int = 0
     constants: bytes = b""
     positions: dict[_Operator, tuple[int, int]] = field(default_factory=dict)
+    cache_writes: dict[Tensor, tuple[int, list[int]]] = field(default_factory=dict)
     direct_writes: set[_Operator] = field(default_factory=set)
     cache_guards: dict[_Operator, list[tuple[_ShapeExpression, int]]] = field(
         default_factory=dict

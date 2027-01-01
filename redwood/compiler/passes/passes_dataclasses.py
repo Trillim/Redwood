@@ -31,7 +31,7 @@ class _KernelMatch:
     )
 
 
-_PreferKernel = Callable[[_KernelMatch, _KernelMatch], bool]
+_ChooseKernel = Callable[[tuple[_KernelMatch, ...], _Inference], int]
 
 
 @dataclass(slots=True)

@@ -27,7 +27,7 @@ from ..artifacts.expressions import (
     _parameter_references,
     _references,
 )
-from ..artifacts.parameters import _bind_call, _requirements
+from ..artifacts.parameters import _bind_call, _can_alias, _requirements
 from ..compiler_dataclasses import _Inference, _ShapeExpression
 from ..dtype import _encode
 from ..kernels.bindings import (
@@ -39,16 +39,15 @@ from ..kernels.bindings import (
 from ..kernels.kernel_dataclasses import (
     _Kernel,
     _KernelBindingContext,
-    _ParameterValue,
     _TensorBinding,
 )
 from ..weights.weights_dataclasses import _WeightIndex
 from ..weights.weights_pydantic_models import _WeightManifest
 from .cache import _bind_caches
 from .infer import _constant_expression
-from .passes_dataclasses import _KernelMatch, _MatchSet, _PreferKernel, _Selection
+from .passes_dataclasses import _ChooseKernel, _KernelMatch, _MatchSet, _Selection
 from .reuse import _bind_loops, _inplace, _reuse_loops
-from .select import _specialization
+from .select import _same_region, _specialization
 from .walk import _walk
 
 
@@ -279,56 +278,61 @@ def _lifetimes(layout: _Layout, live: set[Tensor]) -> None:
 
 def _bind_selected(
     call: _KernelMatch,
-    buffers: dict[Tensor, _Buffer],
+    layout: _Layout,
     matches: _MatchSet | None,
-    prefer: _PreferKernel | None,
-) -> tuple[_KernelMatch, dict[str, _ParameterValue], _Requirements]:
-    # Only change the implementation of the identical scheduled region and storage.
-    def compatible(other: _KernelMatch) -> bool:
-        return (
-            other is not call
-            and other.kernel.backend == call.kernel.backend
-            and other.covered == call.covered
-            and other.inputs == call.inputs
-            and other.outputs == call.outputs
-            and other.packings == call.packings
-            and other.loop_dimensions == call.loop_dimensions
-            and set(other.bindings.values()) == set(call.bindings.values())
+    choose: _ChooseKernel | None,
+) -> tuple[_KernelMatch, _Requirements]:
+    candidates = [call]
+    if matches is not None:
+        candidates.extend(
+            other
+            for other in (
+                *matches.candidates.get(call.anchor, ()),
+                *matches.materialized.get(call.anchor, ()),
+            )
+            if other is not call and _same_region(call, other)
         )
-
-    deferred = matches.materialized.get(call.anchor, ()) if matches else ()
-    try:
-        parameters, required = _bind_call(call, buffers)
-    except (ValueError, OverflowError):
-        # An invalid incumbent cannot be timed. Recover the same cover if possible.
-        if matches is not None:
-            choices = (*deferred, *matches.candidates.get(call.anchor, ()))
-            for other in sorted(
-                filter(compatible, choices), key=_specialization, reverse=True
-            ):
-                try:
-                    return other, *_bind_call(other, buffers)
-                except (ValueError, OverflowError):
-                    continue
-        raise
-
-    if not deferred:
-        return call, parameters, required
-    rank = _specialization(call)
-    for other in sorted(
-        filter(compatible, deferred), key=_specialization, reverse=True
-    ):
-        if _specialization(other) <= rank:
-            break
+    valid: list[tuple[_KernelMatch, _Requirements]] = []
+    for candidate in candidates:
         try:
-            proposed, footprint = _bind_call(other, buffers)
-        except (ValueError, OverflowError):
+            parameters, required = _bind_call(candidate, layout.buffers)
+            schema = candidate.kernel.parameter_schema
+            for slot, tensor in enumerate(candidate.outputs):
+                if tensor not in layout.cache_writes:
+                    continue
+                alignment, overlapping = layout.cache_writes[tensor]
+                if (
+                    schema.output_alignments[slot] > alignment
+                    or required.outputs[slot] > layout.buffers[tensor].size
+                    or any(
+                        not _can_alias(schema, parameters, slot, i) for i in overlapping
+                    )
+                ):
+                    raise ValueError(
+                        f"{candidate.kernel.name}: incompatible direct cache write"
+                    )
+        except (ValueError, OverflowError) as error:
+            if candidate is call:
+                original = error
             continue
-        if prefer is None or prefer(
-            replace(call, parameters=parameters), replace(other, parameters=proposed)
+        bound = replace(candidate, parameters=parameters)
+        if not any(
+            other.kernel.name == bound.kernel.name and other.parameters == parameters
+            for other, _ in valid
         ):
-            return other, proposed, footprint
-    return call, parameters, required
+            valid.append((bound, required))
+
+    if not valid:
+        raise original
+    if len(valid) == 1:
+        return valid[0]
+    if choose is None:
+        return max(valid, key=lambda pair: _specialization(pair[0]))
+    # A valid incumbent is the benchmark reference. Otherwise use the most
+    # specialized valid implementation as the reference and fallback.
+    if valid[0][0].kernel is not call.kernel:
+        valid.sort(key=lambda pair: _specialization(pair[0]), reverse=True)
+    return valid[choose(tuple(bound for bound, _ in valid), layout.inference)]
 
 
 def _allocate(
@@ -340,7 +344,7 @@ def _allocate(
     *,
     transfer_kernel: _Kernel | None = None,
     matches: _MatchSet | None = None,
-    prefer: _PreferKernel | None = None,
+    choose: _ChooseKernel | None = None,
 ) -> _Layout:
     if graph._region is None:
         raise ValueError("graph is not complete")
@@ -443,14 +447,11 @@ def _allocate(
     _views(graph._region, writers, layout)
     _lifetimes(layout, live)
     for operator, call in selection.calls.items():
-        bound, parameters, required = _bind_selected(
-            call, layout.buffers, matches, prefer
-        )
-        if bound is not call:
-            call = bound
-            selection.calls[operator] = call
-            for tensor in call.outputs:
-                writers[tensor] = call
+        call, required = _bind_selected(call, layout, matches, choose)
+        selection.calls[operator] = call
+        for tensor in call.outputs:
+            writers[tensor] = call
+        parameters = call.parameters
         for tensor, size in zip(call.outputs, required.outputs, strict=True):
             buffer = layout.buffers[tensor]
             buffer.size = max(buffer.size, size)
