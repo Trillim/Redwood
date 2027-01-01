@@ -142,7 +142,16 @@ def _materialize(
                 del result
                 modified = path.stat().st_mtime_ns
         source = _WeightSource(
-            prefix, str(i), path, storage, shape, 0, size, size, modified
+            prefix,
+            str(i),
+            path,
+            storage,
+            shape,
+            0,
+            size,
+            size,
+            modified,
+            provenance_file="materialized",
         )
         name = f"{prefix}.{i}"
         entry = _WeightEntry(name, shape, dtype, source)

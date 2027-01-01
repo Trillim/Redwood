@@ -89,6 +89,7 @@ class _WeightSource:
     modified_ns: int
     big_endian: bool = False
     strides: tuple[int, ...] | None = None
+    provenance_file: str | None = None
 
 
 @dataclass(slots=True)
