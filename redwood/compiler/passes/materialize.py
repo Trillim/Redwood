@@ -3,7 +3,7 @@ from __future__ import annotations
 import math
 import tempfile
 from collections.abc import Callable
-from copy import deepcopy
+from copy import copy, deepcopy
 from pathlib import Path
 
 import numpy as np
@@ -14,6 +14,7 @@ from ...rdl.core.core_pydantic_models import (
     _CacheReadArgs,
     _ConstantArgs,
     _ConstructArgs,
+    _IfArgs,
     _OutputArgs,
 )
 from ...rdl.core.graph import Graph
@@ -29,24 +30,36 @@ from ..weights.weights_dataclasses import (
     _WeightIndex,
     _WeightSource,
 )
-from .optimize import _observable, _prune
+from .optimize import _observable, _prune, _select_outputs
 from .rewrite import _rebuild
 from .walk import _walk
 
 
 def _expression(value: Tensor, weights: _WeightIndex) -> tuple[Graph, _WeightIndex]:
     pending = [value]
-    operators: dict[_Operator, None] = {}
-    aliases: dict[Tensor, Tensor] = {}
+    live: set[Tensor] = set()
+    operators: dict[_Operator, _Operator] = {}
+    nested: set[_Operator] = set()
     while pending:
         tensor = pending.pop()
-        source = tensor
-        op = source._producer
-        # A sibling result can depend on request data even when this one is constant.
-        while op is not None and isinstance(op.args, _ConstructArgs):
-            source = op.regions[0].outputs[op.outputs.index(source)]
-            op = source._producer
-        if (
+        if tensor in live:
+            continue
+        live.add(tensor)
+        op = tensor._producer
+        if op is not None and isinstance(op.args, (_ConstructArgs, _IfArgs)):
+            # A sibling result can depend on request data even when this one is constant.
+            if isinstance(op.args, _IfArgs):
+                pending.append(op.args.condition)
+            index = op.outputs.index(tensor)
+            pending.extend(body.outputs[index] for body in op.regions)
+            if op not in operators:
+                clone = copy(op)
+                clone.regions = tuple(copy(body) for body in op.regions)
+                clone.dependencies = ()
+                operators[op] = clone
+                for body in op.regions:
+                    nested.update(body.operators)
+        elif (
             op is None
             or _observable(op)
             or isinstance(op.args, _CacheReadArgs)
@@ -55,22 +68,28 @@ def _expression(value: Tensor, weights: _WeightIndex) -> tuple[Graph, _WeightInd
             raise ValueError(
                 "Materialize requires a constant expression independent of inputs, state and randomness"
             )
-        if source is not tensor:
-            aliases[tensor] = source
-        if op not in operators:
-            operators[op] = None
+        elif op not in operators:
+            operators[op] = op
             pending.extend(op.inputs)
 
-    region = _Region((), (value,), tuple(operators), (), (), ())
-    # Detach tensor links in every region before copying. Rebuild restores
-    # the selected producers without following consumers into the request graph.
+    # Preserve the boundary for kernel matching, even when only some results survive.
+    for original, clone in operators.items():
+        if original is clone:
+            continue
+        _select_outputs(clone, live)
+        for body in clone.regions:
+            body.operators = tuple(
+                operators[o] for o in body.operators if o in operators
+            )
+    roots = tuple(op for original, op in operators.items() if original not in nested)
+    region = _Region((), (value,), roots, (), (), ())
+    # Detach inputs too, since arguments from discarded branches may still point
+    # into the request graph until rebuild refreshes captures.
     memo: dict[int, object] = {
         id(t): Tensor(shape=t.shape, dtype=t.dtype, _parameter=True)
         for _, op in _walk(region)
-        for t in op.outputs
+        for t in (*op.inputs, *op.outputs)
     }
-    for tensor, source in aliases.items():
-        memo[id(tensor)] = memo[id(source)]
     region = deepcopy(region, memo)
     output = _Operator(
         "output", _OutputArgs(x=region.outputs[0], name="value"), outputs=()
@@ -82,7 +101,7 @@ def _expression(value: Tensor, weights: _WeightIndex) -> tuple[Graph, _WeightInd
     inputs = _WeightIndex(sources=weights.sources)
     for tensor, binding in weights.bindings.items():
         clone = memo.get(id(tensor))
-        if isinstance(clone, Tensor):
+        if isinstance(clone, Tensor) and clone in graph._tensor_scopes:
             inputs.bindings[clone] = binding
     return graph, inputs
 

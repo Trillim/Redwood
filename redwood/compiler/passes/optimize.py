@@ -533,6 +533,16 @@ def _replacement(tensor: Tensor, replacements: dict[Tensor, Tensor]) -> Tensor:
     return tensor
 
 
+def _select_outputs(operator: _Operator, live: set[Tensor]) -> bool:
+    indices = [i for i, t in enumerate(operator.outputs) if t in live]
+    if len(indices) == len(operator.outputs):
+        return False
+    operator.outputs = tuple(operator.outputs[i] for i in indices)
+    for body in operator.regions:
+        body.outputs = tuple(body.outputs[i] for i in indices)
+    return True
+
+
 def _dead(region: _Region, live: set[Tensor]) -> bool:
     changed = False
     kept: list[_Operator] = []
@@ -554,6 +564,8 @@ def _dead(region: _Region, live: set[Tensor]) -> bool:
                 )
                 changed = True
         else:
+            if isinstance(operator.args, _IfArgs):
+                changed = _select_outputs(operator, live) or changed
             for body in operator.regions:
                 changed = _dead(body, set(body.outputs)) or changed
         live.update(operator.inputs)

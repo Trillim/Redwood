@@ -13,9 +13,11 @@ from redwood.compiler.passes.validate import _validate
 from redwood.compiler.weights.resolve import _resolve_payloads, _resolve_weights
 from redwood.compiler.weights.weights_dataclasses import _WeightIndex
 from redwood.rdl import (
+    Concat,
     Constant,
     Construct,
     Graph,
+    If,
     Input,
     Materialize,
     Output,
@@ -91,6 +93,46 @@ def test_materialize_isolates_one_of_two_live_construct_results(tmp_path: Path) 
     (result,) = _resolve_payloads(weights, metadata_only=True)
     assert result.record.shape == [3, 2]
     assert request in graph._tensor_scopes and matrix not in graph._tensor_scopes
+
+
+def test_materialize_isolates_if_results_and_keeps_concat(tmp_path: Path) -> None:
+    path = checkpoint(
+        tmp_path / "model.safetensors",
+        {"flag": ("BOOL", (), b"\x01"), "w": ("U32", (2, 3), bytes(24))},
+    )
+    with Graph() as graph:
+        flag = Constant(Weight("W.flag"))
+        w = Constant(Weight("W.w"))
+        x = Input(name="x", shape=(2,), dtype="fp32")
+        request, _, table = If(
+            flag,
+            then_branch=lambda: (
+                x,
+                Materialize(Constant(Weight("W.missing"))),
+                Concat((w, w), axis=0, rank=2),
+            ),
+            else_branch=lambda: (x, w, Concat((w, w), axis=0, rank=2)),
+        )
+        Output(request, name="request")
+        Output(Materialize(table), name="table")
+
+    assert _prune(graph)
+    weights = _resolve_weights(graph, {"W": path})
+    _infer(graph)
+    compile_scalar = Mock()
+    _materialize(graph, weights, None, compile_scalar)
+    compile_scalar.assert_called_once()
+    part: Graph = compile_scalar.call_args.args[0]
+    _validate(part)
+    assert not part._inputs
+    branch = part._outputs["value"]._producer
+    assert branch is not None and branch.op == "if" and len(branch.outputs) == 1
+    for body in branch.regions:
+        (result,) = body.outputs
+        assert result._producer is not None
+        assert result._producer.op == "redwood.rdl.math.Concat"
+    _validate(graph)
+    assert request in graph._tensor_scopes and table not in graph._tensor_scopes
 
 
 def test_materialize_rejects_request_data_even_with_fixed_shape() -> None:
