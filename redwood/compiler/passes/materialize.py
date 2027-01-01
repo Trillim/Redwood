@@ -128,7 +128,9 @@ def _materialize(
                 with Runtime(job, threads=1) as runtime:
                     result = runtime.run({})["value"]
                 if dtype == "bf16":
-                    result = _bf16_bits(result.astype(np.float32, copy=False))
+                    result = _bf16_bits(result.astype(np.float32, copy=False)).reshape(
+                        result.shape
+                    )
                 if result.shape != shape or result.dtype != np.dtype(
                     _SOURCE_DTYPES[storage]
                 ):
