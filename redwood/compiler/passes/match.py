@@ -1031,9 +1031,12 @@ def _binding(tensor: Tensor, state: _MatchingState) -> _TensorBinding:
 
 def _output_binding(tensor: Tensor, state: _MatchingState) -> _TensorBinding:
     binding = _binding(tensor, state)
-    # Preserve zero-stride broadcasts as views. A fused writer replacing a
-    # permutation writes a dense result instead of inheriting the view layout.
-    if not binding.strides or any(stride.value == 0 for stride in binding.strides):
+    # A reshape kernel writes dense output even if the view would have zero strides.
+    producer = tensor._producer
+    reshape = producer is not None and isinstance(producer.args, _ReshapeArgs)
+    if not reshape and (
+        not binding.strides or any(stride.value == 0 for stride in binding.strides)
+    ):
         return binding
     return replace(
         binding, strides=_contiguous_strides(binding.shape), storage_shape=None
@@ -1076,17 +1079,12 @@ def _tensor_binding(tensor: Tensor, state: _MatchingState) -> _TensorBinding:
         values=values,
     )
     producer = tensor._producer
-    if producer is None or tensor in state.writers:
+    if producer is None:
         return result
     args = producer.args
-    if isinstance(args, _ConstructArgs):
-        # Unfused constructs alias their body outputs even across control flow.
-        body = producer.regions[0]
-        source = _binding(body.outputs[producer.outputs.index(tensor)], state)
-        if _pure(body, state):
-            return source
-        return replace(
-            result, strides=source.strides, storage_shape=source.storage_shape
+    if isinstance(args, _ConstructArgs) and _pure(producer.regions[0], state):
+        return _binding(
+            producer.regions[0].outputs[producer.outputs.index(tensor)], state
         )
     if isinstance(args, (_PermuteArgs, _BroadcastArgs, _ReshapeArgs)):
         source = _binding(args.x, state)
@@ -1109,46 +1107,6 @@ def _tensor_binding(tensor: Tensor, state: _MatchingState) -> _TensorBinding:
             info.values,
         )
     return result
-
-
-def _reshape_view(operator: _Operator, state: _MatchingState) -> bool:
-    # A view inherits the source storage shape. A copy owns its storage.
-    return _binding(operator.outputs[0], state).storage_shape is not None
-
-
-def _resolve_reshapes(
-    inference: _Inference, selection: _Selection, matches: _MatchSet
-) -> None:
-    # Fusion can turn a view into a copy or vice versa, even through intervening
-    # permutations. Recompute strides from the selected writers before scheduling.
-    state = _MatchingState(inference)
-    for operator, call in selection.calls.items():
-        if not isinstance(operator.args, _ReshapeArgs) or len(call.covered) > 1:
-            state.writers.update(call.outputs)
-
-    for operator, candidates in matches.candidates.items():
-        args = operator.args
-        if not isinstance(args, _ReshapeArgs):
-            continue
-        call = selection.calls.get(operator)
-        if operator in selection.covered and (call is None or len(call.covered) > 1):
-            continue
-        if _reshape_view(operator, state):
-            if call is not None:
-                del selection.calls[operator]
-                selection.covered.remove(operator)
-        elif call is None:
-            for candidate in candidates:
-                if (
-                    candidate.covered == {operator}
-                    and candidate.inputs == (args.x,)
-                    and not candidate.packings
-                ):
-                    selection.calls[operator] = candidate
-                    selection.covered.add(operator)
-                    break
-            else:
-                raise ValueError("no executable kernel covers RDL operator 'reshape'")
 
 
 def _materialized_input(tensor: Tensor, binding: _TensorBinding) -> _TensorBinding:
@@ -1359,9 +1317,7 @@ def _match(
     )
     for scope, operator, targets in _targets(regions, arities, state):
         multiple = len(targets) != len(operator.outputs)
-        if isinstance(operator.args, (_PermuteArgs, _BroadcastArgs)) or (
-            isinstance(operator.args, _ReshapeArgs) and _reshape_view(operator, state)
-        ):
+        if isinstance(operator.args, (_PermuteArgs, _BroadcastArgs)):
             result.views.add(operator)
         if not operator.outputs or isinstance(
             operator.args, (_InputArgs, _ConstantArgs)
