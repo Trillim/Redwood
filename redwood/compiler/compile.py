@@ -106,7 +106,7 @@ def _compile_graph(
         if materialize:
             report("Simplifying constant expressions")
             _optimize(graph, _infer(graph, max_input_size=request.max_input_size))
-            report("Materializing constant expressions")
+            report("Planning constant expressions")
 
             def compile_scalar(
                 part: Graph, inputs: _WeightIndex, destination: Path | _DryRun

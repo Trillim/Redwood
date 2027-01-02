@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import struct
 from collections.abc import Iterable
 from pathlib import Path
@@ -69,9 +70,23 @@ def _write_weights(
     destination.parent.mkdir(parents=True, exist_ok=True)
     try:
         with temporary.open("w+b", buffering=_CHUNK_BYTES) as output:
-            output.write(header)
             output.truncate(manifest.data_start + manifest.payload_size)
             for weight, offset in work:
+                if weight.materialization is not None:
+                    value = weight.materialization.take()
+                    if len(value) != weight.record.size:
+                        raise ValueError("unexpected materialized weight size")
+                    output.seek(manifest.data_start + offset)
+                    output.write(value)
+                    digest = hashlib.sha256(value).hexdigest()
+                    del value
+                    record = manifest.entries[weight.record.name]
+                    for name in (record.name, *record.aliases):
+                        provenance = manifest.entries[name].provenance
+                        provenance[0] = provenance[0].model_copy(
+                            update={"sha256": digest}
+                        )
+                    continue
                 for position, data in weight.chunks:
                     if position < 0 or position + len(data) > weight.record.size:
                         raise RuntimeError(
@@ -79,6 +94,15 @@ def _write_weights(
                         )
                     output.seek(manifest.data_start + offset + position)
                     output.write(data)
+            if any(weight.materialization is not None for weight, _ in work):
+                # SHA-256 placeholders have the same width as the final digests.
+                _, header = _header(manifest.entries)
+                if len(header) != manifest.data_start:
+                    raise RuntimeError(
+                        "weight header size changed during materialization"
+                    )
+            output.seek(0)
+            output.write(header)
             for source in sources:
                 _unchanged(source)
         temporary.replace(destination)

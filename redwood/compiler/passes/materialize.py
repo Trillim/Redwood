@@ -4,6 +4,7 @@ import math
 import tempfile
 from collections.abc import Callable
 from copy import copy, deepcopy
+from functools import partial
 from pathlib import Path
 
 import numpy as np
@@ -25,6 +26,7 @@ from ..dtype import _NATIVE_DTYPES, _bf16_bits
 from ..weights.resolve import _LOGICAL_DTYPES
 from ..weights.weights_dataclasses import (
     _SOURCE_DTYPES,
+    _Materialization,
     _WeightBinding,
     _WeightEntry,
     _WeightIndex,
@@ -98,12 +100,39 @@ def _expression(value: Tensor, weights: _WeightIndex) -> tuple[Graph, _WeightInd
     graph = Graph()
     graph._region = region
     _rebuild(graph)
-    inputs = _WeightIndex(sources=weights.sources)
+    inputs = _WeightIndex()
     for tensor, binding in weights.bindings.items():
         clone = memo.get(id(tensor))
         if isinstance(clone, Tensor) and clone in graph._tensor_scopes:
             inputs.bindings[clone] = binding
+            inputs.sources[binding.logical] = binding.source
+    for name in inputs.sources:
+        if name in weights.materializations:
+            inputs.materializations[name] = weights.materializations[name]
+            inputs.materializations[name].consumers += 1
     return graph, inputs
+
+
+def _evaluate(
+    part: Graph,
+    inputs: _WeightIndex,
+    source: _WeightSource,
+    directory: Path,
+    compile_scalar: Callable[[Graph, _WeightIndex, Path | _DryRun], None],
+) -> memoryview:
+    from ...runtime import Runtime
+
+    with tempfile.TemporaryDirectory(dir=directory) as job:
+        compile_scalar(part, inputs, Path(job))
+        with Runtime(job, threads=1) as runtime:
+            result = runtime.run({})["value"]
+    if source.dtype == "BF16":
+        result = _bf16_bits(result.astype(np.float32, copy=False)).reshape(result.shape)
+    if result.shape != source.shape or result.dtype != np.dtype(
+        _SOURCE_DTYPES[source.dtype]
+    ):
+        raise ValueError("unexpected Materialize result shape or dtype")
+    return memoryview(np.ascontiguousarray(result).reshape(-1)).cast("B")
 
 
 def _materialize(
@@ -112,8 +141,6 @@ def _materialize(
     scratch: Path | None,
     compile_scalar: Callable[[Graph, _WeightIndex, Path | _DryRun], None],
 ) -> None:
-    from ...runtime import Runtime
-
     prefix = "materialized"
     while prefix in weights.checkpoints:
         prefix += "x"
@@ -135,40 +162,26 @@ def _materialize(
                 "Materialize requires a statically shaped, scalar-storage tensor"
             )
         shape = tuple(d for d in tensor.shape.dimensions if d is not None)
-        path = (scratch or Path(prefix)) / str(i)
         size = math.prod(shape) * np.dtype(_SOURCE_DTYPES[storage]).itemsize
-        modified = 0
-        if scratch is None:
-            compile_scalar(part, inputs, _DryRun())
-        else:
-            with tempfile.TemporaryDirectory(dir=scratch) as job:
-                compile_scalar(part, inputs, Path(job))
-                with Runtime(job, threads=1) as runtime:
-                    result = runtime.run({})["value"]
-                if dtype == "bf16":
-                    result = _bf16_bits(result.astype(np.float32, copy=False)).reshape(
-                        result.shape
-                    )
-                if result.shape != shape or result.dtype != np.dtype(
-                    _SOURCE_DTYPES[storage]
-                ):
-                    raise ValueError("unexpected Materialize result shape or dtype")
-                result.tofile(path)
-                del result
-                modified = path.stat().st_mtime_ns
         source = _WeightSource(
             prefix,
             str(i),
-            path,
+            Path(prefix) / str(i),
             storage,
             shape,
             0,
             size,
             size,
-            modified,
+            0,
             provenance_file="materialized",
         )
         name = f"{prefix}.{i}"
+        if scratch is None:
+            compile_scalar(part, inputs, _DryRun())
+        else:
+            weights.materializations[name] = _Materialization(
+                partial(_evaluate, part, inputs, source, scratch, compile_scalar)
+            )
         entry = _WeightEntry(name, shape, dtype, source)
         weight = Weight(name, dtype=dtype)
         weight.shape = Shape(shape)
@@ -182,3 +195,7 @@ def _materialize(
     weights.bindings = {
         t: b for t, b in weights.bindings.items() if t in graph._tensor_scopes
     }
+    # Each scalar job and the inference bundle consume a shared result once.
+    for name in {binding.logical for binding in weights.bindings.values()}:
+        if name in weights.materializations:
+            weights.materializations[name].consumers += 1

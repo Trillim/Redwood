@@ -51,7 +51,7 @@ A binding can also supply tokenizer or feature-extractor assets. Express an adap
 
 Redwood streams weight data from all three formats. It limits each payload read to 8 MiB and sizes conversion batches to account for padding and temporary arrays. Large weights can span many batches. A quantizer that needs one scale for a whole row or tensor can scan it twice.
 
-Explicit [materialization](rdl-graph.md#materialize) evaluates a whole expression in memory. Its temporary storage can exceed the conversion batch size.
+The weight writer evaluates each live [materialization](rdl-graph.md#materialize) with scalar CPU kernels and writes its result directly into the weight bundle. Each scalar job needs temporary space for its own inputs and executable. The full result must fit in memory, and shared results stay in memory until their last consumer reads them.
 
 The compiler also keeps checkpoint metadata and the graph in memory. Total memory use depends on these, conversion buffers and any kernel benchmarks you enable.
 
@@ -120,10 +120,11 @@ Measurements use the selected machine and thread count. Exact workloads and sear
 ```text
 RDL + checkpoints
       -> prune unused computations and resolve weights
-      -> evaluate live Materialize expressions
+      -> plan live Materialize expressions
       -> infer shapes/dtypes for inference
       -> simplify computation and select kernels
-      -> pack weights and plan execution/memory
+      -> evaluate constant expressions and write weights
+      -> plan execution and memory
       -> verify and publish a compiled directory
 ```
 

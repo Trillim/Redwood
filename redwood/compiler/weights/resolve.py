@@ -845,6 +845,11 @@ def _resolve_payloads(
     for request in requests:
         entry = index.sources[request.logical]
         _validate_packing(request.dtype, entry.shape, request.packing)
+        materialization = index.materializations.get(request.logical)
+        if materialization is not None and (
+            request.dtype != entry.dtype or request.packing != "canonical"
+        ):
+            raise ValueError("Materialize requires its original scalar representation")
         copies = (other for _, other in entry.tied_components)
         sources = tuple(
             dict.fromkeys(
@@ -853,7 +858,9 @@ def _resolve_payloads(
         )
         for source in sources:
             if source not in fingerprints:
-                fingerprints[source] = _provenance(source, metadata_only)
+                fingerprints[source] = _provenance(
+                    source, metadata_only or materialization is not None
+                )
         for tied in entry.tied_sources:
             if (
                 not metadata_only
@@ -896,8 +903,9 @@ def _resolve_payloads(
         yield _ResolvedWeight(
             entry.identity,
             record,
-            sources,
+            sources if materialization is None else (),
             iter(())
-            if metadata_only
+            if metadata_only or materialization is not None
             else _encoded_chunks(entry, request.dtype, scales, request.packing),
+            None if metadata_only else materialization,
         )

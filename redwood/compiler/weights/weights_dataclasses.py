@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal
@@ -125,10 +125,26 @@ class _WeightBinding:
 
 
 @dataclass(slots=True)
+class _Materialization:
+    value: Callable[[], memoryview] | memoryview | None
+    consumers: int = 0
+
+    def take(self) -> memoryview:
+        if self.value is None or self.consumers == 0:
+            raise RuntimeError("materialized weight has no remaining consumers")
+        result = self.value() if callable(self.value) else self.value
+        self.consumers -= 1
+        # Release the scalar graph on first use and the result on last use.
+        self.value = result if self.consumers else None
+        return result
+
+
+@dataclass(slots=True)
 class _WeightIndex:
     sources: dict[str, _WeightEntry] = field(default_factory=dict)
     bindings: dict[Tensor, _WeightBinding] = field(default_factory=dict)
     checkpoints: dict[str, _Checkpoint] = field(default_factory=dict)
+    materializations: dict[str, _Materialization] = field(default_factory=dict)
 
 
 @dataclass(frozen=True, slots=True)
@@ -145,3 +161,4 @@ class _ResolvedWeight:
     record: _WeightRecord
     sources: tuple[_WeightSource, ...]
     chunks: Iterator[tuple[int, bytes]]
+    materialization: _Materialization | None = None
