@@ -65,7 +65,7 @@ template [[host_name("wide_bf16_3")]] kernel decltype(project_wide<bfloat4, 3>) 
 template [[host_name("wide_bf16_4")]] kernel decltype(project_wide<bfloat4, 4>) project_wide<bfloat4, 4>;
 template [[host_name("wide_fp32")]] kernel decltype(project_wide<float4>) project_wide<float4>;
 
-template <bool split, bool compact = false>
+template <bool split, bool compact = false, bool mixed = false>
 kernel void project_vector(
     device const uchar *x [[buffer(0)]], device const uchar *w [[buffer(1)]],
     device uchar *out [[buffer(2)]], constant Projection &p [[buffer(3)]],
@@ -77,13 +77,14 @@ kernel void project_vector(
     uint row = thread_id.y, col = thread_id.x / width;
     size_t a = size_t(row) * p.a_row, b = size_t(col) * p.b_col;
     float sum = 0;
-    if (compact) {
+    if (compact || mixed) {
         uint vectors = p.k / 4;
         device const bfloat4 *vx = reinterpret_cast<device const bfloat4 *>(x);
         device const bfloat4 *vw = reinterpret_cast<device const bfloat4 *>(w) + col * vectors;
         #pragma clang loop unroll_count(4)
         for (uint i = tid; i < vectors; i += width) {
-            sum += dot(float4(vx[i]), float4(vw[i]));
+            float4 act = mixed ? reinterpret_cast<device const float4 *>(x)[i] : float4(vx[i]);
+            sum += dot(act, float4(vw[i]));
         }
     } else {
         for (uint i = (split ? tid : lane) * 4; i + 3 < p.k; i += width * 4) {
@@ -105,6 +106,7 @@ kernel void project_vector(
 
 template [[host_name("project_vector")]] kernel decltype(project_vector<false>) project_vector<false>;
 template [[host_name("project_split")]] kernel decltype(project_vector<true>) project_vector<true>;
+template [[host_name("mixed_split")]] kernel decltype(project_vector<true, false, true>) project_vector<true, false, true>;
 template [[host_name("compact_split")]] kernel decltype(project_vector<true, true>) project_vector<true, true>;
 
 static inline float4 load_tile(
@@ -121,7 +123,7 @@ static inline float4 load_tile(
     return result;
 }
 
-template <bool aligned_bf16, typename A = float, typename B = float, bool aligned_float = false, uint tm = 64>
+template <bool aligned_bf16, typename A = float, typename B = float, bool aligned_float = false, uint tm = 64, uint tn = 32>
 kernel void project_matrix(
     device const uchar *x [[buffer(0)]], device const uchar *w [[buffer(1)]],
     device uchar *out [[buffer(2)]], constant Projection &p [[buffer(3)]],
@@ -129,7 +131,6 @@ kernel void project_matrix(
     uint simd [[simdgroup_index_in_threadgroup]]
 ) {
     constexpr bool native = sizeof(B) == 2 || aligned_float;
-    constexpr uint tn = 32;
     constexpr uint depth = sizeof(A) == 2 ? 32 : 16, stride = native ? depth : 20;
     constexpr uint buffers = native ? 2 : 1;
     alignas(16) threadgroup A a_tiles[buffers][tm * stride];
@@ -214,7 +215,8 @@ kernel decltype(project_matrix<false, float, float, true>) project_matrix<false,
 template [[host_name("project_half_weight")]]
 kernel decltype(project_matrix<false, float, half>) project_matrix<false, float, half>;
 template [[host_name("project_small")]] kernel decltype(project_matrix<true, bfloat, bfloat, false, 32>) project_matrix<true, bfloat, bfloat, false, 32>;
-template [[host_name("project_mixed")]] kernel decltype(project_matrix<true, float, bfloat>) project_matrix<true, float, bfloat>;
+template [[host_name("project_mixed")]]
+kernel decltype(project_matrix<true, float, bfloat, false, 64, 64>) project_matrix<true, float, bfloat, false, 64, 64>;
 
 #else
 
@@ -295,10 +297,10 @@ REDWOOD_KERNEL RedwoodStatus redwood_metal_linear_bf16(
         }
         const RedwoodMetalGrid grid = {{p->n * width, p->m, 1}, {width == 32 ? 128 : width, 1, 1}};
         const char *name = width == 32 ? "project_vector" : "project_split";
-        if (width >= 128 && p->m == 1 && p->a_dtype == REDWOOD_BF16 && p->b_dtype == REDWOOD_BF16 &&
-            p->b_col_stride == p->k && p->k % 4 == 0 && p->n * p->k <= UINT32_MAX &&
+        if (width >= 128 && p->m == 1 && (p->a_dtype == REDWOOD_FP32 || p->a_dtype == REDWOOD_BF16) &&
+            p->b_dtype == REDWOOD_BF16 && p->b_col_stride == p->k && p->k % 4 == 0 && p->n * p->k <= UINT32_MAX &&
             (((uintptr_t)inputs[0] | (uintptr_t)inputs[1]) & 15) == 0) {
-            name = "compact_split";
+            name = p->a_dtype == REDWOOD_FP32 ? "mixed_split" : "compact_split";
         }
         return REDWOOD_METAL_DISPATCH(context, redwood_metal_linear_bf16, name, bindings, grid);
     }
@@ -310,8 +312,11 @@ REDWOOD_KERNEL RedwoodStatus redwood_metal_linear_bf16(
         return REDWOOD_METAL_DISPATCH(context, redwood_metal_linear_bf16, entry, bindings, grid);
     }
     if (contiguous_k && p->a_dtype != REDWOOD_FP16 && p->b_dtype == REDWOOD_BF16 && p->k % 32 == 0) {
-        const char *entry = p->a_dtype == REDWOOD_FP32 ? "project_mixed" :
-            p->m <= 32 ? "project_small" : "project_bf16";
+        if (p->a_dtype == REDWOOD_FP32) {
+            const RedwoodMetalGrid large = {{((p->n + 63) / 64) * 128, (p->m + 63) / 64, 1}, {128, 1, 1}};
+            return REDWOOD_METAL_DISPATCH(context, redwood_metal_linear_bf16, "project_mixed", bindings, large);
+        }
+        const char *entry = p->m <= 32 ? "project_small" : "project_bf16";
         return REDWOOD_METAL_DISPATCH(context, redwood_metal_linear_bf16, entry, bindings, grid);
     }
     bool aligned_bf16 = contiguous_k && p->a_dtype == REDWOOD_BF16 && p->b_dtype == REDWOOD_BF16 &&

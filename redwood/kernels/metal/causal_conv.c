@@ -76,7 +76,8 @@ static inline float sample(
     return load(x, (t - history) * p.token_stride + c * p.channel_stride, p.input_dtype);
 }
 
-kernel void prefill(
+template<bool update>
+kernel void convolve(
     device const ushort *x [[buffer(0)]], device const ushort *weight [[buffer(1)]],
     device const ushort *previous [[buffer(2)]], device ushort *result [[buffer(3)]],
     device ushort *next [[buffer(4)]], constant Parameters &p [[buffer(5)]],
@@ -101,7 +102,7 @@ kernel void prefill(
                     silu(sums[i], p.silu_dtype);
             }
         }
-        if (!start) {
+        if (update && !start) {
             for (uint i = 0; i < p.taps - 1; ++i) {
                 float tail = sample(x, previous, p, c, p.tokens + i);
                 store(next, c * (p.taps - 1) + i, tail, p.state_dtype);
@@ -118,6 +119,21 @@ kernel void prefill(
                 store(result, channel * p.tokens + t, tile[tid.x][i], p.output_dtype);
             }
         }
+    }
+}
+
+template [[host_name("prefill")]] kernel decltype(convolve<true>) convolve<true>;
+template [[host_name("prefill_in_place")]] kernel decltype(convolve<false>) convolve<false>;
+
+// All prefill tiles must finish reading history before it can be shifted in place.
+kernel void advance(
+    device const ushort *x [[buffer(0)]], device ushort *state [[buffer(1)]],
+    constant Parameters &p [[buffer(2)]], uint c [[thread_position_in_grid]]
+) {
+    uint history = p.taps - 1;
+    for (uint i = 0; i < history; ++i) {
+        float tail = sample(x, state, p, c, p.tokens + i);
+        store(state, c * history + i, tail, p.state_dtype);
     }
 }
 
@@ -154,6 +170,11 @@ static RedwoodStatus requirements(
     return REDWOOD_OK;
 }
 
+static bool can_alias(const void *parameters, size_t output, size_t input) {
+    (void)parameters;
+    return output == 1 && input == 2;
+}
+
 REDWOOD_KERNEL RedwoodStatus redwood_metal_causal_conv(
     void *const *outputs, const void *const *inputs, void *scratch,
     const void *parameters, const RedwoodKernelContext *context
@@ -172,11 +193,20 @@ REDWOOD_KERNEL RedwoodStatus redwood_metal_causal_conv(
         {((p->channels + 31ULL) / 32) * 32, ((p->tokens + 31ULL) / 32) * 4, 1},
         {32, 4, 1}
     };
-    return REDWOOD_METAL_DISPATCH(context, redwood_metal_causal_conv, "prefill", bindings, grid);
+    if (inputs[2] != outputs[1]) {
+        return REDWOOD_METAL_DISPATCH(context, redwood_metal_causal_conv, "prefill", bindings, grid);
+    }
+    RedwoodStatus status = REDWOOD_METAL_DISPATCH(
+        context, redwood_metal_causal_conv, "prefill_in_place", bindings, grid
+    );
+    if (status != REDWOOD_OK) return status;
+    const RedwoodMetalBinding tail[] = {{inputs[0], 0}, {outputs[1], 0}, {p, sizeof(*p)}};
+    const RedwoodMetalGrid channels = {{p->channels, 1, 1}, {0, 1, 1}};
+    return REDWOOD_METAL_DISPATCH(context, redwood_metal_causal_conv, "advance", tail, channels);
 }
 
 REDWOOD_KERNEL const char *redwood_metal_causal_conv_rdl(void) {
-    return "from redwood.rdl import Cast, CausalConvSilu, Concat, Conv, DType, Mul, Permute, Sigmoid, Slice, Tensor\n"
+    return "from redwood.rdl import Cast, CausalConvSilu, Concat, Conv, DType, Mul, Permute, Reshape, Sigmoid, Slice, Tensor\n"
            "from redwood.compiler.kernels.bindings import _contiguous_strides, _DTYPE_IDS\n"
            "def pattern(x: Tensor, weight: Tensor, previous: Tensor, *, kernel: tuple, groups: int,\n"
            "            dtype: DType | None = None) -> tuple[Tensor, ...]:\n"
@@ -193,7 +223,10 @@ REDWOOD_KERNEL const char *redwood_metal_causal_conv_rdl(void) {
            "    return result, tail\n"
            "def activated(x: Tensor, weight: Tensor, previous: Tensor, *, kernel: tuple, groups: int, dtype: DType = 'fp32'):\n"
            "    return pattern(x, weight, previous, kernel=kernel, groups=groups, dtype=dtype)\n"
-           "pattern_variants = {activated: ('x', 'weight', 'previous')}\n"
+           "def fixed(x: Tensor, weight: Tensor, previous: Tensor, *, kernel: tuple, groups: int, dtype: DType = 'fp32'):\n"
+           "    y, tail = pattern(x, weight, previous, kernel=kernel, groups=groups, dtype=dtype)\n"
+           "    return y, Reshape(tail, (groups, kernel[0] - 1))\n"
+           "pattern_variants = {fixed: ('x', 'weight', 'previous'), activated: ('x', 'weight', 'previous')}\n"
            "def bind(c):\n"
            "    x, w, previous = (c.inputs[k] for k in ('x', 'weight', 'previous'))\n"
            "    result, tail = c.outputs\n"
@@ -236,7 +269,7 @@ REDWOOD_KERNEL const RedwoodParameterSchema *redwood_metal_causal_conv_parameter
     static const size_t inputs[] = {4, 4, 4}, outputs[] = {4, 4};
     static const RedwoodParameterSchema schema = {
         sizeof(Parameters), REDWOOD_ALIGNOF(Parameters), sizeof(fields) / sizeof(fields[0]),
-        fields, 3, 2, requirements, NULL, inputs, outputs, 1
+        fields, 3, 2, requirements, can_alias, inputs, outputs, 1
     };
     return &schema;
 }
