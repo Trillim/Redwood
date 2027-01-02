@@ -101,6 +101,7 @@ class _MatchingState:
     unwrapped: dict[Tensor, tuple[Tensor, tuple[_Operator, ...]]] = field(
         default_factory=dict
     )
+    writers: set[Tensor] = field(default_factory=set)
     tensor_bindings: dict[Tensor, _TensorBinding] = field(default_factory=dict)
     normal: dict[tuple[Tensor, tuple[Tensor, ...]], _Canonical] = field(
         default_factory=dict

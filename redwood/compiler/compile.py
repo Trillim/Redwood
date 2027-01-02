@@ -19,7 +19,7 @@ from .kernels.kernel_dataclasses import _Backend
 from .passes.allocate import _allocate
 from .passes.emit import _emit
 from .passes.infer import _infer
-from .passes.match import _match, _selected_loop_inference
+from .passes.match import _match, _resolve_reshapes, _selected_loop_inference
 from .passes.materialize import _materialize
 from .passes.optimize import _optimize, _prune
 from .passes.packing import _set_packings
@@ -208,6 +208,7 @@ def _compile_graph(
             selection = tuning.selection
             report("Scheduling selected kernels")
             selected_inference = _selected_loop_inference(inference, selection)
+            _resolve_reshapes(selected_inference, selection, matches)
             _schedule(graph, selected_inference, selection)
             report("Allocating intermediate and cache memory")
             layout = _allocate(

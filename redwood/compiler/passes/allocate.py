@@ -436,18 +436,6 @@ def _allocate(
     writers = {
         value: call for call in selection.calls.values() for value in call.outputs
     }
-    # A fused producer writes dense output even when its body ends in a view.
-    # Only a standalone reshape can be dropped without losing other work.
-    for operator, call in tuple(selection.calls.items()):
-        args = operator.args
-        if (
-            isinstance(args, _ReshapeArgs)
-            and args.x in writers
-            and len(call.covered) == 1
-        ):
-            del selection.calls[operator]
-            selection.covered.remove(operator)
-            del writers[operator.outputs[0]]
     _views(graph._region, writers, layout)
     live: set[Tensor] = set()
     _schedule(graph._region, selection, layout, live, [0])
