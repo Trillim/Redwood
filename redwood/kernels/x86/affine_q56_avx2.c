@@ -40,14 +40,6 @@ typedef struct {
 
 enum { BATCH = 8 };
 
-// Eight consecutive codes occupy exactly five or six bytes.
-static uint64_t codes(const uint8_t *data, unsigned bits) {
-    uint64_t packed = 0;
-    if (bits == 5) memcpy(&packed, data, 5);
-    else memcpy(&packed, data, 6);
-    return packed;
-}
-
 __attribute__((target("avx2,fma")))
 static inline __attribute__((always_inline)) RedwoodStatus dot(
     const Task *task, const float *const *x, size_t count, size_t row, size_t input, float *value
@@ -58,8 +50,11 @@ static inline __attribute__((always_inline)) RedwoodStatus dot(
     const uint16_t *biases = task->inputs[input + 2];
     unsigned bits = (unsigned)p->bits;
     unsigned mask = (1u << bits) - 1;
-    int b = (int)bits;
-    __m256i shifts = _mm256_setr_epi32(0, b, 2*b, 3*b, 0, b, 2*b, 3*b);
+    // Each pair of adjacent bytes contains a code at a known bit offset.
+    __m128i pairs = bits == 5 ?
+        _mm_setr_epi8(0,1, 0,1, 1,2, 1,2, 2,3, 3,4, 3,4, 4,5) :
+        _mm_setr_epi8(0,1, 0,1, 1,2, 2,3, 3,4, 3,4, 4,5, 5,6);
+    __m256i shifts = bits == 5 ? _mm256_setr_epi32(0,5,2,7,4,1,6,3) : _mm256_setr_epi32(0,6,4,2,0,6,4,2);
     __m256i masks = _mm256_set1_epi32((int)mask);
     __m256 sums[BATCH] = {0};
     for (size_t k = 0; k < p->k; k += 64) {
@@ -71,9 +66,11 @@ static inline __attribute__((always_inline)) RedwoodStatus dot(
         float scale = redwood_fp16(scales[group]);
         float bias = redwood_fp16(biases[group]);
         for (size_t j = 0; j < 64; j += 8) {
-            uint64_t a = codes(block + j / 8 * bits, bits);
-            int lo = (int)a, hi = (int)(a >> (4 * bits));
-            __m256i packed = _mm256_setr_epi32(lo, lo, lo, lo, hi, hi, hi, hi);
+            // The final load ends at the group boundary.
+            unsigned back = j == 56 ? 8 - bits : 0;
+            __m128i raw = _mm_loadl_epi64((const __m128i *)(block + j / 8 * bits - back));
+            __m128i select = _mm_add_epi8(pairs, _mm_set1_epi8((char)back));
+            __m256i packed = _mm256_cvtepu16_epi32(_mm_shuffle_epi8(raw, select));
             __m256i q = _mm256_and_si256(_mm256_srlv_epi32(packed, shifts), masks);
             __m256 w = _mm256_fmadd_ps(_mm256_cvtepi32_ps(q), _mm256_set1_ps(scale), _mm256_set1_ps(bias));
             for (size_t i = 0; i < count; ++i) {
@@ -92,7 +89,7 @@ static inline __attribute__((always_inline)) RedwoodStatus dot(
 
 __attribute__((target("avx2,fma")))
 static inline __attribute__((always_inline)) RedwoodStatus project_rows(
-    const Task *task, size_t expert, size_t begin, const size_t *items, size_t count
+    const Task *task, size_t expert, size_t begin, const size_t *items, size_t count, size_t batch
 ) {
     const Parameters *p = task->p;
     const float *x[BATCH];
@@ -100,13 +97,15 @@ static inline __attribute__((always_inline)) RedwoodStatus project_rows(
         x[i] = (const float *)task->inputs[0] + items[i] / p->routes * p->x_stride +
                items[i] % p->x_routes * p->k;
     }
+    // Keep the dot product unrolled for partial batches. Only store real rows.
+    for (size_t i = count; i < batch; ++i) x[i] = x[0];
     for (size_t col = begin; col < begin + 32 && col < p->n; ++col) {
         size_t row = expert * p->n + col;
         float y[BATCH], up[BATCH];
-        RedwoodStatus status = dot(task, x, count, row, 1, y);
+        RedwoodStatus status = dot(task, x, batch, row, 1, y);
         if (status != REDWOOD_OK) return status;
         if (p->limit) {
-            status = dot(task, x, count, row, 5, up);
+            status = dot(task, x, batch, row, 5, up);
             if (status != REDWOOD_OK) return status;
             for (size_t i = 0; i < count; ++i) {
                 float gate = fminf(y[i], p->limit);
@@ -141,7 +140,7 @@ static RedwoodStatus project(void *opaque, size_t tile, size_t worker) {
             if (index < 0 || (uint64_t)index >= p->experts) return REDWOOD_ERROR;
             expert = (size_t)index;
         }
-        return project_rows(task, expert, begin, &group, 1);
+        return project_rows(task, expert, begin, &group, 1, 1);
     }
     size_t items[BATCH], count = 0;
     for (size_t i = 0; i < p->tokens * p->routes; ++i) {
@@ -155,13 +154,15 @@ static RedwoodStatus project(void *opaque, size_t tile, size_t worker) {
         }
         items[count++] = i;
         if (count == BATCH) {
-            RedwoodStatus status = project_rows(task, group, begin, items, BATCH);
+            RedwoodStatus status = project_rows(task, group, begin, items, BATCH, BATCH);
             if (status != REDWOOD_OK) return status;
             count = 0;
         }
     }
     if (!count) return REDWOOD_OK;
-    return project_rows(task, group, begin, items, count);
+    if (count == 1) return project_rows(task, group, begin, items, 1, 1);
+    if (count <= 4) return project_rows(task, group, begin, items, count, 4);
+    return project_rows(task, group, begin, items, count, BATCH);
 }
 
 REDWOOD_KERNEL RedwoodStatus redwood_x86_affine_q56_avx2(

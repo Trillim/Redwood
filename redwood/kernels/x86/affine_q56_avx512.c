@@ -40,15 +40,7 @@ typedef struct {
 
 enum { BATCH = 8 };
 
-// Eight consecutive codes occupy exactly five or six bytes.
-static uint64_t codes(const uint8_t *data, unsigned bits) {
-    uint64_t packed = 0;
-    if (bits == 5) memcpy(&packed, data, 5);
-    else memcpy(&packed, data, 6);
-    return packed;
-}
-
-__attribute__((target("avx512f,fma")))
+__attribute__((target("avx2,avx512f,fma")))
 static inline __attribute__((always_inline)) RedwoodStatus dot(
     const Task *task, const float *const *x, size_t count, size_t row, size_t input, float *value
 ) {
@@ -58,8 +50,14 @@ static inline __attribute__((always_inline)) RedwoodStatus dot(
     const uint16_t *biases = task->inputs[input + 2];
     unsigned bits = (unsigned)p->bits;
     unsigned mask = (1u << bits) - 1;
-    int b = (int)bits;
-    __m512i shifts = _mm512_setr_epi32(0, b, 2*b, 3*b, 0, b, 2*b, 3*b, 0, b, 2*b, 3*b, 0, b, 2*b, 3*b);
+    // Each pair of adjacent bytes contains a code at a known bit offset.
+    __m128i pairs = bits == 5 ?
+        _mm_setr_epi8(0,1, 0,1, 1,2, 1,2, 2,3, 3,4, 3,4, 4,5) :
+        _mm_setr_epi8(0,1, 0,1, 1,2, 2,3, 3,4, 3,4, 4,5, 5,6);
+    __m256i indices = _mm256_set_m128i(_mm_add_epi8(pairs, _mm_set1_epi8((char)bits)), pairs);
+    __m512i shifts = bits == 5 ?
+        _mm512_setr_epi32(0,5,2,7,4,1,6,3, 0,5,2,7,4,1,6,3) :
+        _mm512_setr_epi32(0,6,4,2,0,6,4,2, 0,6,4,2,0,6,4,2);
     __m512i masks = _mm512_set1_epi32((int)mask);
     __m512 sums[BATCH] = {0};
     for (size_t k = 0; k < p->k; k += 64) {
@@ -71,11 +69,12 @@ static inline __attribute__((always_inline)) RedwoodStatus dot(
         float scale = redwood_fp16(scales[group]);
         float bias = redwood_fp16(biases[group]);
         for (size_t j = 0; j < 64; j += 16) {
-            uint64_t a = codes(block + j / 8 * bits, bits);
-            uint64_t c = codes(block + (j / 8 + 1) * bits, bits);
-            int l = (int)a, h = (int)(a >> (4 * bits));
-            int u = (int)c, v = (int)(c >> (4 * bits));
-            __m512i packed = _mm512_setr_epi32(l, l, l, l, h, h, h, h, u, u, u, u, v, v, v, v);
+            // The final load ends at the group boundary.
+            unsigned back = j == 48 ? 16 - 2 * bits : 0;
+            __m128i raw = _mm_loadu_si128((const __m128i *)(block + j / 8 * bits - back));
+            __m256i select = _mm256_add_epi8(indices, _mm256_set1_epi8((char)back));
+            __m256i words = _mm256_shuffle_epi8(_mm256_broadcastsi128_si256(raw), select);
+            __m512i packed = _mm512_cvtepu16_epi32(words);
             __m512i q = _mm512_and_si512(_mm512_srlv_epi32(packed, shifts), masks);
             __m512 w = _mm512_fmadd_ps(_mm512_cvtepi32_ps(q), _mm512_set1_ps(scale), _mm512_set1_ps(bias));
             for (size_t i = 0; i < count; ++i) {
@@ -89,9 +88,9 @@ static inline __attribute__((always_inline)) RedwoodStatus dot(
     return REDWOOD_OK;
 }
 
-__attribute__((target("avx512f,fma")))
+__attribute__((target("avx2,avx512f,fma")))
 static inline __attribute__((always_inline)) RedwoodStatus project_rows(
-    const Task *task, size_t expert, size_t begin, const size_t *items, size_t count
+    const Task *task, size_t expert, size_t begin, const size_t *items, size_t count, size_t batch
 ) {
     const Parameters *p = task->p;
     const float *x[BATCH];
@@ -99,13 +98,15 @@ static inline __attribute__((always_inline)) RedwoodStatus project_rows(
         x[i] = (const float *)task->inputs[0] + items[i] / p->routes * p->x_stride +
                items[i] % p->x_routes * p->k;
     }
+    // Keep the dot product unrolled for partial batches. Only store real rows.
+    for (size_t i = count; i < batch; ++i) x[i] = x[0];
     for (size_t col = begin; col < begin + 32 && col < p->n; ++col) {
         size_t row = expert * p->n + col;
         float y[BATCH], up[BATCH];
-        RedwoodStatus status = dot(task, x, count, row, 1, y);
+        RedwoodStatus status = dot(task, x, batch, row, 1, y);
         if (status != REDWOOD_OK) return status;
         if (p->limit) {
-            status = dot(task, x, count, row, 5, up);
+            status = dot(task, x, batch, row, 5, up);
             if (status != REDWOOD_OK) return status;
             for (size_t i = 0; i < count; ++i) {
                 float gate = fminf(y[i], p->limit);
@@ -125,7 +126,7 @@ static bool group_rows(const Parameters *p) {
 
 // A column tile owns one expert during prefill. Gather a small batch of
 // matching rows so a single unpack can feed several dot products.
-__attribute__((target("avx512f,fma")))
+__attribute__((target("avx2,avx512f,fma")))
 static RedwoodStatus project(void *opaque, size_t tile, size_t worker) {
     (void)worker;
     const Task *task = opaque;
@@ -140,7 +141,7 @@ static RedwoodStatus project(void *opaque, size_t tile, size_t worker) {
             if (index < 0 || (uint64_t)index >= p->experts) return REDWOOD_ERROR;
             expert = (size_t)index;
         }
-        return project_rows(task, expert, begin, &group, 1);
+        return project_rows(task, expert, begin, &group, 1, 1);
     }
     size_t items[BATCH], count = 0;
     for (size_t i = 0; i < p->tokens * p->routes; ++i) {
@@ -154,13 +155,15 @@ static RedwoodStatus project(void *opaque, size_t tile, size_t worker) {
         }
         items[count++] = i;
         if (count == BATCH) {
-            RedwoodStatus status = project_rows(task, group, begin, items, BATCH);
+            RedwoodStatus status = project_rows(task, group, begin, items, BATCH, BATCH);
             if (status != REDWOOD_OK) return status;
             count = 0;
         }
     }
     if (!count) return REDWOOD_OK;
-    return project_rows(task, group, begin, items, count);
+    if (count == 1) return project_rows(task, group, begin, items, 1, 1);
+    if (count <= 4) return project_rows(task, group, begin, items, count, 4);
+    return project_rows(task, group, begin, items, count, BATCH);
 }
 
 REDWOOD_KERNEL RedwoodStatus redwood_x86_affine_q56_avx512(
@@ -308,6 +311,6 @@ REDWOOD_KERNEL const RedwoodParameterSchema *redwood_x86_affine_q56_avx512_param
 }
 
 REDWOOD_KERNEL const RedwoodCapabilities *redwood_x86_affine_q56_avx512_capabilities(void) {
-    static const RedwoodCapabilities caps = {REDWOOD_KERNEL_ABI_VERSION, REDWOOD_CAP_X86_AVX512F | REDWOOD_CAP_X86_FMA};
+    static const RedwoodCapabilities caps = {REDWOOD_KERNEL_ABI_VERSION, REDWOOD_CAP_X86_AVX2 | REDWOOD_CAP_X86_AVX512F | REDWOOD_CAP_X86_FMA};
     return &caps;
 }
