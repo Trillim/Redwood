@@ -11,7 +11,6 @@ from ..kernels.kernel_dataclasses import _Backend
 if TYPE_CHECKING:
     import numpy as np
 
-    from ...rdl.core.operator import _Operator
     from ..compiler_dataclasses import _Inference, _ShapeExpression
     from ..compiler_pydantic_models import _CompileRequest
     from ..passes.passes_dataclasses import _KernelMatch, _Selection
@@ -94,7 +93,6 @@ class _TuningState:
     request: _CompileRequest
     rng: np.random.Generator
     dimensions: dict[Hashable, int] = field(default_factory=dict)
-    views: frozenset[_Operator] = frozenset()
     history: int = 0
     decisions: dict[Hashable, Hashable] = field(default_factory=dict)
     rewrite: Callable[[_ShapeExpression], _ShapeExpression] | None = None
