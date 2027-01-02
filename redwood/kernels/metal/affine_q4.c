@@ -8,6 +8,7 @@ using namespace metal;
 
 typedef struct {
     size_t tokens, routes, experts, n, k, x_routes, x_stride, gated, mixed;
+    float limit;
 } Parameters;
 
 #if defined(__METAL_VERSION__)
@@ -22,8 +23,12 @@ struct Bank {
     device const ushort *biases;
 };
 
-inline float swiglu(float gate, float up) {
+inline float swiglu(float gate, float up, float limit = 0.0f) {
     #pragma clang fp reassociate(off) contract(off)
+    if (limit > 0.0f) {
+        gate = gate <= limit ? gate : limit;
+        up = up >= -limit ? min(up, limit) : -limit;
+    }
     float e = exp(-abs(gate));
     float prob = precise::divide(gate >= 0 ? 1.0f : e, 1.0f + e);
     return (gate * prob) * up;
@@ -156,7 +161,7 @@ kernel void vector_projection(
     }
     if (lane == 0) {
         out += size_t(slot) * p.n + col;
-        if (gated) out[0] = swiglu(sum.x, sum.y);
+        if (gated) out[0] = swiglu(sum.x, sum.y, p.limit);
         else if (tail) out[0] = sum.x;
         else *reinterpret_cast<device packed_float2 *>(out) = sum.xy;
     }
@@ -220,12 +225,12 @@ inline void tiled_projection(
     threadgroup float *b, uint3 group, uint splits, uint tid, uint sg, uint lane
 ) {
     uint col = group.x * (gated ? 16 : 32), k = p.k;
-    constexpr uint threads = rows == 64 ? 128 : 32;
-    constexpr uint fragments = rows == 8 ? 1 : 2;
+    constexpr uint threads = rows >= 32 ? 128 : 32;
+    constexpr uint fragments = rows * 4 / threads;
     size_t expert = size_t(tile.x) * p.n;
 
     // Load activations straight into the two elements each lane owns in an 8x8 fragment.
-    uint row = sg * 16 + ((lane & 16) >> 2) + ((lane >> 1) & 3);
+    uint row = sg * (fragments * 8) + ((lane & 16) >> 2) + ((lane >> 1) & 3);
     uint column = ((lane & 8) >> 1) + ((lane & 1) << 1);
     size_t offsets[fragments];
     for (uint i = 0; i < fragments; ++i) {
@@ -239,23 +244,37 @@ inline void tiled_projection(
     }
     out += size_t(group.z) * p.tokens * p.n * (gated ? 2 : 1);
     for (uint base = group.z * 64; base < k; base += splits * 64) {
-        if (threads == 32) simdgroup_barrier(mem_flags::mem_threadgroup);
-        else threadgroup_barrier(mem_flags::mem_threadgroup);
-        for (uint i = tid / 8; i < 32; i += threads / 8) {
+        // Fetch the next packed tile before waiting on the shared dequantization buffer.
+        constexpr uint count = 32 * 8 / threads;
+        float scales_local[count], biases_local[count];
+        uint4 unpacked[count];
+        #pragma unroll
+        for (uint it = 0; it < count; ++it) {
+            uint i = tid / 8 + it * (threads / 8);
             size_t index = expert + min(col + (gated ? i % 16 : i), uint(p.n) - 1);
             size_t offset = index * (k / 8) + base / 8 + tid % 8;
             // The two halves of a gated tile hold matching output channels.
             Bank bank = gated && i >= 16 ? up : weights;
             uint bits = bank.weights[offset];
-            float scale = bf16(bank.scales[offset / 8]);
-            float bias = bf16(bank.biases[offset / 8]);
-            uint4 codes = uint4(bits) >> uint4(0, 4, 8, 12);
+            scales_local[it] = bf16(bank.scales[offset / 8]);
+            biases_local[it] = bf16(bank.biases[offset / 8]);
+            unpacked[it] = uint4(bits) >> uint4(0, 4, 8, 12);
+        }
+        if (threads == 32) simdgroup_barrier(mem_flags::mem_threadgroup);
+        else threadgroup_barrier(mem_flags::mem_threadgroup);
+        #pragma unroll
+        for (uint it = 0; it < count; ++it) {
+            uint i = tid / 8 + it * (threads / 8);
+            float scale = scales_local[it];
+            float bias = biases_local[it];
+            uint4 codes = unpacked[it];
             threadgroup float4 *dest = reinterpret_cast<threadgroup float4 *>(b + i * 64 + tid % 8 * 8);
             dest[0] = fma(float4(codes & 15), scale, bias);
             dest[1] = fma(float4((codes >> 16) & 15), scale, bias);
         }
         if (threads == 32) simdgroup_barrier(mem_flags::mem_threadgroup);
         else threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (sg * fragments * 8 >= tile.z) continue;
         #pragma clang loop unroll(full)
         for (uint d = 0; d < 64; d += 8) {
             simdgroup_float8x8 left[fragments], right[4];
@@ -288,7 +307,7 @@ inline void tiled_projection(
                     out[index] = values[t];
                 } else {
                     float u = sum[i][j + 2].thread_elements()[t];
-                    if (splits == 1) out[index] = swiglu(values[t], u);
+                    if (splits == 1) out[index] = swiglu(values[t], u, p.limit);
                     else reinterpret_cast<device packed_float2 *>(out)[index] = float2(values[t], u);
                 }
             }
@@ -310,6 +329,12 @@ kernel void matrix_projection(
 ) {
     Bank weights = {w, scales, biases}, second = {up, us, ub};
     threadgroup float b[32 * 64];
+    // Visit nearby tiles of the same expert together to reuse a stripe of packed weights.
+    if (p.experts && grid.x % 64 == 0 && group.y / 64 < grid.y / 64) {
+        uint stripe = group.x / 64 + (group.y % 64) * (grid.x / 64);
+        group.y = group.y / 64 * 64 + group.x % 64;
+        group.x = stripe;
+    }
     uint m = group.y * 64;
     uint4 tile = p.experts ? tiles[group.y] : uint4(0, m, min(64u, uint(p.tokens) - m), 0);
     if (!tile.z || (tile.z <= 16 && sg)) return;
@@ -319,6 +344,8 @@ kernel void matrix_projection(
         tiled_projection<8, gated>(x, weights, second, out, p, order, tile, b, group, grid.z, tid, sg, lane);
     } else if (tile.z <= 16) {
         tiled_projection<16, gated>(x, weights, second, out, p, order, tile, b, group, grid.z, tid, sg, lane);
+    } else if (tile.z <= 32) {
+        tiled_projection<32, gated>(x, weights, second, out, p, order, tile, b, group, grid.z, tid, sg, lane);
     } else {
         tiled_projection<64, gated>(x, weights, second, out, p, order, tile, b, group, grid.z, tid, sg, lane);
     }
@@ -360,6 +387,7 @@ static RedwoodStatus requirements(const void *parameters, size_t *inputs, size_t
     const size_t shape[] = {p->tokens, p->x_routes, p->k};
     const size_t strides[] = {p->x_stride, p->k, 1};
     size_t span;
+    if (!isfinite(p->limit) || p->limit < 0 || (p->limit && (!p->experts || !p->gated))) return REDWOOD_ERROR;
     if (p->gated > 1 || p->k > UINT32_MAX - MAX_SPLITS * 64 ||
         p->n > UINT32_MAX / 128 || p->experts > UINT32_MAX / 32 ||
         !p->k || p->k % 64 || !p->n || !p->routes || (!p->experts && p->routes != 1) ||
@@ -501,6 +529,12 @@ REDWOOD_KERNEL const char *redwood_metal_affine_q4_rdl(void) {
            "    value, = routed(x, up, us, ub, indices)\n"
            "    return (Mul(Silu(gate), value),)\n"
            "\n"
+           "def bounded_gate(x: Tensor, weight: Tensor, scales: Tensor, biases: Tensor,\n"
+           "                 up: Tensor, us: Tensor, ub: Tensor, indices: Tensor, *, low: float, high: float):\n"
+           "    gate, = routed(x, weight, scales, biases, indices)\n"
+           "    value, = routed(x, up, us, ub, indices)\n"
+           "    return (Mul(Silu(Minimum(gate, high)), Clip(value, low, high)),)\n"
+           "\n"
            "def mixed_projection(x: Tensor, weight: Tensor, scales: Tensor, biases: Tensor, h: Tensor):\n"
            "    high, = pattern(x, weight, scales, biases)\n"
            "    gates = Reshape(high, (-1, 4, Dim(h, 2)))\n"
@@ -511,10 +545,14 @@ REDWOOD_KERNEL const char *redwood_metal_affine_q4_rdl(void) {
            "physical_inputs = (*operands, 'x', *operands[1:])\n"
            "pattern_variants = {routed: (*operands, 'indices', *operands[1:]),\n"
            "                    dense_gate: (*operands, 'x', *other), routed_gate: (*operands, 'indices', *other),\n"
-           "                    mixed_projection: (*operands, 'h', *operands[1:])}\n"
+           "                    mixed_projection: (*operands, 'h', *operands[1:]),\n"
+           "                    bounded_gate: (*operands, 'indices', *other)}\n"
            "\n"
            "def bind(c):\n"
            "    x, w, s, b = (c.inputs[name] for name in operands)\n"
+           "    limit = c.attrs.get('high', 0.0)\n"
+           "    if 'low' in c.attrs and (limit <= 0 or c.attrs['low'] != -limit):\n"
+           "        raise ValueError('expected symmetric positive clipping limit')\n"
            "    gated = 'up' in c.inputs\n"
            "    if gated:\n"
            "        for name, ref in zip(other, (w, s, b)):\n"
@@ -554,7 +592,7 @@ REDWOOD_KERNEL const char *redwood_metal_affine_q4_rdl(void) {
            "        if not experts.value or not routes.value or x_routes.value not in (1, routes.value):\n"
            "            raise ValueError('requires static expert and route counts')\n"
            "    return dict(tokens=x.shape[0], routes=routes, experts=experts, n=n, k=k, x_routes=x_routes,\n"
-           "                x_stride=stride[0], gated=int(gated), mixed=int(h is not None))\n";
+           "                x_stride=stride[0], gated=int(gated), mixed=int(h is not None), limit=limit)\n";
 }
 
 #pragma clang diagnostic pop
@@ -568,11 +606,12 @@ REDWOOD_KERNEL const RedwoodParameterSchema *redwood_metal_affine_q4_parameters(
         {"x_routes", "size_t", offsetof(Parameters, x_routes), NULL},
         {"x_stride", "size_t", offsetof(Parameters, x_stride), NULL},
         {"gated", "size_t", offsetof(Parameters, gated), NULL},
-        {"mixed", "size_t", offsetof(Parameters, mixed), NULL}
+        {"mixed", "size_t", offsetof(Parameters, mixed), NULL},
+        {"limit", "float", offsetof(Parameters, limit), NULL}
     };
     static const size_t inputs[] = {4, 4, 2, 2, 4, 4, 2, 2}, outputs[] = {4};
     static const RedwoodParameterSchema schema = {
-        sizeof(Parameters), REDWOOD_ALIGNOF(Parameters), 9, fields, 8, 1,
+        sizeof(Parameters), REDWOOD_ALIGNOF(Parameters), 10, fields, 8, 1,
         requirements, NULL, inputs, outputs, 16
     };
     return &schema;

@@ -5,7 +5,7 @@ using namespace metal;
 #include "common.h"
 #endif
 
-enum { LANES = 32, COLUMNS = 8 };
+enum { LANES = 32, MAX_COLUMNS = 16 };
 
 typedef struct {
     size_t rows, width, routes;
@@ -15,6 +15,7 @@ typedef struct {
 #if defined(__METAL_VERSION__)
 
 // One SIMD group ranks each row. Bias affects selection only.
+template<uint COLUMNS>
 kernel void choose(
     device const float *logits [[buffer(0)]], device const float *bias [[buffer(1)]],
     device long *indices [[buffer(2)]], device float *weights [[buffer(3)]],
@@ -71,13 +72,16 @@ kernel void choose(
     }
 }
 
+template [[host_name("choose_short")]] kernel decltype(choose<8>) choose<8>;
+template [[host_name("choose_long")]] kernel decltype(choose<MAX_COLUMNS>) choose<MAX_COLUMNS>;
+
 #else
 
 REDWOOD_METAL_LIBRARY(redwood_metal_sigmoid_routing);
 
 static RedwoodStatus requirements(const void *parameters, size_t *inputs, size_t *outputs, size_t *scratch) {
     const Parameters *p = parameters;
-    if (!p->routes || p->routes > LANES || p->routes > p->width || p->width > COLUMNS * LANES ||
+    if (!p->routes || p->routes > LANES || p->routes > p->width || p->width > MAX_COLUMNS * LANES ||
         p->rows > UINT32_MAX / LANES || !isfinite(p->scale)) return REDWOOD_ERROR;
     inputs[0] = p->rows * p->width * sizeof(float);
     inputs[1] = p->width * sizeof(float);
@@ -97,7 +101,8 @@ REDWOOD_KERNEL RedwoodStatus redwood_metal_sigmoid_routing(
         {inputs[0], 0}, {inputs[1], 0}, {outputs[0], 0}, {outputs[1], 0}, {p, sizeof(*p)}
     };
     const RedwoodMetalGrid grid = {{p->rows * LANES, 1, 1}, {LANES, 1, 1}};
-    return REDWOOD_METAL_DISPATCH(context, redwood_metal_sigmoid_routing, "choose", bindings, grid);
+    const char *entry = p->width <= 8 * LANES ? "choose_short" : "choose_long";
+    return REDWOOD_METAL_DISPATCH(context, redwood_metal_sigmoid_routing, entry, bindings, grid);
 }
 
 REDWOOD_KERNEL const char *redwood_metal_sigmoid_routing_rdl(void) {
@@ -126,8 +131,8 @@ REDWOOD_KERNEL const char *redwood_metal_sigmoid_routing_rdl(void) {
            "            raise ValueError('expected contiguous routing tensors')\n"
            "    routes = c.attrs['routes']\n"
            "    width = x.shape[1].value\n"
-           "    if width is None or not 1 <= routes <= min(width, 32) or width > 256:\n"
-           "        raise ValueError('expected up to 32 routes and 256 experts')\n"
+           "    if width is None or not 1 <= routes <= min(width, 32) or width > 512:\n"
+           "        raise ValueError('expected up to 32 routes and 512 experts')\n"
            "    return dict(rows=x.shape[0], width=width, routes=routes, scale=c.attrs['scale'])\n";
 }
 
