@@ -12,6 +12,7 @@ struct RedwoodRange {
 
 struct RedwoodBackend {
     size_t alignment = 64;
+    size_t max_buffer_length = SIZE_MAX;
     bool (*bind)(RedwoodBackend *, const RedwoodRange *, size_t, bool) = nullptr;
     RedwoodStatus (*synchronize)(RedwoodBackend *) = nullptr;
     RedwoodKernelContext context;

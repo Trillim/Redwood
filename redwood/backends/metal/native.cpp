@@ -31,7 +31,7 @@ bool redwood_bind(RedwoodBackend *context, const RedwoodRange *ranges, size_t co
             const auto base = reinterpret_cast<uintptr_t>(data);
             if (!data || (base & mask) || size > SIZE_MAX - mask) return false;
             const size_t length = (size + mask) & ~mask;
-            if (length > backend.device->maxBufferLength()) return false;
+            if (length > backend.max_buffer_length) return false;
             auto buffer = NS::TransferPtr(backend.device->newBuffer(
                 data, length, MTL::ResourceStorageModeShared, nullptr
             ));
@@ -204,6 +204,7 @@ RedwoodBackend *redwood_create(size_t) {
     if (!backend->error) return nullptr;
     *static_cast<uint32_t *>(backend->error->contents()) = 0;
     backend->alignment = static_cast<size_t>(getpagesize());
+    backend->max_buffer_length = backend->device->maxBufferLength() & ~(backend->alignment - 1);
     backend->bind = redwood_bind;
     backend->synchronize = synchronize;
     backend->metal = {backend.get(), dispatch};

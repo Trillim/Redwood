@@ -100,4 +100,6 @@ Create a fresh session after failed native execution. See [sessions and cancella
 
 The compiled manifest selects the CPU or Metal worker. The CPU worker owns its thread pool. The Metal worker owns its GPU buffers, command queue and compute pipelines. Omit `threads` when opening a Metal model.
 
+If `weights.bin` exceeds the device’s Metal buffer limit, the worker maps it into multiple shared buffers without copying the weights. Each weight tensor must still fit in a single buffer, including any padding needed for page alignment. The device still needs enough memory for the whole working set.
+
 A bundle requires compatible instructions, software capabilities and native ABI. See [files and versions](files-and-versions.md).
