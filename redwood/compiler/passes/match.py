@@ -1031,9 +1031,12 @@ def _binding(tensor: Tensor, state: _MatchingState) -> _TensorBinding:
 
 def _output_binding(tensor: Tensor, state: _MatchingState) -> _TensorBinding:
     binding = _binding(tensor, state)
-    # Preserve zero-stride broadcasts as views. A fused writer replacing a
-    # permutation writes a dense result instead of inheriting the view layout.
-    if not binding.strides or any(stride.value == 0 for stride in binding.strides):
+    # A reshape kernel writes dense output even if the view would have zero strides.
+    producer = tensor._producer
+    reshape = producer is not None and isinstance(producer.args, _ReshapeArgs)
+    if not reshape and (
+        not binding.strides or any(stride.value == 0 for stride in binding.strides)
+    ):
         return binding
     return replace(
         binding, strides=_contiguous_strides(binding.shape), storage_shape=None
@@ -1316,17 +1319,6 @@ def _match(
         multiple = len(targets) != len(operator.outputs)
         if isinstance(operator.args, (_PermuteArgs, _BroadcastArgs)):
             result.views.add(operator)
-        elif isinstance(operator.args, _ReshapeArgs):
-            source = _binding(operator.args.x, state)
-            if (
-                _reshape_strides(
-                    source.shape,
-                    source.strides or _contiguous_strides(source.shape),
-                    _binding(operator.outputs[0], state).shape,
-                )
-                is not None
-            ):
-                result.views.add(operator)
         if not operator.outputs or isinstance(
             operator.args, (_InputArgs, _ConstantArgs)
         ):

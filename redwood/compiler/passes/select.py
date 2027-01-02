@@ -17,6 +17,7 @@ from ...rdl.core.core_pydantic_models import (
     _OutputArgs,
     _PermuteArgs,
     _ReduceArgs,
+    _ReshapeArgs,
     _WhileArgs,
 )
 from ...rdl.core.graph import Graph
@@ -39,6 +40,7 @@ _INTRINSICS = (
     _IfArgs,
     _WhileArgs,
     _ReduceArgs,
+    _ReshapeArgs,
     _PermuteArgs,
     _BroadcastArgs,
 )
@@ -230,14 +232,18 @@ def _select(
             if operator in state.covered:
                 following.append(state)
                 continue
+            choices = _choices(operator, matches, state, costs)
             following.extend(
                 _Selection(
                     {**state.calls, candidate.anchor: candidate},
                     state.covered | candidate.covered,
                     state.cost + cost,
                 )
-                for candidate, cost in _choices(operator, matches, state, costs)
+                for candidate, cost in choices
             )
+            # Only allocation can discard an available reshape copy.
+            if choices and isinstance(operator.args, _ReshapeArgs):
+                continue
             if operator in matches.views or isinstance(operator.args, _INTRINSICS):
                 following.append(state)
         if not following:

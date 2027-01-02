@@ -433,10 +433,23 @@ def _allocate(
                 payload = _encode(np.asarray(args.value), info.dtype)[0].tobytes()
                 buffer.size = len(payload)
                 constants.extend(payload)
-    writers = {
-        value: call for call in selection.calls.values() for value in call.outputs
-    }
+    # Resolve standalone reshapes against the actual layout of their inputs.
+    writers: dict[Tensor, _KernelMatch] = {}
+    reshapes = {}
+    for operator, call in selection.calls.items():
+        if isinstance(operator.args, _ReshapeArgs) and len(call.covered) == 1:
+            reshapes[operator] = call
+        else:
+            for output in call.outputs:
+                writers[output] = call
     _views(graph._region, writers, layout)
+    for operator, call in reshapes.items():
+        (output,) = call.outputs
+        if layout.buffers[output].storage == "alias":
+            del selection.calls[operator]
+            selection.covered.remove(operator)
+        else:
+            writers[output] = call
     live: set[Tensor] = set()
     _schedule(graph._region, selection, layout, live, [0])
     _lifetimes(layout, live)

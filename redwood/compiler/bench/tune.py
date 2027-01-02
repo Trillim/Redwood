@@ -202,18 +202,6 @@ def _weight(tensor: Tensor, state: _TuningState) -> _WeightBinding | None:
     return None
 
 
-def _mapped_view(tensor: Tensor, state: _TuningState) -> bool:
-    producer = tensor._producer
-    if producer is None:
-        return True
-    args = producer.args
-    if isinstance(args, _ReshapeArgs) and producer not in state.views:
-        return False
-    if isinstance(args, (_ReshapeArgs, _PermuteArgs, _BroadcastArgs, _CastArgs)):
-        return _mapped_view(args.x, state)
-    return True
-
-
 def _indices(
     tensor: Tensor, candidate: _KernelMatch, point: int, state: _TuningState
 ) -> NDArray[np.generic] | None:
@@ -273,10 +261,7 @@ def _fixture(
         raise ValueError("benchmark tensor has unresolved dtype")
     binding = _weight(tensor, state)
     if binding is not None:
-        if not _mapped_view(tensor, state):
-            raise ValueError(
-                "benchmark weight needs a non-contiguous materialized transformation"
-            )
+        # Time the consumer with compatible weight bytes in their stored order.
         packing = candidate.packings.get(tensor, "canonical")
         record = next(
             (
@@ -957,7 +942,6 @@ def _tune(
         bundle.resolve(),
         request,
         np.random.default_rng(0),
-        views=frozenset(matches.views),
     )
     with ExitStack() as stack:
         cpu = stack.enter_context(_build_harness("cpu"))
