@@ -516,6 +516,47 @@ bool expression_parameter(const Json &value) {
     return value.is_object() && !value.contains("float");
 }
 
+void append_weight_ranges(
+    std::vector<RedwoodRange> &storage, const RedwoodBackend &backend,
+    const Mapping &weights, size_t weights_start, const Json &base
+) {
+    const size_t limit = backend.max_buffer_length;
+    if (weights.size <= limit) {
+        storage.push_back({weights.data, weights.size});
+        return;
+    }
+
+    // No kernel may see a tensor split across buffers, including alternative plans.
+    std::vector<std::pair<size_t, size_t>> spans;
+    auto collect = [&](const Json &plan) {
+        for (const auto &[name, tensor] : plan.at("buffers").items()) {
+            if (tensor.at("storage") != "weight") continue;
+            const auto offset = add(weights_start, integer<size_t>(tensor.at("offset")));
+            const auto end = add(offset, integer<size_t>(tensor.at("size")));
+            if (end > weights.size) throw std::invalid_argument("invalid weight span");
+            spans.emplace_back(offset, end);
+        }
+    };
+    collect(base);
+    for (const auto &plan : base.at("plans")) collect(plan);
+    std::sort(spans.rbegin(), spans.rend());
+
+    size_t start = 0;
+    while (weights.size - start > limit) {
+        size_t cut = start + limit;
+        // Walking backwards also catches tensors overlapping the new boundary.
+        for (const auto &[begin, end] : spans) {
+            if (begin < cut && cut < end) cut = begin;
+        }
+        // Adjacent buffers can share a page. The first binding wins up to cut.
+        const size_t next = cut & ~(backend.alignment - 1);
+        if (next <= start) throw std::invalid_argument("weight exceeds backend buffer limit");
+        storage.push_back({weights.data + start, cut - start});
+        start = next;
+    }
+    storage.push_back({weights.data + start, weights.size - start});
+}
+
 } // namespace
 
 Allocation::Allocation(size_t bytes, size_t alignment) : size(bytes) {
@@ -746,15 +787,6 @@ Runtime::Runtime(
         const bool shared = backend->context.metal != nullptr;
         weights = Mapping(directory / base.value("weights", std::string("weights.bin")), shared);
         constants = Mapping(directory / base.value("constants", std::string("constants.bin")), shared);
-        if (backend->bind) {
-            const RedwoodRange storage[] = {
-                {arena.data, arena.size}, {cache.data, cache.size},
-                {weights.data, weights.size}, {constants.data, constants.size}
-            };
-            if (!backend->bind(backend, storage, std::size(storage), false)) {
-                throw std::runtime_error("cannot register model storage");
-            }
-        }
         uint64_t header_bytes = 0;
         if (weights.size < sizeof(header_bytes)) {
             throw std::invalid_argument("truncated weight bundle header");
@@ -772,6 +804,16 @@ Runtime::Runtime(
             weight_header.value("version", Json(1)) != 1 ||
             weight_header.value("endian", std::string("little")) != "little") {
             throw std::invalid_argument("weight bundle data_start disagrees with header");
+        }
+
+        if (backend->bind) {
+            std::vector<RedwoodRange> storage = {
+                {arena.data, arena.size}, {cache.data, cache.size}, {constants.data, constants.size}
+            };
+            append_weight_ranges(storage, *backend, weights, weights_start, base);
+            if (!backend->bind(backend, storage.data(), storage.size(), false)) {
+                throw std::runtime_error("cannot register model storage");
+            }
         }
 
         const auto capabilities = redwood_features();
