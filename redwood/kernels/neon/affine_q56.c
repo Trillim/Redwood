@@ -38,24 +38,24 @@ typedef struct {
     float *output;
 } Task;
 
-// Eight consecutive codes occupy exactly five or six bytes.
-static uint64_t codes(const uint8_t *data, unsigned bits) {
-    uint64_t packed = 0;
-    if (bits == 5) memcpy(&packed, data, 5);
-    else memcpy(&packed, data, 6);
-    return packed;
-}
+enum { BATCH = 8 };
 
-static RedwoodStatus dot(const Task *task, const float *x, size_t row, size_t input, float *value) {
+static RedwoodStatus dot(
+    const Task *task, const float *const *x, size_t count, size_t row, size_t input, float *value
+) {
     const Parameters *p = task->p;
     const uint8_t *weights = task->inputs[input];
     const uint16_t *scales = task->inputs[input + 1];
     const uint16_t *biases = task->inputs[input + 2];
     unsigned bits = (unsigned)p->bits;
-    unsigned mask = (1u << bits) - 1;
-    int32x4_t shifts = vmulq_n_s32((int32x4_t){0, -1, -2, -3}, (int32_t)bits);
-    uint32x4_t masks = vdupq_n_u32(mask);
-    float32x4_t sum = vdupq_n_f32(0);
+    // Gather the two bytes spanning each code and shift within 16-bit lanes.
+    uint8x16_t indices = bits == 5 ?
+        (uint8x16_t){0,1, 0,1, 1,2, 1,2, 2,3, 3,4, 3,4, 4,5} :
+        (uint8x16_t){0,1, 0,1, 1,2, 2,3, 3,4, 3,4, 4,5, 5,6};
+    int16x8_t shifts = bits == 5 ? (int16x8_t){0,-5,-2,-7,-4,-1,-6,-3}
+                                : (int16x8_t){0,-6,-4,-2,0,-6,-4,-2};
+    uint16x8_t masks = vdupq_n_u16((uint16_t)((1u << bits) - 1));
+    float32x4_t sums[BATCH] = {0};
     for (size_t k = 0; k < p->k; k += 64) {
         if (k % 4096 == 0 && task->context->is_cancelled(task->context->cancellation_context)) {
             return REDWOOD_CANCELLED;
@@ -65,50 +65,97 @@ static RedwoodStatus dot(const Task *task, const float *x, size_t row, size_t in
         float scale = redwood_fp16(scales[group]);
         float bias = redwood_fp16(biases[group]);
         for (size_t j = 0; j < 64; j += 8) {
-            uint64_t packed = codes(block + j / 8 * bits, bits);
-            uint32x4_t lo = vdupq_n_u32((uint32_t)packed);
-            uint32x4_t hi = vdupq_n_u32((uint32_t)(packed >> (4 * bits)));
-            float32x4_t a = vcvtq_f32_u32(vandq_u32(vshlq_u32(lo, shifts), masks));
-            float32x4_t b = vcvtq_f32_u32(vandq_u32(vshlq_u32(hi, shifts), masks));
-            sum = vfmaq_f32(sum, vld1q_f32(x + k + j), vfmaq_n_f32(vdupq_n_f32(bias), a, scale));
-            sum = vfmaq_f32(sum, vld1q_f32(x + k + j + 4), vfmaq_n_f32(vdupq_n_f32(bias), b, scale));
+            // Back up the last load so it ends exactly at the group boundary.
+            unsigned back = j == 56 ? 8 - bits : 0;
+            uint8x8_t bytes = vld1_u8(block + j / 8 * bits - back);
+            uint8x16_t pairs = vqtbl1q_u8(vcombine_u8(bytes, bytes), vaddq_u8(indices, vdupq_n_u8(back)));
+            uint16x8_t q = vandq_u16(vshlq_u16(vreinterpretq_u16_u8(pairs), shifts), masks);
+            float32x4_t a = vcvtq_f32_u32(vmovl_u16(vget_low_u16(q)));
+            float32x4_t b = vcvtq_f32_u32(vmovl_u16(vget_high_u16(q)));
+            a = vfmaq_n_f32(vdupq_n_f32(bias), a, scale);
+            b = vfmaq_n_f32(vdupq_n_f32(bias), b, scale);
+            if (count == 1) {
+                float32x4_t sum = vfmaq_f32(sums[0], vld1q_f32(x[0] + k + j), a);
+                sums[0] = vfmaq_f32(sum, vld1q_f32(x[0] + k + j + 4), b);
+                continue;
+            }
+            for (size_t i = 0; i < count; ++i) {
+                float32x4_t sum = vfmaq_f32(sums[i], vld1q_f32(x[i] + k + j), a);
+                sums[i] = vfmaq_f32(sum, vld1q_f32(x[i] + k + j + 4), b);
+            }
         }
     }
-    *value = vaddvq_f32(sum);
+    for (size_t i = 0; i < count; ++i) {
+        value[i] = vaddvq_f32(sums[i]);
+    }
     return REDWOOD_OK;
 }
 
+static RedwoodStatus project_rows(
+    const Task *task, size_t expert, size_t begin, const size_t *items, size_t count
+) {
+    const Parameters *p = task->p;
+    const float *x[BATCH];
+    for (size_t i = 0; i < count; ++i) {
+        x[i] = (const float *)task->inputs[0] + items[i] / p->routes * p->x_stride +
+               items[i] % p->x_routes * p->k;
+    }
+    for (size_t col = begin; col < begin + 32 && col < p->n; ++col) {
+        size_t row = expert * p->n + col;
+        float y[BATCH], up[BATCH];
+        RedwoodStatus status = dot(task, x, count, row, 1, y);
+        if (status != REDWOOD_OK) return status;
+        if (p->limit) {
+            status = dot(task, x, count, row, 5, up);
+            if (status != REDWOOD_OK) return status;
+            for (size_t i = 0; i < count; ++i) {
+                float gate = fminf(y[i], p->limit);
+                float value = fminf(fmaxf(up[i], -p->limit), p->limit);
+                y[i] = gate * (1.0f / (1.0f + expf(-gate))) * value;
+            }
+        }
+        for (size_t i = 0; i < count; ++i) task->output[items[i] * p->n + col] = y[i];
+    }
+    return REDWOOD_OK;
+}
+
+static bool group_rows(const Parameters *p) {
+    return p->tokens * p->routes / (p->experts ? p->experts : 1) >= 2 &&
+           p->experts <= 512 && p->k >= 128 && p->n >= 32;
+}
+
+// A column tile owns one expert during prefill. Gather a small batch of
+// matching rows so a single unpack can feed several dot products.
 static RedwoodStatus project(void *opaque, size_t tile, size_t worker) {
     (void)worker;
     const Task *task = opaque;
     const Parameters *p = task->p;
     size_t tiles = (p->n + 31) / 32;
-    size_t item = tile / tiles;
     size_t begin = tile % tiles * 32;
-    size_t expert = 0;
-    if (p->experts) {
-        int64_t index = redwood_load(task->inputs[4], item, REDWOOD_INT64).i;
-        if (index < 0 || (uint64_t)index >= p->experts) return REDWOOD_ERROR;
-        expert = (size_t)index;
-    }
-    const float *x = task->inputs[0];
-    x += item / p->routes * p->x_stride + item % p->x_routes * p->k;
-    for (size_t col = begin; col < begin + 32 && col < p->n; ++col) {
-        size_t row = expert * p->n + col;
-        float y;
-        RedwoodStatus status = dot(task, x, row, 1, &y);
-        if (status != REDWOOD_OK) return status;
-        if (p->limit) {
-            float up;
-            status = dot(task, x, row, 5, &up);
-            if (status != REDWOOD_OK) return status;
-            y = fminf(y, p->limit);
-            up = fminf(fmaxf(up, -p->limit), p->limit);
-            y = y * (1.0f / (1.0f + expf(-y))) * up;
+    size_t group = tile / tiles;
+    bool grouped = group_rows(p);
+    size_t start = grouped ? 0 : group;
+    size_t stop = grouped ? p->tokens * p->routes : start + 1;
+    size_t items[BATCH], count = 0, expert = 0;
+    for (size_t i = start; i < stop; ++i) {
+        if ((i - start) % 1024 == 0 && task->context->is_cancelled(task->context->cancellation_context)) {
+            return REDWOOD_CANCELLED;
         }
-        task->output[item * p->n + col] = y;
+        if (p->experts) {
+            int64_t index = redwood_load(task->inputs[4], i, REDWOOD_INT64).i;
+            if (index < 0 || (uint64_t)index >= p->experts) return REDWOOD_ERROR;
+            expert = (size_t)index;
+            if (grouped && expert != group) continue;
+        }
+        items[count++] = i;
+        if (count == BATCH) {
+            RedwoodStatus status = project_rows(task, expert, begin, items, count);
+            if (status != REDWOOD_OK) return status;
+            count = 0;
+        }
     }
-    return REDWOOD_OK;
+    if (!count) return REDWOOD_OK;
+    return project_rows(task, grouped ? group : expert, begin, items, count);
 }
 
 REDWOOD_KERNEL RedwoodStatus redwood_neon_affine_q56(
@@ -123,7 +170,8 @@ REDWOOD_KERNEL RedwoodStatus redwood_neon_affine_q56(
     if (status != REDWOOD_OK || !output) return status;
     Task task = {p, context, inputs, outputs[0]};
     const RedwoodThreadPool *pool = context->thread_pool;
-    size_t jobs = p->tokens * p->routes * ((p->n + 31) / 32);
+    size_t groups = group_rows(p) ? (p->experts ? p->experts : 1) : p->tokens * p->routes;
+    size_t jobs = groups * ((p->n + 31) / 32);
     return jobs == 1 ? project(&task, 0, 0) : pool->run(pool->context, jobs, project, &task);
 }
 
