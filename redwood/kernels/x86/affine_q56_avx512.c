@@ -49,7 +49,7 @@ static uint64_t codes(const uint8_t *data, unsigned bits) {
 }
 
 __attribute__((target("avx512f,fma")))
-static RedwoodStatus dot(
+static inline __attribute__((always_inline)) RedwoodStatus dot(
     const Task *task, const float *const *x, size_t count, size_t row, size_t input, float *value
 ) {
     const Parameters *p = task->p;
@@ -78,10 +78,6 @@ static RedwoodStatus dot(
             __m512i packed = _mm512_setr_epi32(l, l, l, l, h, h, h, h, u, u, u, u, v, v, v, v);
             __m512i q = _mm512_and_si512(_mm512_srlv_epi32(packed, shifts), masks);
             __m512 w = _mm512_fmadd_ps(_mm512_cvtepi32_ps(q), _mm512_set1_ps(scale), _mm512_set1_ps(bias));
-            if (count == 1) {
-                sums[0] = _mm512_fmadd_ps(_mm512_loadu_ps(x[0] + k + j), w, sums[0]);
-                continue;
-            }
             for (size_t i = 0; i < count; ++i) {
                 sums[i] = _mm512_fmadd_ps(_mm512_loadu_ps(x[i] + k + j), w, sums[i]);
             }
@@ -93,7 +89,8 @@ static RedwoodStatus dot(
     return REDWOOD_OK;
 }
 
-static RedwoodStatus project_rows(
+__attribute__((target("avx512f,fma")))
+static inline __attribute__((always_inline)) RedwoodStatus project_rows(
     const Task *task, size_t expert, size_t begin, const size_t *items, size_t count
 ) {
     const Parameters *p = task->p;
@@ -128,6 +125,7 @@ static bool group_rows(const Parameters *p) {
 
 // A column tile owns one expert during prefill. Gather a small batch of
 // matching rows so a single unpack can feed several dot products.
+__attribute__((target("avx512f,fma")))
 static RedwoodStatus project(void *opaque, size_t tile, size_t worker) {
     (void)worker;
     const Task *task = opaque;
@@ -135,29 +133,34 @@ static RedwoodStatus project(void *opaque, size_t tile, size_t worker) {
     size_t tiles = (p->n + 31) / 32;
     size_t begin = tile % tiles * 32;
     size_t group = tile / tiles;
-    bool grouped = group_rows(p);
-    size_t start = grouped ? 0 : group;
-    size_t stop = grouped ? p->tokens * p->routes : start + 1;
-    size_t items[BATCH], count = 0, expert = 0;
-    for (size_t i = start; i < stop; ++i) {
-        if ((i - start) % 1024 == 0 && task->context->is_cancelled(task->context->cancellation_context)) {
+    if (!group_rows(p)) {
+        size_t expert = 0;
+        if (p->experts) {
+            int64_t index = redwood_load(task->inputs[4], group, REDWOOD_INT64).i;
+            if (index < 0 || (uint64_t)index >= p->experts) return REDWOOD_ERROR;
+            expert = (size_t)index;
+        }
+        return project_rows(task, expert, begin, &group, 1);
+    }
+    size_t items[BATCH], count = 0;
+    for (size_t i = 0; i < p->tokens * p->routes; ++i) {
+        if (i % 1024 == 0 && task->context->is_cancelled(task->context->cancellation_context)) {
             return REDWOOD_CANCELLED;
         }
         if (p->experts) {
             int64_t index = redwood_load(task->inputs[4], i, REDWOOD_INT64).i;
             if (index < 0 || (uint64_t)index >= p->experts) return REDWOOD_ERROR;
-            expert = (size_t)index;
-            if (grouped && expert != group) continue;
+            if ((size_t)index != group) continue;
         }
         items[count++] = i;
         if (count == BATCH) {
-            RedwoodStatus status = project_rows(task, expert, begin, items, count);
+            RedwoodStatus status = project_rows(task, group, begin, items, BATCH);
             if (status != REDWOOD_OK) return status;
             count = 0;
         }
     }
     if (!count) return REDWOOD_OK;
-    return project_rows(task, grouped ? group : expert, begin, items, count);
+    return project_rows(task, group, begin, items, count);
 }
 
 REDWOOD_KERNEL RedwoodStatus redwood_x86_affine_q56_avx512(

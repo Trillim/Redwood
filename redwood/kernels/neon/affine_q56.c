@@ -40,7 +40,7 @@ typedef struct {
 
 enum { BATCH = 8 };
 
-static RedwoodStatus dot(
+static inline __attribute__((always_inline)) RedwoodStatus dot(
     const Task *task, const float *const *x, size_t count, size_t row, size_t input, float *value
 ) {
     const Parameters *p = task->p;
@@ -74,11 +74,6 @@ static RedwoodStatus dot(
             float32x4_t b = vcvtq_f32_u32(vmovl_u16(vget_high_u16(q)));
             a = vfmaq_n_f32(vdupq_n_f32(bias), a, scale);
             b = vfmaq_n_f32(vdupq_n_f32(bias), b, scale);
-            if (count == 1) {
-                float32x4_t sum = vfmaq_f32(sums[0], vld1q_f32(x[0] + k + j), a);
-                sums[0] = vfmaq_f32(sum, vld1q_f32(x[0] + k + j + 4), b);
-                continue;
-            }
             for (size_t i = 0; i < count; ++i) {
                 float32x4_t sum = vfmaq_f32(sums[i], vld1q_f32(x[i] + k + j), a);
                 sums[i] = vfmaq_f32(sum, vld1q_f32(x[i] + k + j + 4), b);
@@ -91,7 +86,7 @@ static RedwoodStatus dot(
     return REDWOOD_OK;
 }
 
-static RedwoodStatus project_rows(
+static inline __attribute__((always_inline)) RedwoodStatus project_rows(
     const Task *task, size_t expert, size_t begin, const size_t *items, size_t count
 ) {
     const Parameters *p = task->p;
@@ -133,29 +128,34 @@ static RedwoodStatus project(void *opaque, size_t tile, size_t worker) {
     size_t tiles = (p->n + 31) / 32;
     size_t begin = tile % tiles * 32;
     size_t group = tile / tiles;
-    bool grouped = group_rows(p);
-    size_t start = grouped ? 0 : group;
-    size_t stop = grouped ? p->tokens * p->routes : start + 1;
-    size_t items[BATCH], count = 0, expert = 0;
-    for (size_t i = start; i < stop; ++i) {
-        if ((i - start) % 1024 == 0 && task->context->is_cancelled(task->context->cancellation_context)) {
+    if (!group_rows(p)) {
+        size_t expert = 0;
+        if (p->experts) {
+            int64_t index = redwood_load(task->inputs[4], group, REDWOOD_INT64).i;
+            if (index < 0 || (uint64_t)index >= p->experts) return REDWOOD_ERROR;
+            expert = (size_t)index;
+        }
+        return project_rows(task, expert, begin, &group, 1);
+    }
+    size_t items[BATCH], count = 0;
+    for (size_t i = 0; i < p->tokens * p->routes; ++i) {
+        if (i % 1024 == 0 && task->context->is_cancelled(task->context->cancellation_context)) {
             return REDWOOD_CANCELLED;
         }
         if (p->experts) {
             int64_t index = redwood_load(task->inputs[4], i, REDWOOD_INT64).i;
             if (index < 0 || (uint64_t)index >= p->experts) return REDWOOD_ERROR;
-            expert = (size_t)index;
-            if (grouped && expert != group) continue;
+            if ((size_t)index != group) continue;
         }
         items[count++] = i;
         if (count == BATCH) {
-            RedwoodStatus status = project_rows(task, expert, begin, items, count);
+            RedwoodStatus status = project_rows(task, group, begin, items, BATCH);
             if (status != REDWOOD_OK) return status;
             count = 0;
         }
     }
     if (!count) return REDWOOD_OK;
-    return project_rows(task, grouped ? group : expert, begin, items, count);
+    return project_rows(task, group, begin, items, count);
 }
 
 REDWOOD_KERNEL RedwoodStatus redwood_neon_affine_q56(
