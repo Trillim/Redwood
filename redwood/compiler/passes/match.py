@@ -1079,9 +1079,14 @@ def _tensor_binding(tensor: Tensor, state: _MatchingState) -> _TensorBinding:
     if producer is None:
         return result
     args = producer.args
-    if isinstance(args, _ConstructArgs) and _pure(producer.regions[0], state):
-        return _binding(
-            producer.regions[0].outputs[producer.outputs.index(tensor)], state
+    if isinstance(args, _ConstructArgs):
+        # Unfused constructs alias their body outputs even across control flow.
+        body = producer.regions[0]
+        source = _binding(body.outputs[producer.outputs.index(tensor)], state)
+        if _pure(body, state):
+            return source
+        return replace(
+            result, strides=source.strides, storage_shape=source.storage_shape
         )
     if isinstance(args, (_PermuteArgs, _BroadcastArgs, _ReshapeArgs)):
         source = _binding(args.x, state)
